@@ -54,3 +54,7 @@ test {
 test {
     _ = @import("network_tcp.zig");
 }
+
+test {
+    _ = @import("harness_api.zig");
+}
