@@ -70,6 +70,9 @@ pub const SimDisk = struct {
         index: u64,
         bytes: []u8,
         corrupt: bool = false,
+        /// Next operation id when the sector was corrupted. Only a later
+        /// write of the whole sector replaces the damaged media.
+        corrupt_at_op: u64 = 0,
 
         fn deinit(self: *Sector, allocator: std.mem.Allocator) void {
             allocator.free(self.bytes);
@@ -335,15 +338,14 @@ pub const SimDisk = struct {
             try self.disk.applyPendingToFile(file, pending);
         }
 
-        fn applyTornWrite(self: *CrashStage, pending: *const PendingWrite) DiskError!void {
+        /// Land the first `torn_len` bytes, a whole number of sectors
+        /// chosen when the crash rolled this write torn.
+        fn applyTornWrite(self: *CrashStage, pending: *const PendingWrite, torn_len: usize) DiskError!void {
             const write_op = pending.op.write;
-            const sector_size: usize = @intCast(self.disk.options.sector_size);
-            const midpoint = write_op.bytes.len / 2;
-            const torn_len = midpoint - midpoint % sector_size;
             if (torn_len == 0) return;
 
             const file = (try self.mutableFileById(pending.file_id)) orelse unreachable;
-            try self.disk.writeBytes(file, write_op.offset, write_op.bytes[0..torn_len]);
+            try self.disk.writeBytes(file, pending.op_id, write_op.offset, write_op.bytes[0..torn_len]);
             const torn_end = try endOffset(write_op.offset, torn_len);
             const logical_end = if (write_op.logical_len) |logical_len|
                 @min(logical_len, torn_end)
@@ -842,6 +844,7 @@ pub const SimDisk = struct {
         const file = self.findFile(path) orelse return error.FileNotFound;
         const sector = try self.getOrCreateSector(file, offset / self.options.sector_size);
         sector.corrupt = true;
+        sector.corrupt_at_op = self.next_op_id;
 
         try self.recordDiskFields("disk.fault", &.{
             traceField("path", .{ .text = path }),
@@ -858,7 +861,10 @@ pub const SimDisk = struct {
         const op_id = self.consumeOpId();
         const latency_ns = try self.advanceLatency();
 
-        if (try self.rollFault(op_id, options.path, "read_error", self.faults.read_error_rate)) {
+        // A page fill for the adapter's own read-modify-write is not an
+        // application read: a transient fault rolled here would be written
+        // back and become durable.
+        if (!options.internal and try self.rollFault(op_id, options.path, "read_error", self.faults.read_error_rate)) {
             try self.recordRangeOp(
                 "disk.read",
                 op_id,
@@ -873,16 +879,20 @@ pub const SimDisk = struct {
 
         @memset(options.buffer, 0);
 
+        var damaged = false;
         if (self.findFile(options.path)) |file| {
             try self.readSectors(file, options.offset, options.buffer);
             self.overlayPendingWrites(file.id, options.offset, options.buffer);
+            damaged = self.damageCorruptSectors(file, options.offset, options.buffer);
         }
 
-        const corrupt = self.rangeHasCorruption(options.path, options.offset, options.buffer.len) or
-            try self.rollFault(op_id, options.path, "corrupt_read", self.faults.corrupt_read_rate);
+        const corrupt = damaged or (!options.internal and
+            try self.rollFault(op_id, options.path, "corrupt_read", self.faults.corrupt_read_rate));
         const status = if (corrupt) "corrupt" else "ok";
-        if (corrupt and options.buffer.len > 0) {
-            options.buffer[0] ^= 0xff;
+        // A transient corrupt read damages everything it returned, so a
+        // caller that keeps any part of the buffer observes it.
+        if (corrupt and !damaged) {
+            for (options.buffer) |*byte| byte.* ^= 0xff;
         }
 
         try self.recordRangeOp(
@@ -1259,19 +1269,20 @@ pub const SimDisk = struct {
         else
             @intCast(@min(@as(u64, @intCast(options.buffer.len)), size - options.offset));
 
+        var damaged = false;
         if (read_len > 0) {
             @memset(options.buffer[0..read_len], 0);
             const file = self.findFile(options.path).?;
             try self.readBytes(file, options.offset, options.buffer[0..read_len]);
             self.overlayPendingWrites(file.id, options.offset, options.buffer[0..read_len]);
+            damaged = self.damageCorruptSectors(file, options.offset, options.buffer[0..read_len]);
         }
 
         const corrupt = read_len > 0 and
-            (self.rangeHasCorruptionBytes(options.path, options.offset, read_len) or
-                try self.rollFault(op_id, options.path, "corrupt_read", self.faults.corrupt_read_rate));
+            (damaged or try self.rollFault(op_id, options.path, "corrupt_read", self.faults.corrupt_read_rate));
         const status = if (corrupt) "corrupt" else "ok";
-        if (corrupt) {
-            options.buffer[0] ^= 0xff;
+        if (corrupt and !damaged) {
+            for (options.buffer[0..read_len]) |*byte| byte.* ^= 0xff;
         }
 
         try self.recordDiskFields("disk.read_some", &.{
@@ -1469,7 +1480,7 @@ pub const SimDisk = struct {
         var torn: u64 = 0;
         var reordered: u64 = 0;
         var orphaned: u64 = 0;
-        const CrashLanding = struct { index: usize, torn: bool = false };
+        const CrashLanding = struct { index: usize, torn_len: ?usize = null };
         var landing = std.ArrayList(CrashLanding).empty;
         defer landing.deinit(self.world.allocator);
         var reorder_requested = false;
@@ -1479,7 +1490,7 @@ pub const SimDisk = struct {
                 // No eligible state: the identity did not survive, so no
                 // fault decision is spent on its data.
                 orphaned += 1;
-                try self.recordCrashWrite(pending, "orphaned");
+                try self.recordCrashWrite(pending, "orphaned", null);
                 continue;
             }
 
@@ -1490,7 +1501,7 @@ pub const SimDisk = struct {
                 self.faults.crash_lost_write_rate,
             )) {
                 lost += 1;
-                try self.recordCrashWrite(pending, "lost");
+                try self.recordCrashWrite(pending, "lost", null);
                 continue;
             }
 
@@ -1503,7 +1514,10 @@ pub const SimDisk = struct {
                 )) {
                     // Select the outcome now, but apply it in the same
                     // sequence as full writes and length changes.
-                    try landing.append(self.world.allocator, .{ .index = index, .torn = true });
+                    try landing.append(self.world.allocator, .{
+                        .index = index,
+                        .torn_len = try self.chooseTornLength(pending.op.write.bytes.len),
+                    });
                     continue;
                 }
             }
@@ -1525,18 +1539,18 @@ pub const SimDisk = struct {
             const index = if (apply_reordered) landing.items.len - 1 - order else order;
             const item = landing.items[index];
             const pending = &self.pending_writes.items[item.index];
-            if (item.torn) {
-                try staged.applyTornWrite(pending);
+            if (item.torn_len) |torn_len| {
+                try staged.applyTornWrite(pending, torn_len);
                 torn += 1;
-                try self.recordCrashWrite(pending, "torn");
+                try self.recordCrashWrite(pending, "torn", torn_len);
             } else {
                 try staged.applyFullWrite(pending);
                 if (apply_reordered) {
                     reordered += 1;
-                    try self.recordCrashWrite(pending, "reordered");
+                    try self.recordCrashWrite(pending, "reordered", null);
                 } else {
                     landed += 1;
-                    try self.recordCrashWrite(pending, "landed");
+                    try self.recordCrashWrite(pending, "landed", null);
                 }
             }
         }
@@ -1629,6 +1643,19 @@ pub const SimDisk = struct {
             }
             self.armed_crash_budget = budget - 1;
         }
+    }
+
+    /// Where a torn write tears: a seeded whole number of sectors, at least
+    /// one and fewer than all of them. A write of one sector cannot tear and
+    /// lands nothing; a write of two has a single tear point and draws
+    /// nothing. A zero draw, as reduction substitutes, lands one sector.
+    fn chooseTornLength(self: *Self, write_len: usize) DiskError!usize {
+        const sector_size: usize = @intCast(self.options.sector_size);
+        const sectors = write_len / sector_size;
+        if (sectors < 2) return 0;
+        if (sectors == 2) return sector_size;
+        const extra = try self.world.chooseIntLessThan("disk.fault.crash_torn_sectors", u64, sectors - 1);
+        return (@as(usize, @intCast(extra)) + 1) * sector_size;
     }
 
     fn crashAfterOps(self: *Self, ops: u64) DiskError!void {
@@ -2033,6 +2060,7 @@ pub const SimDisk = struct {
                 .index = source_sector.index,
                 .bytes = bytes,
                 .corrupt = source_sector.corrupt,
+                .corrupt_at_op = source_sector.corrupt_at_op,
             });
         }
         return cloned;
@@ -2099,7 +2127,7 @@ pub const SimDisk = struct {
     fn applyPendingToFile(self: *Self, file: *File, pending: *const PendingWrite) DiskError!void {
         switch (pending.op) {
             .write => |write_op| {
-                try self.writeBytes(file, write_op.offset, write_op.bytes);
+                try self.writeBytes(file, pending.op_id, write_op.offset, write_op.bytes);
                 file.len = pending.lengthAfter(file.len);
             },
             .set_length => |len| {
@@ -2161,40 +2189,46 @@ pub const SimDisk = struct {
         }
     }
 
-    fn rangeHasCorruption(self: *Self, path: []const u8, offset: u64, len: usize) bool {
-        const file = self.findFile(path) orelse return false;
-        var remaining = len;
-        var sector_index = offset / self.options.sector_size;
-        const sector_size: usize = @intCast(self.options.sector_size);
-
-        while (remaining > 0) {
-            if (self.findSector(file, sector_index)) |sector| {
-                if (sector.corrupt) return true;
-            }
-            remaining -= sector_size;
-            sector_index += 1;
-        }
-
-        return false;
-    }
-
-    fn rangeHasCorruptionBytes(self: *Self, path: []const u8, offset: u64, len: usize) bool {
-        const file = self.findFile(path) orelse return false;
-        var remaining = len;
+    /// Damage the part of `buffer` that reads corrupt media: every byte of
+    /// a corrupt sector that the read returns, at its own position. Returns
+    /// whether anything was damaged.
+    fn damageCorruptSectors(self: *Self, file: *File, offset: u64, buffer: []u8) bool {
+        var damaged = false;
+        var remaining = buffer;
         var cursor = offset;
         const sector_size: usize = @intCast(self.options.sector_size);
 
-        while (remaining > 0) {
+        while (remaining.len > 0) {
             const sector_index = cursor / self.options.sector_size;
             const sector_offset: usize = @intCast(cursor % self.options.sector_size);
-            const readable = @min(sector_size - sector_offset, remaining);
+            const readable = @min(sector_size - sector_offset, remaining.len);
             if (self.findSector(file, sector_index)) |sector| {
-                if (sector.corrupt) return true;
+                if (sector.corrupt and !self.pendingReplacesSector(file.id, sector)) {
+                    for (remaining[0..readable]) |*byte| byte.* ^= 0xff;
+                    damaged = true;
+                }
             }
-            remaining -= readable;
+            remaining = remaining[readable..];
             cursor += readable;
         }
 
+        return damaged;
+    }
+
+    /// Whether an operation issued after the corruption and still pending
+    /// hides the whole sector: a write covering it, or a length change that
+    /// removed it.
+    fn pendingReplacesSector(self: *const Self, file_id: FileId, sector: *const Sector) bool {
+        const sector_start = sector.index * self.options.sector_size;
+        const sector_end = sector_start + self.options.sector_size;
+        for (self.pending_writes.items) |*pending| {
+            if (pending.file_id != file_id or pending.op_id < sector.corrupt_at_op) continue;
+            switch (pending.op) {
+                .write => |write_op| if (write_op.offset <= sector_start and
+                    write_op.offset + write_op.bytes.len >= sector_end) return true,
+                .set_length => |len| if (len <= sector_start) return true,
+            }
+        }
         return false;
     }
 
@@ -2270,7 +2304,9 @@ pub const SimDisk = struct {
         }
     }
 
-    fn writeBytes(self: *Self, file: *File, offset: u64, bytes: []const u8) DiskError!void {
+    /// `op_id` is the operation that issued these bytes. Rewriting a whole
+    /// sector after it was corrupted replaces the damaged media.
+    fn writeBytes(self: *Self, file: *File, op_id: u64, offset: u64, bytes: []const u8) DiskError!void {
         var remaining = bytes;
         var cursor = offset;
         const sector_size: usize = @intCast(self.options.sector_size);
@@ -2281,6 +2317,7 @@ pub const SimDisk = struct {
             const writable = @min(sector_size - sector_offset, remaining.len);
             const sector = try self.getOrCreateSector(file, sector_index);
             @memcpy(sector.bytes[sector_offset..][0..writable], remaining[0..writable]);
+            if (writable == sector_size and op_id >= sector.corrupt_at_op) sector.corrupt = false;
             remaining = remaining[writable..];
             cursor += writable;
         }
@@ -2319,15 +2356,21 @@ pub const SimDisk = struct {
         self: *Self,
         pending: *const PendingWrite,
         result: []const u8,
+        /// Bytes a torn write landed; null for every other result.
+        torn_len: ?usize,
     ) DiskError!void {
         switch (pending.op) {
-            .write => |write_op| try self.recordDiskFields("disk.crash_write", &.{
-                traceField("op", .{ .uint = pending.op_id }),
-                traceField("path", .{ .text = pending.path }),
-                traceField("offset", .{ .uint = write_op.offset }),
-                traceField("len", .{ .uint = @intCast(write_op.bytes.len) }),
-                traceField("result", .{ .literal = result }),
-            }),
+            .write => |write_op| {
+                const fields = [_]world_module.TraceField{
+                    traceField("op", .{ .uint = pending.op_id }),
+                    traceField("path", .{ .text = pending.path }),
+                    traceField("offset", .{ .uint = write_op.offset }),
+                    traceField("len", .{ .uint = @intCast(write_op.bytes.len) }),
+                    traceField("result", .{ .literal = result }),
+                    traceField("landed_len", .{ .uint = @intCast(torn_len orelse 0) }),
+                };
+                try self.recordDiskFields("disk.crash_write", fields[0..if (torn_len != null) 6 else 5]);
+            },
             .set_length => |len| try self.recordDiskFields("disk.crash_set_length", &.{
                 traceField("op", .{ .uint = pending.op_id }),
                 traceField("path", .{ .text = pending.path }),

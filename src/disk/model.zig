@@ -393,6 +393,11 @@ pub const DiskRead = struct {
     path: []const u8,
     offset: u64,
     buffer: []u8,
+    /// A sector adapter's own page fill for a read-modify-write, not an
+    /// application read. The simulated disk rolls no read-error or
+    /// corrupt-read fault for it, since the bytes are written straight back;
+    /// corrupt media still reads as damaged.
+    internal: bool = false,
 };
 
 pub const DiskWrite = struct {

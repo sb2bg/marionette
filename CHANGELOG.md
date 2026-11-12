@@ -14,6 +14,21 @@ domain, shared only on request.
   journals remain readable and resumable. `baseline-scaling` and
   `tools/compare-performance.py` provide reproducible before/after measurements.
 
+- **Model fidelity fixes.** `tcp_v1` samples round-trip time from each
+  segment's own ACK; it previously sampled from a later segment's, so idle
+  time between writes inflated the RTO to seconds on millisecond links.
+  A corrupt sector now reads damaged at every byte, not only its first, so
+  `std.Io` reads that skip the sector's first byte observe it, and rewriting
+  the whole sector repairs it once synced. A transient corrupt read damages
+  the whole returned buffer, and the `std.Io` adapter's page fill for an
+  unaligned write (`Disk.Read.internal`) takes no read fault, so it can no
+  longer write a transient fault back as durable corruption. A torn write
+  tears at a seeded sector boundary (`disk.fault.crash_torn_sectors`) instead
+  of always at its midpoint, and `disk.crash_write result=torn` adds
+  `landed_len`. These change replay within disk revision 3 and network model
+  version 2, neither of which has shipped in a tagged release.
+  `tests/model_fidelity_011.zig` holds the regressions.
+
 - **Storage review fixes.** Torn writes now land in the same sequence as full
   writes and length changes; a pending truncation no longer erases a later
   torn prefix unless a reorder fault reverses them. Crash-point sweep counts

@@ -66,3 +66,7 @@ test {
 test {
     _ = @import("storage_domains_011.zig");
 }
+
+test {
+    _ = @import("model_fidelity_011.zig");
+}

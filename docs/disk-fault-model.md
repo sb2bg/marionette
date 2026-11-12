@@ -29,14 +29,27 @@ The contract guarantees:
   rename). An empty creation is a namespace change with no data, so a parent
   sync alone makes the empty file durable.
 - A torn pending write lands a prefix of whole sectors, never a byte prefix.
+  The tear point is a seeded choice (`disk.fault.crash_torn_sectors`) of at
+  least one sector and fewer than all of them. A one-sector write cannot tear,
+  so a torn roll lands none of it, and a two-sector write has one tear point
+  and draws nothing. `disk.crash_write result=torn` reports `landed_len`.
   A pending `setLength` is never torn: it lands or is lost.
 - A successful reorder roll reverses all surviving pending data operations for
   that crash, including torn prefixes. Torn writes keep their `torn`
   classification; the other surviving operations are `reordered`.
 - Crash faults affect only pending data and namespace changes. Unrelated
   durable state remains exact.
-- `corruptSector` destructively changes existing logical media. A corrupt-read
-  fault changes only the returned bytes.
+- `corruptSector` destructively changes existing logical media: every byte
+  of that sector reads damaged, at its own offset, until an operation issued
+  after the corruption replaces the whole sector. Such a write (or a length
+  change that removes the sector) hides the damage while pending and repairs
+  it once synced; a crash that loses it brings the damage back. A write that
+  covers only part of the sector, including an unaligned `std.Io` write,
+  writes the damaged remainder back.
+- A corrupt-read fault changes only the returned bytes, all of them. The
+  `std.Io` adapter's own page fill for an unaligned write (`Disk.Read.internal`)
+  rolls no read-error or corrupt-read fault, so a transient fault never
+  becomes durable.
 - A crash resolves namespace changes first, newest to oldest, then the pending
   data of each identity that survived, in issue order. Data of an identity
   that did not survive (a lost creation, a kept delete, a kept replacement) is

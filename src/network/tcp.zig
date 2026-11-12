@@ -259,6 +259,7 @@ pub const Connection = struct {
     timer_armed: [timer_kind_count]bool = @splat(false),
 
     const RttSample = struct {
+        /// Sequence just past the timed segment.
         seq: u64,
         sent_at: Timestamp,
     };
@@ -776,7 +777,7 @@ pub const Engine = struct {
         } else {
             self.sendControl(conn, .{ .syn = true }, 0);
             conn.snd_nxt = 1;
-            conn.rtt_sample = .{ .seq = 0, .sent_at = self.now() };
+            conn.rtt_sample = .{ .seq = 1, .sent_at = self.now() };
             self.armTimer(conn, .rto, conn.rto_ns);
         }
         return conn.id;
@@ -1227,7 +1228,7 @@ pub const Engine = struct {
         self.world().record("tcp.state conn={} host={} state=SYN_RECV sock={} local={f} remote={f}", .{ conn.id, conn.host, listener.id, conn.local, conn.remote }) catch {};
         self.sendControl(conn, .{ .syn = true, .ack = true }, 0);
         conn.snd_nxt = 1;
-        conn.rtt_sample = .{ .seq = 0, .sent_at = self.now() };
+        conn.rtt_sample = .{ .seq = 1, .sent_at = self.now() };
         self.armTimer(conn, .rto, conn.rto_ns);
     }
 
@@ -1539,7 +1540,8 @@ pub const Engine = struct {
 
     fn sampleRtt(self: *Engine, conn: *Connection, ack: u64) void {
         const sample = conn.rtt_sample orelse return;
-        if (ack <= sample.seq) return;
+        // `seq` is the end of the timed segment; its own ACK is the sample.
+        if (ack < sample.seq) return;
         conn.rtt_sample = null;
         const rtt = self.now() - sample.sent_at;
         if (conn.srtt_ns) |srtt| {
