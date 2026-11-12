@@ -12,26 +12,18 @@ application-owned capabilities.
 
 ## Next: Stabilization Candidates
 
-0.8.3 corrected storage durability with `portable_v2`. 0.9 made the network
-honest, with `tcp_v1` as the default. 0.10 settled the harness workflow, with
-every pinned validation on `mar.Harness`, a complete replicated-service
-example, and failures that explain their decisions, fault effects, and
-operations. 0.11 gave each host its own storage namespace and crash domain,
-shared only on request, carried through traces and sweeps; see
-`CHANGELOG.md`. The public contract is now complete; the candidates below
-freeze it.
+The public contract is complete as of 0.11: `portable_v2` storage durability,
+`tcp_v1` networking, the `mar.Harness` workflow, and per-host storage domains.
+The stabilization candidates freeze it.
 
-One item from 0.11's plan waits on a workload outside this repository: the
-pinned Raft validation is downstream (raftz), so its independent power-loss
-scenarios run there; the replicated-service example covers the same path
-here.
+One item from the 0.11 plan lives outside this repository. The pinned Raft
+validation is downstream in raftz, so its independent power-loss scenarios run
+there. The replicated-service example covers the same path here.
 
 ## Stabilization And 1.0 Acceptance
 
-With 0.8.3's storage gaps closed, 0.9's network defaults flipped, 0.10's
-workflow settled, and 0.11's host-storage APIs in place, a release-candidate phase
-should close the following evidence gates. 1.0 commits to the documented
-deterministic `std.Io` subset and testing workflow.
+1.0 commits to the documented deterministic `std.Io` subset and testing
+workflow. The release-candidate phase must close these evidence gates first.
 
 - **Stable public contract:** identify supported application/harness APIs and
   explicitly experimental surfaces; publish deprecation and compatibility rules.
@@ -107,10 +99,10 @@ bus. Harness fault powers stay out of application handles.
 
 `std.Io.net` tests codecs, framing, partial I/O, stream lifecycle, and transport
 glue. `Endpoint(Message)` explores protocol/state-machine behavior above the
-wire. It is not a promise of production transport parity. 0.9 kept it
-experimental under a declared delivery and ownership contract and documented
-the migration path to `std.Io.net`; it will be rebuilt on datagrams once a
-pinned workload needs UDP.
+wire. It does not promise production transport parity. It stays experimental
+under a declared delivery and ownership contract, with a documented migration
+path to `std.Io.net`, and will be rebuilt on datagrams once a pinned workload
+needs UDP.
 
 ### Breadth Is SUT-Driven
 

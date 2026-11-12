@@ -1,16 +1,10 @@
 # API Reference
 
-Opt-in runner `.check_resources = true` checks handles after application
-cleanup; `sim.control.checkResources()` checks at an explicit checkpoint.
-See [handle-check semantics](run.md#outcomes) for scope and failure behavior.
-
-Import the package as:
-
 ```zig
 const mar = @import("marionette");
 ```
 
-Marionette is pre-1.0. Import through `marionette`; the roles below distinguish
+Marionette is pre-1.0, so pin the package revision. The roles below separate
 application integration, harness controls, and model implementation surfaces.
 An exported type is not necessarily an application capability.
 
@@ -26,8 +20,7 @@ An exported type is not necessarily an application capability.
 
 The [Stability Ledger](stability.md) classifies each surface as a 1.0
 candidate, experimental, or deprecated, and states the deprecation rules.
-Breaking export changes are planned and documented with migration guidance.
-Pre-1.0 APIs may still change, so pin the package revision.
+Breaking export changes are documented with migration guidance.
 
 API compatibility is separate from replay compatibility. A capsule still needs
 matching build, SUT/input, Zig, target, optimization, and disk-model identities.
@@ -80,12 +73,21 @@ test "scenario" {
 }
 ```
 
-Required runner fields are `allocator`, `simulate`, `init`, and `scenario`.
-`simulate` must be a `mar.World.SimulateOptions` value. Optional fields are
-`seed`, `seed_schedule`, `start_ns`, `tick_ns`, `name`, `tags`, `attributes`,
-`checks`, `watchdog`, `check_resources`, and `artifacts`. Any other field is a
-compile error that names it, so a misspelled `checks` cannot silently skip the
-checks.
+Runner fields:
+
+- **Required:** `allocator`, `simulate` (a `mar.World.SimulateOptions` value),
+  `init`, and `scenario`.
+- **Optional:** `seed`, `seed_schedule`, `start_ns`, `tick_ns`, `name`,
+  `tags`, `attributes`, `checks`, `watchdog`, `check_resources`, and
+  `artifacts`.
+- Any other field is a compile error that names it, so a misspelled `checks`
+  cannot silently skip the checks.
+
+`.check_resources = true` checks simulated handles after application cleanup,
+and `sim.control.checkResources()` checks at an explicit point. See
+[Outcomes](run.md#outcomes) for scope and failure behavior.
+
+Entry points:
 
 - `runSimCase` returns an owned `RunReport`.
 - `expectSimPass` accepts only a passing replay.
@@ -97,26 +99,37 @@ checks.
   without changing the seed sequence; typed harnesses use `FuzzOptions.shard`.
 - `expectTraceContains` prints the trace tail when an expected event is absent.
 
-Call `RunReport.deinit`. A passed report contains the first trace, event count,
-and owned decision tape. A failed report contains its failure kind,
-error/check names, owned decision tape, partial first trace, and a second trace
-when replay diverged. `takeDecisionTape` transfers tape ownership.
+### Reports
 
-`RunFailureKind` includes scenario and check errors, structured scheduler
-deadlocks/errors, deterministic `step_budget_exceeded` failures,
-watchdog-classified `non_yielding`/`livelock`/`worker_crashed` failures,
+Call `RunReport.deinit`. `takeDecisionTape` transfers tape ownership.
+
+- A **passed** report contains the first trace, event count, and owned
+  decision tape.
+- A **failed** report contains its failure kind, error and check names, owned
+  decision tape, partial first trace, and a second trace when replay diverged.
+
+`RunFailureKind` covers scenario and check errors, structured scheduler
+deadlocks and errors, deterministic `step_budget_exceeded` failures,
+watchdog-classified `non_yielding`, `livelock`, and `worker_crashed` failures,
 `replay_diverged`, `resource_leak`, and the three trace/outcome
-replay-mismatch kinds.
+replay-mismatch kinds. The full list is in [Outcomes](run.md#outcomes).
 
-`WatchdogOptions` enables optional worker-process containment with
-`stall_timeout_ns`, `run_timeout_ns`, `trace_capacity`, and `result_capacity` bounds. It is
-available on Linux, macOS, the supported BSD hosts, and illumos. The watchdog
-uses host monotonic time outside simulation and should be enabled only from a
-single-threaded harness process. Unsupported hosts return
-`error.WatchdogUnavailable`; invalid or unrepresentable bounds return
-`error.InvalidWatchdogOptions`. `error.WatchdogTraceTooLarge` indicates that
-the encoded completed execution (including its tape) could not fit the worker
-result channel.
+### Watchdog
+
+`WatchdogOptions` enables optional worker-process containment, bounded by
+`stall_timeout_ns`, `run_timeout_ns`, `trace_capacity`, and `result_capacity`.
+
+- Available on Linux, macOS, the supported BSD hosts, and illumos.
+- Uses host monotonic time outside simulation. Enable it only from a
+  single-threaded harness process.
+
+| Error                            | Cause                                                                                   |
+| -------------------------------- | --------------------------------------------------------------------------------------- |
+| `error.WatchdogUnavailable`      | Unsupported host.                                                                       |
+| `error.InvalidWatchdogOptions`   | Invalid or unrepresentable bounds.                                                      |
+| `error.WatchdogTraceTooLarge`    | The encoded completed execution, including its tape, did not fit the result channel.    |
+
+See [Liveness Watchdog](run.md#liveness-watchdog).
 
 ## Scenario State
 
@@ -131,8 +144,9 @@ If `App` defines `pub fn deinit`, the runner calls it after every replay.
 
 `StateCheck(State)` contains a unique, nonempty stable property `name`, a
 function taking `*const State`, and a `phase: CheckPhase` (`after_init`,
-`after_scenario`, `both`, `checkpoint`, or `always`). The default is `after_scenario`. Check errors
-become `check_failed` reports; invalid names return `InvalidStateChecks`.
+`after_scenario`, `both`, `checkpoint`, or `always`). The default is
+`after_scenario`. Check errors become `check_failed` reports. Invalid names
+return `InvalidStateChecks`.
 See [Property Lifecycle](run.md#property-lifecycle) for ordering and cleanup.
 
 ## Application Capabilities
@@ -151,8 +165,10 @@ See [Property Lifecycle](run.md#property-lifecycle) for ordering and cleanup.
 formatted line to a production sink. Simulation environments return a recorder
 backed by the world's trace. Recording is infallible at the call site: in
 simulation the first failure is latched and the runner reports
-`recording_failed` at its next boundary. Production-shaped libraries should usually accept
-`std.Io`, `std.Io.Dir`, and `Recorder` rather than all of `Env`.
+`recording_failed` at its next boundary.
+
+Production-shaped libraries should usually accept `std.Io`, `std.Io.Dir`, and
+`Recorder`, not all of `Env`.
 
 `Production.init` combines caller-owned host I/O, a root directory, an
 allocator, and an optional recorder into an `Env`. Call `deinit` when finished.
@@ -208,7 +224,7 @@ the current entries, `cloneDecisionTape` returns owned storage, and
   `harnessAllocator` for harness-owned state.
 
 `Control.world` is the engine behind these controls; harnesses should not
-need it.
+need it. Do not store harness authority in production application state.
 
 ## Namespaces
 
@@ -216,8 +232,6 @@ Root exports are grouped as `mar.disk`, `mar.net`, `mar.replay`,
 `mar.decision`, `mar.trace`, `mar.campaign`, `mar.crash`, `mar.process`,
 `mar.alloc`, and `mar.seed`, plus `mar.Harness`, `mar.cli`, and `mar.repro`.
 The flat names remain as aliases until the first stabilization candidate.
-
-Harness authority must not be stored in production application state.
 
 ## Profiles And Metadata
 
@@ -256,61 +270,74 @@ lexicographic ordering. Invalid schedules return `error.InvalidSeedSchedule`.
 Schedules are positional and guaranteed only by the same-build determinism
 contract; they do not replace a semantic decision tape for durable replay.
 
+## Persistent Replay
+
+`ReplayIdentity` identifies the pinned build, workload/SUT, toolchain, target,
+optimization mode, and disk model. The capsule's simulation options carry the
+network semantics and model version. Decode rejects a `tcp_v1` capsule from
+another model version with `error.IncompatibleNetworkModel`.
+
+- `ReplayCapsule.encode` returns caller-owned JSON bytes from a complete
+  reproducible report. The report retains the simulation options actually
+  used.
+- `ReplayCapsule.decode` owns the parsed artifact. Call `deinit` after use.
+- `replaySimCase(config, &capsule, identity)` verifies compatibility and
+  reexecutes the recorded choices, checking the trace and failure identity.
+  Its config supplies the allocator, initializer, scenario, and original
+  checks. The capsule supplies runtime options.
+
+See [Decision Tapes And Replay Capsules](decision-tapes.md).
+
+## Reduction and Explanation
+
+- `reduceSimCase(config, ReductionOptions)` returns an owned
+  `ReductionResult`.
+- `reduceCapsule(config, &capsule, identity, ReductionOptions)` replays a
+  retained capsule exactly, then reduces it under the capsule's own options,
+  so a fresh process needs only the pinned harness and the artifact.
+- `FailureFingerprint` compares full stable failure identities.
+- `ArtifactOptions` and `writeRunArtifacts` persist reports through
+  caller-supplied host I/O.
+- `Recorder.event` returns `?EventId`, and `Recorder.beginOperation` returns
+  an `Operation` span.
+- `sim.manageProcess(App, node, initialize)` returns world-owned
+  `*ManagedProcess(App)` state with automatic restart/reopen and runner
+  cleanup.
+
+See the [complete contracts and examples](reduction-and-explanation.md).
+
+## Crash-Point Sweeps
+
+- `sweepCrashPoints(config, CrashSweepOptions)` runs a `runSimCase` config
+  once per disk crash point under a required `CrashProfile`. It returns an
+  owned `CrashSweepResult` with the number of points, how many crashes were
+  injected, eligible, and effective, and the first failing report.
+- `expectCrashPointsPass` fails the test instead of returning the report.
+- `CrashEffectRequirement` makes a sweep require data or namespace effects.
+- `crashEffects(trace)` returns `CrashEffects` for any trace.
+- Scenarios mark the work under test with `SimCase.armCrashPoint` and
+  `SimCase.finishCrashPoint`.
+
+See [Crash-Point Sweeps](run.md#crash-point-sweeps).
+
+## Campaigns
+
+- `runCampaign(config, CampaignOptions)` runs a bounded range of `runSimCase`
+  seeds. It returns an owned `CampaignSummary` with counts, a
+  `CampaignStopReason`, one `CampaignFailure` per distinct failure identity,
+  and `CampaignCaseError` entries (with a `CampaignCasePhase`) for runner
+  errors.
+- `CampaignArtifacts` selects a new or resumed evidence directory.
+- `CampaignOptions.reduction` reduces each new reproducible failure. Its
+  `CampaignReduction` records the cost and outcome.
+- `CampaignSummary.metrics()` returns `CampaignMetrics`.
+- `loadCampaignSummary(allocator, io, dir)` reads a campaign journal without
+  running anything.
+
+See [Campaigns](campaigns.md).
+
 ## Build Tidy
 
 The build API exports `addTidyStep` and `addTidyExecutable`. The AST-based scan
 rejects configured ambient host authorities while ignoring comments and string
 literals. Prefer narrow pattern allowlists to whole-file exemptions.
-
-
-## Persistent Replay
-
-`ReplayIdentity` identifies the pinned build, workload/SUT, toolchain, target,
-optimization mode, and disk model. The capsule's simulation options carry the
-network semantics and model version; decode rejects a `tcp_v1` capsule from
-another model version with `error.IncompatibleNetworkModel`. `ReplayCapsule.encode` returns caller-owned
-JSON bytes from a complete reproducible report; the report retains the simulation
-options actually used.
-`ReplayCapsule.decode` owns the parsed artifact; call `deinit` after use.
-`replaySimCase(config, &capsule, identity)` verifies compatibility and reexecutes
-the recorded choices, checking the trace and failure identity. Its config supplies
-allocator, initializer, scenario, and original checks. The capsule supplies runtime
-options. See [Decision Tapes And Replay Capsules](decision-tapes.md).
-
-The unused legacy `NetworkOptions` topology type was removed in 0.7. Configure
-the active runtime through `World.SimulateOptions.network` instead.
-
-## Reduction and Explanation
-
-`reduceSimCase(config, ReductionOptions)` returns an owned `ReductionResult`.
-`reduceCapsule(config, &capsule, identity, ReductionOptions)` first replays a
-retained capsule exactly, then reduces it under the capsule's own options, so a
-fresh process needs only the pinned harness and the artifact.
-`FailureFingerprint` compares full stable failure identities. `ArtifactOptions`
-and `writeRunArtifacts` persist reports through caller-supplied host I/O.
-`Recorder.event` returns `?EventId`; `Recorder.beginOperation` returns an
-`Operation` span. `sim.manageProcess(App, node, initialize)` returns world-owned
-`*ManagedProcess(App)` state with automatic restart/reopen and runner cleanup.
-See the [complete contracts and examples](reduction-and-explanation.md).
-
-## Crash-Point Sweeps
-
-`sweepCrashPoints(config, CrashSweepOptions)` runs a `runSimCase` config once
-per disk crash point under a required `CrashProfile` and returns an owned
-`CrashSweepResult` with the number of points, how many crashes were injected,
-eligible, and effective, and the first failing report; `expectCrashPointsPass`
-fails the test instead. `CrashEffectRequirement` makes a sweep require data or
-namespace effects. `crashEffects(trace)` returns `CrashEffects` for any trace. Scenarios mark the work under test with `SimCase.armCrashPoint` and
-`SimCase.finishCrashPoint`. See [Crash-Point Sweeps](run.md#crash-point-sweeps).
-
-## Campaigns
-
-`runCampaign(config, CampaignOptions)` runs a bounded range of `runSimCase`
-seeds and returns an owned `CampaignSummary` with counts, `CampaignStopReason`,
-one `CampaignFailure` per distinct failure identity, and `CampaignCaseError`
-entries (with a `CampaignCasePhase`) for runner errors. `CampaignArtifacts`
-selects a new or resumed evidence directory. Set `CampaignOptions.reduction` to
-reduce each new reproducible failure; its `CampaignReduction` records the cost
-and outcome. `CampaignSummary.metrics()` returns `CampaignMetrics`.
-`loadCampaignSummary(allocator, io, dir)` reads a campaign journal without
-running anything. See [Campaigns](campaigns.md).

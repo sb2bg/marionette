@@ -1,80 +1,70 @@
 # A Graceful Shutdown That Only Worked Because of Thread Preemption
 
-Marionette runs unmodified Zig libraries under a deterministic `std.Io`, so
-when I sat down to test HTTP connection pooling I expected to find pool
-bugs. I did find one, and it is a good one. But the bug I want to write
-about is the second one, because it belongs to a class I find spooky. Code
-that has never once worked correctly, and whose users cannot tell, because
-thread preemption keeps rescuing it.
+[dusty](https://github.com/lalinsky/dusty) is a small HTTP/1.1 client and
+server library written against Zig's injectable `std.Io`. Marionette can
+therefore run it unmodified on a simulated network, a virtual clock, and a
+cooperative scheduler. Testing connection pooling in the pinned dusty 0.1.0
+turned up two bugs. The first is an ordinary pool bug. The second is a
+shutdown loop that has never terminated on its own: on a threaded runtime the
+OS preempts it, and that is the only reason it ends.
 
-The system under test is dusty, a small HTTP/1.1 client/server library
-written against Zig's injectable `std.Io`. That design choice is why any of
-this is possible. Marionette can swap in a simulated network, a virtual
-clock, and a cooperative scheduler without touching a line of dusty's code.
-Everything below happened to the pinned dusty 0.1.0 under simulation, on
-one seed, reproducibly.
+Both reproduce under simulation on a single seed, and both are now fixed
+upstream.
 
-## The appetizer: a connection pool that cannot recover
+## Bug 1: the pool never evicts a dead connection
 
-The scenario was simple. Make one keep-alive request so a connection goes
-back into the client's pool. Kill the server process. Fetch again.
+The scenario:
 
-The fetch fails, as it should, the pooled connection is dead. Then retry.
-And here, dusty does something quietly catastrophic. The retry fails with
-the same `WriteFailed`, and so does the next one, and the next. The trace
-shows why with a precision I have come to love. Marionette records an
-`io.net.connect` event for every dial, and across three retries there are
-zero of them. The client never opened a new connection. It re-acquired the
-same corpse from the pool every time.
+1. Make one keep-alive request, so a connection returns to the client's pool.
+2. Kill the server process.
+3. Fetch again, and retry on failure.
 
-The mechanism is a one-line omission. dusty's fetch path releases
-connections back to the pool on the error path, and the pool only discards
-connections marked `closing`. Response-parsing failures set that flag.
-Write failures never do. So a connection that died between requests gets
-re-pooled, and because acquisition scans most-recently-used first, it
-shadows any healthy path forward, forever.
+The first fetch after the kill fails with `WriteFailed`, which is correct: the
+pooled connection is dead. Every retry then fails the same way. Marionette
+records an `io.net.connect` event for each dial, and across three retries the
+trace contains none. The client never opens a new connection. It takes the
+same dead one out of the pool each time.
 
-Here is the kicker. I restarted the server through Marionette's process lifecycle
-hooks, proved it reachable, and retried on the same client. Same failure.
-A fresh client with an empty pool converged on its first attempt. In
-production terms, restart your API server and every pooled dusty client
-that had a connection open is bricked until someone recreates it. No
-partition, no packet loss, no exotic schedule. Just a restart.
+The cause is a missing flag. dusty's fetch path releases the connection back
+to the pool on error, and the pool discards only connections marked `closing`.
+Response-parsing failures set that flag. Write failures do not. A connection
+that died between requests goes back into the pool, and because acquisition
+scans most-recently-used first, it is always the one handed out.
 
-That finding took about an afternoon, and most of the afternoon was
-writing the scenario, not finding the bug. This is the part of
-deterministic simulation testing that I think people underrate. The bug
-was not hiding. It reproduces on every seed. Nobody had pointed an oracle
-at it.
+Restarting the server does not help. I restarted it through Marionette's
+process lifecycle hooks, confirmed it was reachable, and retried on the same
+client: same failure. A fresh client with an empty pool succeeded on its first
+attempt. In production, restarting an API server leaves every dusty client
+that held a pooled connection unable to reach it until the client is
+recreated.
 
-## Then the world froze
+This bug reproduces on every seed and needs no fault injection beyond the
+process kill. Most of the afternoon went into writing the scenario and its
+oracle, not into searching.
 
-The second scenario ended differently. The test process pinned a core at
-99% CPU and never finished.
+## Bug 2: the shutdown drain spins
 
-My first instinct was a virtual-time watchdog. Marionette scenarios run on
-a virtual clock, so I spawned a harness task that sleeps five virtual
-seconds and then dumps the trace tail. If something was looping in
-simulated time, the watchdog would fire almost immediately in real time
-and tell me where.
+The second scenario did not fail. It hung, with the test process at 99% CPU.
 
-It never fired. That non-result was the single most informative
-observation of the whole investigation. A cooperative scheduler advances
-virtual time only when every task is blocked. My watchdog was starving,
-which meant some task was running hot without ever reaching a suspension
-point. Virtual time was not looping. It was frozen. And that ruled out
-almost everything I had been imagining, because Marionette's deadlock
-detector was silent too, and now I knew why. The detector fires when all
-tasks are blocked, and one task was the opposite of blocked.
+Marionette scenarios run on a virtual clock, so I added a harness task that
+sleeps five virtual seconds and then dumps the tail of the trace. If something
+were looping in simulated time, that task would fire almost immediately in
+real time.
 
-An `lldb` attach settled it in one backtrace.
+It never fired. A cooperative scheduler advances virtual time only when every
+task is blocked, so a starved watchdog means some task is running without
+reaching a suspension point. Virtual time was frozen, not looping. That also
+explained why the deadlock detector was silent: it fires when all tasks are
+blocked, and one task was permanently runnable.
+
+Attaching `lldb` gave the location:
 
 ```text
 frame #0: Io.Event.waitTimeout at Io.zig:1828
 frame #1: server.Server.listen at server.zig:163
 ```
 
-Line 163 is inside dusty's graceful-shutdown drain.
+Line 163 is in dusty's graceful-shutdown drain:
 
 ```zig
 while (true) {
@@ -86,87 +76,66 @@ while (true) {
 }
 ```
 
-Read it the way its author surely did. While connections remain, wait for
-the next one to close, and re-check. The 100ms timeout even doubles as
-dusty's documented shutdown contract, because `waitTimeout` returns
-`error.Timeout` and the `try` propagates it out of `listen` when a
-connection never drains. It looks correct. It reads correct.
+The intent is clear: while connections remain, wait for one to close, then
+re-check. The 100 ms timeout is also the documented shutdown contract, since
+`waitTimeout` returns `error.Timeout` and the `try` propagates it out of
+`listen` when a connection fails to drain.
 
-The problem is `last_connection_closed`. It is a `std.Io.Event`, and
-`std.Io.Event` latches. Once set, it stays set until someone resets it,
-and nothing here ever resets it. `Event.waitTimeout` on a set event
-returns immediately, by documented contract. So the drain has two modes.
+The problem is that `last_connection_closed` is a `std.Io.Event`, and
+`std.Io.Event` latches. Once set it stays set until reset, and nothing here
+resets it. `waitTimeout` on a set event returns immediately, as documented. The
+loop therefore has two behaviors:
 
-- No connection has ever closed. The event is unset, the wait actually
-  blocks, and after 100ms the timeout propagates. This is the tested,
-  documented path.
-- Any connection has ever closed. The event is set. The "wait" is a
-  no-op. If a handler is still active, `remaining` never changes, and the
-  loop spins at full speed with no suspension point, forever.
+- **No connection has ever closed.** The event is unset, the wait blocks, and
+  the timeout propagates after 100 ms. This is the tested path.
+- **Some connection has closed.** The event is set and the wait returns at
+  once. If a handler is still active, `remaining` does not change, and the
+  loop spins with no suspension point.
 
-On any real server the second mode is the only mode, because some
-connection has always closed by the time you shut down.
+A server that has handled any traffic is always in the second state by the
+time it shuts down.
 
-## Why nobody ever saw it
+## Why it went unnoticed
 
-Here is the part that earns the title. On a preemptive runtime, this bug
-is nearly invisible. The drain thread spins, but the OS keeps scheduling
-the connection handlers anyway, they finish, `active_connections` hits
-zero, and the loop exits. The observable symptom is that graceful
-shutdown burns a core for its duration. Who profiles their server during
-the last two seconds of its life?
+On a preemptive runtime the drain thread spins, but the OS still schedules the
+connection handlers. They finish, `active_connections` reaches zero, and the
+loop exits. The only symptom is one core at 100% for the duration of shutdown.
 
-Under a cooperative scheduler there is no OS to rescue you. The spinning
-drain never yields, so the handler that would decrement the counter never
-runs, so the counter never reaches zero, so the drain never yields. The
-performance bug is revealed as the correctness bug it always was. This
-loop's termination has only ever been guaranteed by preemption, which is
-to say, by something outside the code.
+Under a cooperative scheduler nothing preempts the drain. It never yields, so
+the handler that would decrement the counter never runs, so the counter never
+reaches zero. The loop's termination was never a property of the code. It
+depended on the thread scheduler.
 
-There is a register-allocation-luck flavor to this that I keep coming
-back to. The earlier post in that genre was about the compiler quietly
-underwriting our correctness. This one is about the thread scheduler
-doing the same. In both cases the code carried an unstated dependency on
-machinery it never asked for, and the dependency only became visible when
-the machinery was swapped out from under it.
+Marionette's existing dusty shutdown scenario had been passing over the bug.
+It shuts down while its only connection is still open, so no close has latched
+the event and the drain blocks as intended. In a neighboring scenario,
+deterministic wake ordering let the handlers exit before the canceled accept
+loop resumed. Each scenario missed the bug by one scheduling decision.
 
-And Marionette's own existing dusty shutdown test had been passing over
-this bug the whole time, for a luck-shaped reason of its own. That
-scenario shuts down while its only connection is still open, so no close
-had ever latched the event, so the drain blocked properly. One scenario
-to the left, deterministic wake ordering happened to let handlers exit
-before the canceled accept loop resumed. The bug sat in the gap between
-two tests that each missed it by one scheduling decision.
+## What the simulator could not see
 
-## What the simulator cannot see
+The investigation also exposed a gap in Marionette. A loop with no suspension
+point is invisible from inside a cooperative simulation:
 
-I want to be honest about the uncomfortable lesson, because this
-investigation exposed a blind spot in Marionette itself.
+- The deadlock detector does not fire, because the task is runnable.
+- A watchdog task cannot report, because nothing yields to it.
+- The trace shows nothing, because only the spinning code is running and it
+  emits no events.
 
-A hot loop with no suspension point is invisible from inside a
-cooperative world. The deadlock detector cannot fire, because the task is
-runnable. A watchdog task cannot report it, because nothing ever yields
-to the watchdog. The trace cannot show it, because trace events are
-emitted by code that runs, and only one piece of code is running. The
-only observers that caught this were outside the process, `ps` showing
-99% CPU and a debugger attaching cold.
+The only signals came from outside the process: `ps` and a debugger.
 
-So the fix for the scenario was to sidestep, not to detect. The pool
-scenarios tear their server down with a process kill instead of a
-graceful cancel, which is also the more honest model of the crash they
-simulate. And the roadmap gained an item I would not have thought to
-write down a week ago, a step budget between suspension points, so a task
-that runs too long without yielding becomes a harness failure with a
-name, instead of a frozen world. Antithesis solves this class with a
-hypervisor that owns time itself. A library simulator has to settle for
-detecting the symptom, but detecting it is worth doing.
+The pool scenarios now tear the server down with a process kill instead of a
+graceful cancel, which is also the closer model of the crash they simulate.
+Marionette has since gained a
+[step budget and liveness watchdog](../run.md#step-budget), so a task that
+runs too long between suspension points becomes a named harness failure
+instead of a hang. Antithesis handles this class with a hypervisor that owns
+time. A library simulator can only detect the symptom.
 
-Both dusty findings are written up with reproduction details in
-Marionette's `FOUND_BUGS.md` as DUSTY-001 and DUSTY-002. The scenarios
-that found them are ordinary validation code, about four hundred lines
-including the byte-exact oracles, running the unmodified library. That is
-the pitch, really. The pool bug reproduces on every seed and had been
-waiting for anyone to look. The shutdown bug needed the scheduler swapped
-out from under the code before it would show itself at all. One
-afternoon, one seed, two bugs that ship in the same release. One always
-happens, and one can never happen, until the runtime changes.
+## Reproducing
+
+Both findings are recorded with reproduction details in
+[`FOUND_BUGS.md`](https://github.com/sb2bg/marionette/blob/main/FOUND_BUGS.md)
+as DUSTY-001 and DUSTY-002. The scenarios are ordinary validation code, about
+four hundred lines including byte-exact oracles, running the unmodified
+library.

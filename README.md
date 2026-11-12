@@ -24,7 +24,8 @@ failure from its recorded decisions, configuration, and trace.
 The long-term target is a deterministic `std.Io` for Zig. Today, Marionette
 provides the simulator, fault models, structured traces, replay checks, and the
 current file, network, and scheduler-backed I/O subsets needed to test real
-systems code.
+systems code. It has already found
+[confirmed bugs in unmodified third-party projects](#evidence-on-real-code).
 
 ## Why deterministic simulation?
 
@@ -34,10 +35,6 @@ test runs. In Marionette, simulated choices come from a seed and every run
 produces a structured trace. When a check fails, the same seed recreates the
 same execution for a fixed build and workload.
 
-Marionette is a library, not a production runtime or a framework that owns your
-application. Your composition root supplies explicit I/O authorities, but ordinary
-unit tests still belong in `std.testing`.
-
 ## What a failure looks like
 
 In this shortened failure trace, a crash tears an unsynced WAL record. Buggy
@@ -45,17 +42,25 @@ recovery accepts the damaged record, and a named invariant check turns the
 execution into a replayable failure:
 
 ```text
-disk.crash_write op=4 path=kv.wal offset=16 len=16 result=torn
+disk.crash_write op=6 path=kv.wal offset=16 len=16 result=torn landed_len=8
 kv.recover.record offset=16 key=2 value=0 mode=buggy_accept_magic_only
 kv.invariant_violation reason=unsynced_record_recovered
 
-marionette failure: kind=check_failed seed=12648430
+marionette failure: kind=check_failed seed=12648430 name=kv-store-bug
   error=UnsyncedRecordRecovered
   check="synced records recover and unsynced records are rejected"
 ```
 
-The trace preserves the path to the failure and the seed reproduces it. The full
-scenario lives in [`examples/kv_store.zig`](examples/kv_store.zig).
+The trace preserves the path to the failure and the seed reproduces it. With
+Zig 0.17 installed, you can produce this trace yourself from a clone:
+
+```sh
+git clone https://github.com/sb2bg/marionette && cd marionette
+zig build run-example -- kv-store-bug --seed 12648430 --expect-failure --trace
+```
+
+The full scenario lives in [`examples/kv_store.zig`](examples/kv_store.zig),
+and [the examples guide](docs/examples.md) lists the others.
 
 ## How it fits
 
@@ -71,12 +76,16 @@ Production code receives host `std.Io`, simulation receives Marionette's
 deterministic implementation. The application path stays the same while the
 test gains explicit control over failures.
 
-An abridged disk-recovery test has three pieces: initialize application state,
-drive a scenario through the application and `Control`, then check the final
-state.
+A disk-recovery test has three pieces: initialize application state from the
+simulated `Env`, drive a scenario through the application and `Control`, then
+check the final state. This excerpt omits `KVStore` itself:
 
 ```zig
 const Case = mar.SimCase(KVStore);
+
+fn init(sim: mar.Sim) !KVStore {
+    return try KVStore.init(sim.env.io(), std.Io.Dir.cwd(), sim.env.recorder());
+}
 
 fn scenario(case: *Case) !void {
     try case.app.put(1, 41, .sync);
@@ -89,6 +98,11 @@ fn scenario(case: *Case) !void {
     try case.control().process.restart(0);
     try case.app.reopen();
     try case.app.recover(.strict);
+}
+
+fn recoveredStateIsSafe(case: *const Case) !void {
+    if (case.app.valueFor(1) != 41) return error.CommittedRecordNotRecovered;
+    if (case.app.countKey(2) != 0) return error.UnsyncedRecordRecovered;
 }
 
 const checks = [_]mar.StateCheck(Case){
@@ -108,17 +122,45 @@ test "WAL recovery is deterministic" {
 }
 ```
 
-The complete, runnable version is
-[`examples/kv_store.zig`](examples/kv_store.zig). Every run records semantic
-choices on the first execution, exact-replays them on the second, and compares
-traces; `fuzz` repeats that across derived seeds, and the same harness replays
-and reduces retained capsules. A task that finds a violation calls
+Every run executes twice: the first execution records its semantic choices,
+the second replays them exactly, and the two traces must match. `fuzz` repeats
+that across derived seeds. A task that finds a violation calls
 `control.failRun(err)` instead of panicking, so the failure stays replayable.
-Advanced harnesses can supply a strictly ordered `seed_schedule` to reset
-the random stream at a simulated-time/random-call microstep. Schedules are
-same-build exploration controls; recorded decisions are the replay authority.
-Versioned [replay capsules](docs/decision-tapes.md) persist those decisions,
-including application random bytes, for a pinned build and workload.
+
+Recorded decisions persist as versioned
+[replay capsules](docs/decision-tapes.md), which the same harness replays and
+reduces for a pinned build and workload. The
+[simulation runner guide](docs/run.md) covers seed schedules and the other
+exploration controls.
+
+## Evidence on real code
+
+Marionette's boundaries are exercised against pinned, unmodified Zig projects,
+not only simulator-native examples. Two bugs it found in `lalinsky/dusty` are
+now fixed upstream:
+
+- The client connection pool never evicted a dead connection, so a client
+  could not recover after a server crash.
+- Graceful shutdown with an active handler
+  [spun forever on a latched event](docs/blog/a-graceful-shutdown-that-only-worked-because-of-thread-preemption.md).
+
+| Boundary                                      | Validation target    |
+| --------------------------------------------- | -------------------- |
+| Storage and crash recovery                    | `xit-vcs/xitdb`      |
+| Cooperative concurrency                       | `g41797/mailbox`     |
+| HTTP over `std.Io.net`                        | `lalinsky/dusty`     |
+| Queue protocol and process restart            | `g41797/beanstalkz`  |
+| PostgreSQL client protocol and error recovery | `karlseguin/pg.zig`  |
+| Redis retries, pipelining, and pool recovery  | `lalinsky/redis.zig` |
+
+Each target runs from a `zig build validate-*` step. The PostgreSQL and Redis
+clients talk to scripted protocol peers, so those rows cover selected client
+behavior, not complete database servers or TLS. Ochi validation returns when
+Ochi supports Zig 0.17.
+
+The [findings ledger](FOUND_BUGS.md) separates confirmed bugs from simulator
+boundaries and harness mistakes. That includes Marionette's own: a 5,000-case
+[campaign](docs/campaigns.md) caught a false positive in its xitdb oracle.
 
 ## Install
 
@@ -148,69 +190,43 @@ const mar = @import("marionette");
 
 ## What it can simulate
 
-- Seeded randomness, virtual time, typed decision tapes, exact choice replay,
-  and byte-identical structured traces.
-- A directory-aware `std.Io.File` / `Dir` subset with lost, torn, reordered,
-  corrupt, and failed disk operations.
-- `std.Io.net` streams over TCP-lite: hosts own their addresses, a push-based
-  fabric carries handshakes, ACKs, windows, retransmissions, `FIN`, and `RST`,
-  and partitions, isolated nodes, cut and degraded links, holds, and rejects are
-  fault handles that produce silence rather than invented errors. Every
-  packet's fate is in the trace, and failures end with a `netstat` table.
-- Cooperative `std.Io` tasks, groups, cancellation, and futex waits used by
-  `Mutex` / `Condition` code.
-- Structured deadlock and scheduler failures with compact wait-state traces,
-  deterministic step budgets that make yielding livelocks replayable, and an
-  opt-in worker watchdog for code that never yields.
-- One typed `mar.Harness` per scenario: run, fuzz, replay, reduce, campaigns,
-  and crash-point sweeps with the same checks, outcome capture, typed inputs,
-  and reruns from a build option (`-Dmarionette-seed`) without editing code.
-- Unattended campaigns that deduplicate failures, retain replay capsules,
-  reduce each new failure, report throughput, and resume after a kill. Retained
-  failures replay and reduce from a fresh process.
-- Deterministic allocation faults and an explicit transition from fault
-  exploration to liveness checking.
-- Experimental typed endpoints for testing protocol and state-machine behavior
-  above the wire.
-
-## Evidence on real code
-
-Marionette's boundaries are exercised against pinned, unmodified Zig projects,
-not only simulator-native examples:
-
-| Boundary                           | Validation target     |
-| ---------------------------------- | --------------------- |
-| Storage and crash recovery         | `xit-vcs/xitdb` (Ochi awaits upstream Zig 0.17 support) |
-| Cooperative concurrency            | `g41797/mailbox`      |
-| HTTP over `std.Io.net`             | `lalinsky/dusty`      |
-| Queue protocol and process restart | `g41797/beanstalkz`   |
-| PostgreSQL client protocol and error recovery | `karlseguin/pg.zig` |
-| Redis retries, pipelining, and pool recovery | `lalinsky/redis.zig` |
-
-These validations have shown robust behavior and uncovered confirmed bugs in real third-party code. The [findings ledger](FOUND_BUGS.md) distinguishes confirmed system-under-test bugs from simulator boundaries and harness/model mistakes.
-
-`zig build validate-pg` and `zig build validate-redis`
-exercise unmodified clients against scripted protocol peers, including fragmented
-and truncated replies. These cover selected client behavior rather than complete
-database servers or TLS. The Redis lost-reply case characterizes automatic
-reexecution of `INCR`; it does not assert an exactly-once guarantee.
-
-`zig build validate-campaigns` runs the full campaign workflow on xitdb and
-redis.zig: a campaign kills itself partway, a fresh process resumes it, and
-another replays and reduces every retained failure from its capsule alone. A
-5,000-case run of that workflow caught a false positive in Marionette's own
-xitdb oracle (XITDB-003), which is now fixed.
+- **Determinism core:** seeded randomness, virtual time, typed decision tapes,
+  exact choice replay, and byte-identical structured traces.
+- **Disk:** a directory-aware `std.Io.File` / `Dir` subset with lost, torn,
+  reordered, corrupt, and failed operations, plus crash-point sweeps.
+  ([fault model](docs/disk-fault-model.md))
+- **Network:** `std.Io.net` streams over a TCP-lite fabric with handshakes,
+  windows, retransmission, `FIN`, and `RST`. Partitions, cut or degraded links,
+  holds, and rejects produce silence, not invented errors, and every packet's
+  fate is in the trace. ([network model](docs/network.md))
+- **Scheduler:** cooperative `std.Io` tasks, groups, cancellation, and the
+  futex waits behind `Mutex` / `Condition`. Deadlocks and yielding livelocks
+  become structured, replayable failures, and an opt-in watchdog catches code
+  that never yields.
+- **Memory:** deterministic allocation faults.
+- **Harness:** one typed `mar.Harness` per scenario runs, fuzzes, replays, and
+  reduces with the same checks. `-Dmarionette-seed` reruns a seed without
+  editing code.
+- **Campaigns:** unattended runs that deduplicate failures, retain replay
+  capsules, reduce each new failure, and resume after a kill.
+  ([campaigns](docs/campaigns.md))
+- **Experimental:** typed endpoints for testing protocol and state-machine
+  behavior above the wire.
 
 ## Status
 
-Marionette is alpha software. It is a `0.x` release with no API stability guarantee before 1.0.
+Marionette is alpha software. It is a `0.x` release with no API stability
+guarantee before 1.0.
 
-The simulator covers deliberate subsets of `std.Io`, it is not syscall
+It is a library, not a production runtime or a framework that owns your
+application. Your composition root supplies explicit I/O authorities, and
+ordinary unit tests still belong in `std.testing`.
+
+The simulator covers deliberate subsets of `std.Io`. It is not syscall
 interception and cannot make arbitrary nondeterministic code deterministic. It
 does not model preemptive OS-thread scheduling, the CPU memory model, or real
 DNS. Scheduler-backed fibers are tested on Linux and macOS, and the x86_64 Windows
-fiber path is currently disabled. Typed `Endpoint(Message)` networking remains
-experimental.
+fiber path is currently disabled.
 
 For exact contracts and unsupported behavior, see the
 [`std.Io.net` conformance matrix](docs/std-io-net-conformance.md),
@@ -218,17 +234,17 @@ For exact contracts and unsupported behavior, see the
 
 ## Documentation
 
-- **Start -** [examples](docs/examples.md) and the [simulation runner](docs/run.md)
-- **Understand the design -** [architecture](docs/architecture.md) and [determinism contract](docs/determinism.md)
-- **Use the library -** [API reference](docs/api.md), [campaigns](docs/campaigns.md), [determinism contract](docs/determinism.md), and [trace format](docs/trace-format.md)
-- **Follow the project -** [roadmap](ROADMAP.md), [findings](FOUND_BUGS.md), and the [technical blog](docs/blog/index.md)
-- **Contribute -** [local verification](docs/development.md)
+- **Start:** [examples](docs/examples.md) and the [simulation runner](docs/run.md)
+- **Understand the design:** [architecture](docs/architecture.md) and [determinism contract](docs/determinism.md)
+- **Use the library:** [API reference](docs/api.md), [campaigns](docs/campaigns.md), and [trace format](docs/trace-format.md)
+- **Follow the project:** [roadmap](ROADMAP.md), [findings](FOUND_BUGS.md), and the [technical blog](docs/blog/index.md)
+- **Contribute:** [local verification](docs/development.md)
 
 The complete documentation is published at [sb2bg.github.io/marionette](https://sb2bg.github.io/marionette/).
 
 ## Acknowledgments
 
-Marionette builds on the deterministic simulation testing tradition of [FoundationDB](https://apple.github.io/foundationdb/testing.html), [TigerBeetle](https://tigerbeetle.com/blog/2023-03-28-random-fuzzy-thoughts), and Antithesis.
+Marionette builds on the deterministic simulation testing tradition of [FoundationDB](https://apple.github.io/foundationdb/testing.html), [TigerBeetle](https://tigerbeetle.com/blog/2023-03-28-random-fuzzy-thoughts), and [Antithesis](https://antithesis.com/).
 
 ## License
 

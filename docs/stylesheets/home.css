@@ -1,0 +1,512 @@
+/* Landing page only. Loaded by overrides/home.html. */
+
+/* Collapse Material's content area; keep the nav drawer working on mobile. */
+.md-main__inner {
+  margin: 0;
+}
+
+.md-content,
+.md-sidebar--secondary {
+  display: none;
+}
+
+@media screen and (min-width: 76.25em) {
+  .md-sidebar--primary {
+    display: none;
+  }
+}
+
+.md-header,
+.md-tabs {
+  background-color: var(--mar-ink);
+}
+
+.mh {
+  color: var(--mar-umber);
+  font-family: "Lato", -apple-system, "Helvetica Neue", arial, sans-serif;
+  font-size: 16px;
+  line-height: 1.6;
+}
+
+.mh h1,
+.mh h2,
+.mh h3 {
+  font-family: var(--mar-heading-font);
+  font-weight: 700;
+  margin: 0;
+}
+
+.mh p {
+  margin: 0;
+}
+
+.mh code {
+  background: none;
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.9em;
+  padding: 0;
+}
+
+.mh a {
+  color: var(--mar-rust);
+}
+
+/* Buttons */
+
+.mh-btn {
+  border-radius: 4px;
+  display: inline-block;
+  font-family: var(--mar-heading-font);
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  padding: 10px 24px;
+  text-decoration: none;
+  text-transform: uppercase;
+  transition: background-color 0.15s ease, transform 0.15s ease;
+}
+
+.mh .mh-btn {
+  color: var(--mar-cream);
+}
+
+.mh-btn:hover {
+  transform: translateY(-1px);
+}
+
+.mh-btn--primary {
+  background: var(--mar-rust);
+}
+
+.mh-btn--primary:hover {
+  background: var(--mar-rust-dark);
+}
+
+.mh-btn--secondary {
+  background: var(--mar-umber);
+}
+
+.mh-btn--secondary:hover {
+  background: #2f2a29;
+}
+
+/* Hero */
+
+.mh-hero {
+  background: var(--mar-ink);
+  border-top: 3px solid var(--mar-amber);
+  color: var(--mar-taupe);
+  overflow: hidden;
+  position: relative;
+  text-align: center;
+}
+
+.mh-hero__stage {
+  height: 100%;
+  inset: 0;
+  pointer-events: none;
+  position: absolute;
+  width: 100%;
+}
+
+.mh-hero__inner {
+  padding: 120px 16px 110px;
+  position: relative;
+}
+
+.mh .mh-hero__title {
+  color: var(--mar-cream);
+  font-size: clamp(50px, 12vw, 98px);
+  letter-spacing: -0.01em;
+  line-height: 1.1;
+}
+
+.mh-hero__tagline {
+  font-size: clamp(19px, 3.4vw, 28px);
+  margin-top: 14px !important;
+}
+
+.mh-hero__tagline code {
+  color: var(--mar-cream);
+}
+
+.mh-hero__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  justify-content: center;
+  margin-top: 30px !important;
+}
+
+.mh-hero__actions .mh-btn {
+  font-size: 17px;
+  padding: 12px 30px;
+}
+
+.mh-hero__links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 22px;
+  justify-content: center;
+  margin-top: 90px !important;
+}
+
+.mh .mh-hero__links a {
+  color: var(--mar-taupe);
+  font-size: 15px;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.mh .mh-hero__links a:hover {
+  color: var(--mar-cream);
+}
+
+.mh-hero__title,
+.mh-hero__tagline,
+.mh-hero__actions,
+.mh-hero__links {
+  animation: mh-rise 0.7s cubic-bezier(0.2, 0.7, 0.2, 1) both;
+}
+
+.mh-hero__tagline {
+  animation-delay: 0.08s;
+}
+
+.mh-hero__actions {
+  animation-delay: 0.16s;
+}
+
+.mh-hero__links {
+  animation-delay: 0.3s;
+}
+
+@keyframes mh-rise {
+  from {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+}
+
+/* Simulation readout under the hero animation */
+
+.mh-hero__sim {
+  bottom: 10px;
+  color: rgba(179, 156, 147, 0.6);
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  left: 16px;
+  position: absolute;
+  text-align: left;
+}
+
+.mh-hero__sim button {
+  background: none;
+  border: 0;
+  border-bottom: 1px dotted currentColor;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+  margin-left: 12px;
+  padding: 0;
+}
+
+.mh-hero__sim button:hover {
+  color: var(--mar-amber);
+}
+
+/* Command band */
+
+.mh-band {
+  align-items: center;
+  background: var(--mar-slate);
+  color: var(--mar-taupe);
+  display: flex;
+  flex-wrap: wrap;
+  font-size: 14px;
+  gap: 6px 14px;
+  justify-content: center;
+  padding: 18px 16px;
+}
+
+.mh .mh-band__cmd {
+  color: var(--mar-cream);
+  font-size: 13.5px;
+  overflow-wrap: anywhere;
+}
+
+.mh-band__copy {
+  background: none;
+  border: 1px solid rgba(179, 156, 147, 0.5);
+  border-radius: 3px;
+  color: var(--mar-taupe);
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  min-width: 56px;
+  padding: 1px 8px;
+}
+
+.mh-band__copy:hover {
+  border-color: var(--mar-cream);
+  color: var(--mar-cream);
+}
+
+/* Sections */
+
+.mh-section {
+  padding: 84px 16px;
+}
+
+.mh-section--light {
+  background: var(--mar-cream);
+  color: var(--mar-umber);
+}
+
+.mh-section--dark {
+  background: var(--mar-ink);
+  color: var(--mar-cream);
+}
+
+.mh-section--slate {
+  background: var(--mar-slate);
+  color: var(--mar-taupe);
+}
+
+.mh-wrap {
+  margin: 0 auto;
+  max-width: 1040px;
+}
+
+.mh-section h2 {
+  font-size: 26px;
+  text-align: center;
+}
+
+.mh-section--light h2,
+.mh-section--light h3 {
+  color: var(--mar-slate);
+}
+
+.mh-section--dark h2 {
+  color: #e0694c;
+}
+
+.mh-section--slate h2 {
+  color: var(--mar-cream);
+}
+
+.mh-lead {
+  margin: 26px auto 0 !important;
+  max-width: 760px;
+  text-align: center;
+}
+
+.mh-grid {
+  display: grid;
+  gap: 44px 56px;
+  margin-top: 60px;
+}
+
+@media (min-width: 760px) {
+  .mh-grid--2 {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .mh-grid--3 {
+    grid-template-columns: repeat(3, 1fr);
+  }
+}
+
+.mh-item {
+  display: flex;
+  gap: 18px;
+}
+
+.mh-item__icon,
+.mh-link svg {
+  fill: none;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.mh-item__icon {
+  color: var(--mar-rust);
+  flex: none;
+  height: 24px;
+  margin-top: 2px;
+  stroke-width: 2;
+  width: 24px;
+}
+
+.mh-section h3 {
+  font-size: 18px;
+  margin-bottom: 8px;
+}
+
+.mh-item__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 20px !important;
+}
+
+.mh-col h3 {
+  color: var(--mar-cream);
+}
+
+.mh-col p {
+  color: var(--mar-taupe);
+}
+
+/* Trace panel */
+
+.mh-trace {
+  background: #181b22;
+  border: 1px solid #2a2e3a;
+  border-radius: 8px;
+  margin: 48px auto 0;
+  max-width: 860px;
+  overflow: hidden;
+}
+
+.mh-trace__bar {
+  align-items: center;
+  background: #1f232c;
+  border-bottom: 1px solid #2a2e3a;
+  color: #7d8194;
+  display: flex;
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-size: 12px;
+  gap: 7px;
+  padding: 9px 14px;
+}
+
+.mh-trace__bar i {
+  background: #3a3f4e;
+  border-radius: 50%;
+  height: 10px;
+  width: 10px;
+}
+
+.mh-trace__bar span {
+  margin-left: 8px;
+}
+
+.mh-trace pre {
+  color: #a9adbd;
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 13px;
+  line-height: 1.75;
+  margin: 0;
+  overflow-x: auto;
+  padding: 18px 20px 20px;
+}
+
+.t-ev {
+  color: var(--mar-cream);
+}
+
+.t-warn {
+  color: var(--mar-amber);
+}
+
+.t-fail {
+  color: #ee7355;
+  font-weight: 700;
+}
+
+.t-seed {
+  border-bottom: 1px dashed var(--mar-amber);
+  color: var(--mar-amber);
+}
+
+/* Open source links */
+
+.mh-grid--links {
+  text-align: center;
+}
+
+.mh .mh-link {
+  color: var(--mar-cream);
+  font-family: var(--mar-heading-font);
+  font-weight: 700;
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+
+.mh-link svg {
+  color: var(--mar-taupe);
+  display: block;
+  height: 68px;
+  margin: 0 auto 18px;
+  stroke-width: 1.6;
+  transition: color 0.2s ease, transform 0.2s ease;
+  width: 68px;
+}
+
+.mh-link:hover svg {
+  color: var(--mar-amber);
+  transform: translateY(-3px);
+}
+
+/* Footer */
+
+.mh-footer {
+  background: var(--mar-ink);
+  color: rgba(255, 253, 244, 0.75);
+  font-size: 13px;
+  padding: 22px 16px;
+  text-align: center;
+}
+
+/* Scroll reveal: only armed once the script is running. */
+
+.mh--armed .mh-reveal {
+  opacity: 0;
+  transform: translateY(18px);
+  transition: opacity 0.6s ease, transform 0.6s cubic-bezier(0.2, 0.7, 0.2, 1);
+}
+
+.mh--armed .mh-reveal.is-in {
+  opacity: 1;
+  transform: none;
+}
+
+@media (max-width: 759px) {
+  .mh-hero__inner {
+    padding: 150px 16px 96px;
+  }
+
+  .mh-hero__links {
+    margin-top: 56px !important;
+  }
+
+  .mh-hero__sim-counts {
+    display: none;
+  }
+
+  .mh-section {
+    padding: 60px 16px;
+  }
+
+  .mh-grid {
+    margin-top: 44px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mh-hero__title,
+  .mh-hero__tagline,
+  .mh-hero__actions,
+  .mh-hero__links {
+    animation: none;
+  }
+
+  .mh-btn,
+  .mh-link svg {
+    transition: none;
+  }
+}

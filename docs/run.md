@@ -1,9 +1,12 @@
 # Running Scenarios
 
-`runSimCase` is the single scenario runner. It records a semantic decision tape
-during the first execution, exact-replays it during the second, and compares
-byte-identical traces. Scenario and check errors are returned as data;
-allocation or trace-infrastructure errors remain Zig errors.
+Every scenario runs twice. The first execution records a semantic decision
+tape, the second replays it exactly, and the two traces must be byte-identical.
+Scenario and check errors are returned as data. Allocation and
+trace-infrastructure errors remain Zig errors.
+
+[`mar.Harness`](#one-typed-harness) is the typed entry point. `runSimCase` is
+the runner underneath it and takes the same pieces as one config value.
 
 ## Define A Case
 
@@ -25,7 +28,7 @@ fn safe(case: *const Case) !void {
 }
 ```
 
-Run it with typed simulation options:
+Run it directly with `runSimCase`:
 
 ```zig
 const checks = [_]mar.StateCheck(Case){
@@ -98,8 +101,10 @@ and `mar.repro.identity(repro, sut)` builds a `ReplayIdentity` from the
 consumer's Git revision. A small executable around `mar.cli.run(H, ...)` gives
 `rerun <seed>`, `replay <capsule.json>`, and `reduce <capsule.json>` commands.
 
+### Cleanup
+
 The runner owns world and application cleanup. If the app type defines
-`deinit`, it runs before each world is destroyed and remains part of replay
+`deinit`, it runs before each world is destroyed and is part of the replay
 comparison.
 
 ## Property Lifecycle
@@ -120,23 +125,34 @@ const checks = [_]mar.StateCheck(Case){
 };
 ```
 
-`.after_init` runs after successful initialization and before the scenario.
-`.after_scenario` is the default and runs after a successful scenario.
-`.both` runs at each lifecycle boundary. `.checkpoint` runs only at explicit
-`case.checkpoint("semantic.id")` calls; `.always` runs at all three kinds of
-boundary. Within a boundary, checks run in declaration order. The first failure stops later checks and the scenario if it has not
-started. Successfully initialized application state is cleaned up exactly
-once per execution, including failed checks; cleanup remains part of replay.
-Initialization and scenario errors skip subsequent boundaries. Scheduler
-failures detected during a check take precedence over its returned error.
+| Phase              | Runs                                                           |
+| ------------------ | -------------------------------------------------------------- |
+| `.after_init`      | After successful initialization, before the scenario.          |
+| `.after_scenario`  | After a successful scenario. This is the default.              |
+| `.both`            | At both lifecycle boundaries above.                            |
+| `.checkpoint`      | Only at explicit `case.checkpoint("semantic.id")` calls.       |
+| `.always`          | At all three kinds of boundary.                                |
 
-Before invoking a check, the runner records `run.check` with its ID and phase.
-This identifies the boundary even if the callback never returns. Checks should
-inspect state without advancing the simulation or mutating the application;
-recording diagnostics is supported. These boundaries do not drain tasks or
-imply quiescence. They are harness call boundaries, not automatic checks after
-every scheduler step. See [Reduction and Explanation](reduction-and-explanation.md) for explicit
-checkpoints, action groups, reduction, artifacts, and managed process cleanup.
+Ordering and failure rules:
+
+- Within a boundary, checks run in declaration order.
+- The first failure stops later checks, and stops the scenario if it has not
+  started.
+- Successfully initialized application state is cleaned up exactly once per
+  execution, including after failed checks. Cleanup is part of replay.
+- Initialization and scenario errors skip subsequent boundaries.
+- A scheduler failure detected during a check takes precedence over the
+  check's returned error.
+
+Before invoking a check, the runner records `run.check` with its ID and phase,
+which identifies the boundary even if the callback never returns.
+
+Checks should inspect state without advancing the simulation or mutating the
+application. Recording diagnostics is supported. Boundaries are harness call
+points: they do not drain tasks, imply quiescence, or run after every
+scheduler step. See [Reduction and Explanation](reduction-and-explanation.md)
+for explicit checkpoints, action groups, reduction, artifacts, and managed
+process cleanup.
 
 Capsules retain failure IDs and lifecycle trace events; callbacks and their
 phase configuration remain part of the pinned harness build. Supply the same
@@ -180,12 +196,24 @@ adds or removes an earlier random call can shift later microsteps.
 
 ## Outcomes
 
+`RunReport` is either `passed` or `failed`. The failure kinds are:
+
+| Group                 | Kinds                                                                          |
+| --------------------- | ------------------------------------------------------------------------------ |
+| Scenario and checks   | `scenario_error`, `check_failed`, `task_failed`, `resource_leak`               |
+| Scheduler             | `scheduler_deadlock`, `scheduler_error`, `step_budget_exceeded`                |
+| Watchdog              | `non_yielding`, `livelock`, `worker_crashed`                                   |
+| Replay                | `replay_diverged`, `determinism_mismatch`, `first_run_failed`, `second_run_failed` |
+| Infrastructure        | `recording_failed`, `unsupported_operation`                                    |
+
+### Resource Checks
+
 Set `.check_resources = true` in the runner configuration to check simulated
 handles after a successful scenario, named checks, and `App.deinit`, before
-world teardown. The default is `false`, allowing scenarios to finish with
+world teardown. The default is `false`, which lets scenarios finish with
 services running. Leaks produce `resource_leak` with error name `ResourceLeak`.
-Existing scenario/check failures take precedence. This also works with the
-watchdog and expectation/fuzz helpers.
+Scenario and check failures take precedence. The option also works with the
+watchdog and the expectation and fuzz helpers.
 
 For an explicit checkpoint, call `try sim.control.checkResources()` after
 application cleanup. It checks all processes, records diagnostics, and returns
@@ -193,34 +221,20 @@ application cleanup. It checks all processes, records diagnostics, and returns
 scenario or named check keeps its usual `scenario_error` or `check_failed`
 classification.
 
-Checks cover live simulated files, directories, listeners, and client/accepted
-sockets. Pending accepts belong to their listener; closed sockets awaiting
-internal retirement are excluded. Process kill, disk crash, and the disk
-model's deletion semantics retire handles, so those no longer appear. This
-checks current modeled ownership, not every historical missing close. Host
-descriptors, tasks/futures, memory, typed endpoints, and arbitrary user
-resources are outside this check. Allocation-site stacks are not captured.
+Scope:
 
-`RunReport` is either `passed` or `failed`.
+- **Covered:** live simulated files, directories, listeners, and client and
+  accepted sockets. Pending accepts belong to their listener.
+- **Excluded:** closed sockets awaiting internal retirement, and handles
+  retired by process kill, disk crash, or the disk model's deletion semantics.
+- **Not checked:** host descriptors, tasks and futures, memory, typed
+  endpoints, and arbitrary user resources. Allocation-site stacks are not
+  captured.
 
-Failure kinds are:
+The check reports current modeled ownership, not every historical missing
+close.
 
-- `resource_leak`;
-- `scenario_error`;
-- `check_failed`;
-- `scheduler_deadlock`;
-- `scheduler_error`;
-- `non_yielding`;
-- `livelock`;
-- `worker_crashed`;
-- `step_budget_exceeded`;
-- `replay_diverged`;
-- `determinism_mismatch`;
-- `first_run_failed`;
-- `second_run_failed`;
-- `task_failed`;
-- `recording_failed`;
-- `unsupported_operation`.
+### Diagnosis
 
 `RunFailure.writeSummary` writes a compact replay line, and
 `RunFailure.writeDiagnosis` explains the failure boundary after it:
@@ -242,17 +256,24 @@ naming a `TraceFocus`: `node:<id>` (`node=`, `host=`, `from=`, `to=`, `owner=`),
 `op:<id>` (disk operation ids), `path:<path>` (`path=` or `new_path=`), or
 `fault:<id>` (network fault handles and `fault_event=` references).
 
+### Unmodeled Operations
+
 Set `SimulateOptions.strict_capabilities = true` to fail a run as
 `unsupported_operation` when application code touches an operation the
-simulator does not model, even if the application handles the error, so a
-passing run cannot silently depend on an unmodeled fallback. `error_name`
-names the operation. Without it the operation fails as a host without the
-feature would and the trace records `io.unmodeled`, which keeps intentional
-feature-absence tests possible. A passed or failed
-report owns the first execution's decision tape; a replay divergence also owns
-the expected and actual decision boundaries. `takeDecisionTape` transfers tape
-ownership. All remaining metadata, traces, and tape storage live until
-`RunReport.deinit`.
+simulator does not model, even if the application handles the error. A passing
+run then cannot depend on an unmodeled fallback. `error_name` names the
+operation.
+
+Without the option, the operation fails as it would on a host without the
+feature and the trace records `io.unmodeled`. That keeps intentional
+feature-absence tests possible.
+
+### Ownership
+
+A passed or failed report owns the first execution's decision tape. A replay
+divergence also owns the expected and actual decision boundaries.
+`takeDecisionTape` transfers tape ownership. All remaining metadata, traces,
+and tape storage live until `RunReport.deinit`.
 
 See [Decision Tapes](decision-tapes.md) for entry semantics and direct replay.
 
@@ -292,10 +313,10 @@ count returns `InvalidSeedShard`. Empty shards succeed without running a case.
 
 ## Fault Coverage
 
-A passing run only shows fault tolerance if the faults actually did something.
-A crash with no pending writes, or a partition that carried no traffic, passes
-the same invariants as a run with no faults at all. `faultCoverage(trace)`
-counts the injected faults in a trace without allocating:
+A passing run shows fault tolerance only if the faults had an effect. A crash
+with no pending writes, or a partition that carried no traffic, passes the
+same invariants as a run with no faults. `faultCoverage(trace)` counts the
+injected faults in a trace without allocating:
 
 ```zig
 var report = try mar.runSimCase(config);
@@ -304,16 +325,23 @@ const coverage = try mar.faultCoverage(report.passed.trace);
 try std.testing.expect(coverage.crash_lost_writes + coverage.crash_torn_writes > 0);
 ```
 
-`FaultCoverage` counts disk crashes and partitions as injections, and the
-effects an application could observe: writes a crash lost, tore, or reordered;
-lost metadata; disk read and write errors; corrupt reads; writes refused by a
-full disk; network drops;
-process kills; and injected allocation failures. `fired()` is true when any
-effect was counted. A disk crash restarts every process, so its own kills are
-not counted separately: a crash with nothing pending is a clean restart and
-does not make `fired()` true. `summarize` reports the same counts, and the
-`--summary` output ends with a `trace.faults` line. Campaigns total coverage
-across cases; see [Campaigns](campaigns.md#fault-coverage).
+`FaultCoverage` counts disk crashes and partitions as injections. It also
+counts the effects an application could observe:
+
+- writes a crash lost, tore, or reordered, and lost metadata;
+- disk read and write errors, corrupt reads, and writes refused by a full
+  disk;
+- network drops;
+- process kills;
+- injected allocation failures.
+
+`fired()` is true when any effect was counted. A disk crash restarts every
+process, so its kills are not counted separately: a crash with nothing pending
+is a clean restart and does not make `fired()` true.
+
+`summarize` reports the same counts, and `--summary` output ends with a
+`trace.faults` line. Campaigns total coverage across cases; see
+[Campaigns](campaigns.md#fault-coverage).
 
 ## Crash-Point Sweeps
 
@@ -334,45 +362,65 @@ fn scenario(case: *Case) !void {
 try mar.expectCrashPointsPass(config, .{ .profile = .lost_write });
 ```
 
-A sweep names its crash profile (`clean`, `lost_write`, `torn_write`, or
-`mixed`; see [Crash profiles](disk-fault-model.md#crash-profiles)).
-`armCrashPoint` applies that profile's crash-time rates and arms
-`crashAfterOps(k)` for the sweep's current point `k`; it does nothing in an
-ordinary run, so the same scenario works in both.
-`finishCrashPoint` cancels its crash if it has not fired, so recovery code after it
-runs normally; the runner also cancels it when the scenario returns or fails,
-so checks and cleanup never run with that sweep crash armed. Its firing outcome
-survives recovery rearming; manual crashes and replacement requests do not count
-as its firing, and finishing leaves unrelated requests alone.
-`sweepCrashPoints(config, CrashSweepOptions)`
-tries points 0, 1, 2, and so on until one where the armed crash never fired,
-and returns the first failing report instead of stopping at an error. Each point
-is an ordinary recorded and exact-replayed run whose point and profile are the
-`marionette.crash_point` and `marionette.crash_profile` run attributes, so a
-failing point's capsule replays that point under the same semantics. With `artifacts` in the config, the first failing point is written
-there; `include_passes` returns `InvalidCrashSweepArtifacts`, because every
-point cannot share one directory. A scenario that never arms returns
-`CrashPointNotArmed`, and `max_points` (1024 by default) bounds a workload that
-never finishes.
+A sweep names its crash profile: `clean`, `lost_write`, `torn_write`, or
+`mixed`. See [Crash profiles](disk-fault-model.md#crash-profiles).
 
-A passing sweep is evidence only if crashes acted on something. The result
-counts `points`, `injected` points where the armed crash fired, `eligible`
-injected points with pending state, and `effective` points whose crash lost,
-tore, reordered, or rolled back pending state, with summed `effects`.
-Only the sweep's tracked requests count; crashes during setup, recovery,
-or on another storage domain cannot contribute effects.
+### Arming And Finishing
+
+- `armCrashPoint` applies the profile's crash-time rates and arms
+  `crashAfterOps(k)` for the sweep's current point `k`. It does nothing in an
+  ordinary run, so the same scenario works in both.
+- `finishCrashPoint` cancels the armed crash if it has not fired, so recovery
+  code after it runs normally. It returns `true` when the armed crash fired.
+- The runner also cancels the crash when the scenario returns or fails, so
+  checks and cleanup never run with a sweep crash armed.
+- The firing outcome survives recovery rearming. Manual crashes and
+  replacement requests do not count as its firing, and finishing leaves
+  unrelated requests alone.
+- Sweep arming is tracked separately from ordinary disk faults.
+  `DiskControl.crashAfterOps` in setup does not replace `armCrashPoint`, and
+  crashes before arming or after finishing do not extend the sweep.
+
+### Running A Sweep
+
+`sweepCrashPoints(config, CrashSweepOptions)` tries points 0, 1, 2, and so on
+until a point where the armed crash never fired. It returns the first failing
+report instead of stopping at an error.
+
+- Each point is an ordinary recorded and exact-replayed run. Its point and
+  profile are the `marionette.crash_point` and `marionette.crash_profile` run
+  attributes, so a failing point's capsule replays that point under the same
+  semantics.
+- With `artifacts` in the config, the first failing point is written there.
+  `include_passes` returns `InvalidCrashSweepArtifacts`, because the points
+  cannot share one directory.
+- A scenario that never arms returns `CrashPointNotArmed`.
+- `max_points` (1024 by default) bounds a workload that never finishes.
+
+### Requiring Effects
+
+A passing sweep is evidence only if the crashes acted on something. The result
+counts:
+
+| Field        | Meaning                                                                     |
+| ------------ | --------------------------------------------------------------------------- |
+| `points`     | Points tried.                                                               |
+| `injected`   | Points where the armed crash fired.                                         |
+| `eligible`   | Injected points with pending state.                                         |
+| `effective`  | Points whose crash lost, tore, reordered, or rolled back pending state.     |
+| `effects`    | Summed effects across points.                                               |
+
+Only the sweep's tracked requests count. Crashes during setup, during
+recovery, or on another storage domain contribute no effects.
+
 `.require = .data`, `.metadata`, or `.data_and_metadata` turns a sweep that
 passed without such effects into `error.CrashEffectRequirementUnmet`.
-
-Sweep arming and completion are tracked separately from ordinary disk faults:
-`DiskControl.crashAfterOps` in setup does not replace `armCrashPoint`, and
-crashes before arming or after finishing do not extend the sweep.
 
 ## Step Budget
 
 A task that keeps sleeping, waking a peer, or retrying never deadlocks, so
-without a bound it simply runs forever. Set a deterministic budget on the
-simulation to turn that into an ordinary failure:
+without a bound it runs forever. Set a deterministic budget on the simulation
+to turn that into an ordinary failure:
 
 ```zig
 .simulate = mar.World.SimulateOptions{ .step_budget = 100_000 },
@@ -395,11 +443,13 @@ stopped and is not retried.
 
 The count depends only on the decisions, so both executions stop at the same
 step. Unlike a watchdog `livelock`, the decision tape is complete: the failure
-encodes as a replay capsule, replays exactly, and can be reduced. Choose a
-budget well above what passing runs use; a passing run's trace does not depend
-on the budget. Code that never yields takes no steps, so it still needs the
-watchdog below. An unset budget (the default) is omitted from serialized
-options, so earlier artifacts keep their bytes.
+encodes as a replay capsule, replays exactly, and can be reduced.
+
+- Choose a budget well above what passing runs use. A passing run's trace does
+  not depend on the budget.
+- Code that never yields takes no steps, so it still needs the watchdog below.
+- An unset budget (the default) is omitted from serialized options, so earlier
+  artifacts keep their bytes.
 
 ## Liveness Watchdog
 
@@ -422,18 +472,28 @@ activity as `livelock`. Completed trace events are copied from shared memory
 and a final `watchdog.non_yielding` or `watchdog.livelock` event identifies the
 classification.
 
-The watchdog is available on Linux, macOS, FreeBSD, NetBSD, OpenBSD,
-DragonFly BSD, and illumos. Its deadlines use host monotonic time and do not
-enter simulated time or deterministic choices. It uses `fork`, so enable it
-from a single-threaded harness process before starting unrelated host threads.
-Without `.watchdog`, execution and allocator behavior are unchanged.
-Completed workers publish their full decision tape and use exact replay.
-Terminated workers set `tape_complete = false` and retain same-seed trace-prefix
-replay; an unexpected worker exit is `worker_crashed` and must reproduce its
-exact trace. Incomplete tapes cannot be encoded as replay capsules. The
-`result_capacity` bounds the encoded completed result, including decisions;
-overflow returns `WatchdogTraceTooLarge`. See
-[Decision Tapes And Replay Capsules](decision-tapes.md) for persistent replay.
+Host requirements:
+
+- Available on Linux, macOS, FreeBSD, NetBSD, OpenBSD, DragonFly BSD, and
+  illumos.
+- Deadlines use host monotonic time and never enter simulated time or
+  deterministic choices.
+- It uses `fork`, so enable it from a single-threaded harness process before
+  starting unrelated host threads.
+- Without `.watchdog`, execution and allocator behavior are unchanged.
+
+Replay:
+
+- Completed workers publish their full decision tape and use exact replay.
+- Terminated workers set `tape_complete = false` and keep same-seed
+  trace-prefix replay. Incomplete tapes cannot be encoded as replay capsules.
+- An unexpected worker exit is `worker_crashed` and must reproduce its exact
+  trace.
+- `result_capacity` bounds the encoded completed result, including decisions.
+  Overflow returns `WatchdogTraceTooLarge`.
+
+See [Decision Tapes And Replay Capsules](decision-tapes.md) for persistent
+replay.
 
 ## CLI
 

@@ -1,7 +1,7 @@
 # Examples
 
-The examples are executable scenarios, not alternate APIs. Start with the
-smallest example covering the boundary you need.
+Each example is an executable scenario. Start with the smallest one that
+covers the boundary you need.
 
 ## Canonical Examples
 
@@ -36,7 +36,7 @@ Its simulator initializer obtains those values from `mar.Sim`; production can
 provide host values directly.
 
 Keep fault injection and assertions in scenario code through `case.control()`.
-Do not pass `Control` into the application merely to make an example shorter.
+Do not pass `Control` into the application.
 
 ## Reduce an Idempotency Failure
 

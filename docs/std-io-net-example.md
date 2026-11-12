@@ -1,13 +1,14 @@
 # Testing std.Io.net Code Deterministically
 
-Marionette includes an external-style client/server validation built only on
-Zig's `std.Io.net` stream API. The application code imports `std`, not
-Marionette. A separate harness owns the simulator, scheduler, seed, network
-faults, trace, and correctness oracle.
+Marionette includes a client/server validation built only on Zig's
+`std.Io.net` stream API. The application code imports `std`, not Marionette. A
+separate harness owns the simulator, scheduler, seed, network faults, trace,
+and correctness oracle.
 
-This is a capability demonstration, not a third-party SUT finding. Its purpose
-is to show the integration shape ordinary Zig network code can use today and
-to keep the current stream boundary executable.
+The KV protocol and its bug are test code written for this page. They show the
+integration shape for ordinary Zig network code and keep the stream boundary
+exercised. For third-party code under the same boundary, see
+[Dusty HTTP Fault Scenarios](#dusty-http-fault-scenarios).
 
 ## The SUT
 
@@ -28,9 +29,7 @@ transfers until the complete frame has moved.
 The server has two modes:
 
 - `deduplicate` caches successful PUT responses by request ID;
-- `apply_every_put` is deliberately buggy and reapplies a retried PUT.
-
-The second mode is planted test code. It is not an external bug report.
+- `apply_every_put` is the planted bug: it reapplies a retried PUT.
 
 ## The Harness
 
@@ -128,7 +127,7 @@ the harness heals the link, a fresh dusty client retries and must receive the
 exact response: `hello from the simulation` for the held route and the full
 64 KiB chunked body for the large route.
 
-The mid-response oracle is intentionally strict. A first fetch that returns a
+The mid-response oracle is strict. A first fetch that returns a
 short or different body is `error.ShortSuccess`; partial response bytes must
 not be accepted as a complete HTTP response. The trace also pins the network
 shape: at least one response segment is sent before `dusty_fault.partition`, a
@@ -159,10 +158,9 @@ Use `sim.envForNode(node).io()` to give each server or client its host
 identity; reconnect loops create new sockets on that host without consuming
 additional topology nodes.
 
-## What This Proves
+## What This Shows
 
-This validation proves that production-shaped `std.Io.net` client/server code
-can:
+Production-shaped `std.Io.net` client/server code can:
 
 - suspend and resume on simulated socket operations;
 - receive deterministic network latency and partition faults;
@@ -171,6 +169,5 @@ can:
 - be checked against an application-level invariant without importing
   Marionette.
 
-It does not claim compatibility with arbitrary network programs or a real
-third-party network SUT. That remains an ecosystem validation target as more
-Zig libraries adopt `std.Io.net`.
+It does not show compatibility with arbitrary network programs. The supported
+surface is listed in the [conformance matrix](std-io-net-conformance.md).

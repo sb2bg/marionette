@@ -1,16 +1,18 @@
 # Stability Ledger
 
 This ledger classifies every public surface ahead of the first stabilization
-candidate. 1.0 commits to the **candidate** rows; **experimental** rows may
-change in any release; **deprecated** rows will be removed or frozen before
-the first candidate. 0.11 gave each host its own storage domain and settled the
-host-storage handles, so the candidate rows are complete.
+candidate.
+
+- **Candidate** rows are what 1.0 commits to. As of 0.11 this list is
+  complete.
+- **Experimental** rows may change in any release.
+- **Deprecated** rows will be removed or frozen before the first candidate.
 
 ## Candidates For The 1.0 Contract
 
 | Surface | Notes |
 | --- | --- |
-| Simulated `std.Io` (files, directories, `std.Io.net` streams, time, randomness, tasks, futexes, `Batch`) | The subsets in [`std.Io.net` Conformance](std-io-net-conformance.md) and the [disk fault model](disk-fault-model.md). Unsupported operations fail with honest errors. |
+| Simulated `std.Io` (files, directories, `std.Io.net` streams, time, randomness, tasks, futexes, `Batch`) | The subsets in [`std.Io.net` Conformance](std-io-net-conformance.md) and the [disk fault model](disk-fault-model.md). Unsupported operations fail with explicit errors. |
 | `Env`, `Production`, `Recorder` (`record`, `event`, `beginOperation`, `fromSink`), `Operation` | Application-facing capabilities. Recording never fails at the call site. |
 | `mar.Harness` and its methods, `SimCase`, `StateCheck`, `CheckPhase` | The typed harness: run, capture, typed inputs, expectations, fuzz, replay, reduction, campaigns, crash-point sweeps. |
 | `mar.seed.Shard`, `FuzzOptions.shard`, `CampaignOptions.shard` | Disjoint original case indices across isolated workers; global planned totals, local execution counts, shard identity checked on resume. |

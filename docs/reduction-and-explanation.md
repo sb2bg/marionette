@@ -1,16 +1,17 @@
 # Reduction and Explanation
 
-Marionette 0.7.1 builds on 0.7's pinned-build replay capsules. A failure can now
-be checked at an explicit safe point, reduced to essential semantic groups,
-explained with causal references, and saved as a CI artifact directory.
+This page covers what happens after a run fails. A failure can be checked at
+an explicit safe point, reduced to its essential semantic groups, explained
+with causal references, and saved as a CI artifact directory. All of it builds
+on [replay capsules](decision-tapes.md).
 
 ## Properties and action groups
 
-A check name is its stable property ID. Choose one ID per invariant and preserve
+A check name is its stable property ID. Choose one ID per invariant and keep
 it as the workload evolves. The failure fingerprint compares the complete
-`kind`, `error_name`, and `check_name`; its 64-bit digest is a convenient label,
-not the acceptance predicate. Give different properties distinct IDs rather
-than relying on a generic scenario error to distinguish unrelated bugs.
+`kind`, `error_name`, and `check_name`. Its 64-bit digest is a label, not the
+acceptance predicate. Give different properties distinct IDs so unrelated bugs
+do not share a generic scenario error.
 
 ```zig
 const checks = [_]mar.StateCheck(Case){
@@ -58,28 +59,38 @@ const bytes = try mar.ReplayCapsule.encode(allocator, report, identity);
 defer allocator.free(bytes);
 ```
 
-The reducer first requires a reproducible failure with a complete tape. It uses
-bounded delta debugging to omit groups of nonzero semantic sites. Omitted
-scalar choices become zero/false; byte choices become zero-filled buffers.
-Omitted actions therefore skip their callbacks. Zero is also nominal for faults:
-a fault roll of zero never fires, a zero schedule draw puts the next automatic
-fault beyond reach (there is no finite deadline), and zero latency jitter is
-the minimum, so reduction removes faults rather than injecting them. Other
-choices reuse the original selection at the same site occurrence when the
-alternatives still match; new or incompatible sites use generated values.
-This is candidate exploration, **not exact replay**. Each candidate records a
-fresh tape and must pass an exact second
-execution and preserve the original full failure fingerprint before acceptance.
+The reducer requires a reproducible failure with a complete tape. It uses
+bounded delta debugging to omit groups of nonzero semantic sites:
 
-`attempts` counts candidate runs (each includes replay). `remaining_groups`
-counts retained original groups, not trace events or bytes. `one_minimal` means
-no remaining single group can be omitted under this transformation; it does not
-promise the globally smallest workload. If the attempt budget runs out, the best
-verified result is returned with `one_minimal = false`. Use the normal watchdog
-configuration to bound each candidate; an attempt count alone cannot stop a
-non-returning scenario. Incomplete watchdog failures and mismatches cannot be
-reduction baselines. Infrastructure errors abort reduction and release owned
-results.
+- Omitted scalar choices become zero or false, and byte choices become
+  zero-filled buffers. Omitted actions therefore skip their callbacks.
+- Zero is the nominal value for faults. A fault roll of zero never fires, a
+  zero schedule draw puts the next automatic fault beyond reach (there is no
+  finite deadline), and zero latency jitter is the minimum. Reduction
+  therefore removes faults and never injects them.
+- Other choices reuse the original selection at the same site occurrence when
+  the alternatives still match. New or incompatible sites use generated
+  values.
+
+This is candidate exploration, **not exact replay**. Each candidate records a
+fresh tape. It is accepted only if it passes an exact second execution and
+preserves the original full failure fingerprint.
+
+The result reports:
+
+- `attempts`: candidate runs, each including its replay.
+- `remaining_groups`: retained original groups, not trace events or bytes.
+- `one_minimal`: no remaining single group can be omitted under this
+  transformation. It does not promise the globally smallest workload. If the
+  attempt budget runs out, the best verified result is returned with
+  `one_minimal = false`.
+
+Limits:
+
+- Use the normal watchdog configuration to bound each candidate. An attempt
+  count alone cannot stop a scenario that never returns.
+- Incomplete watchdog failures and mismatches cannot be reduction baselines.
+- Infrastructure errors abort reduction and release owned results.
 
 The minimized capsule contains the actual decisions, including disabled actions.
 Replay it with the original harness and checks: no external removal mask or
@@ -115,7 +126,7 @@ prints the reduced property failure. The example is also part of `zig build test
 
 ## Causal events and operation spans
 
-`EventId` is the existing world-global trace index. `Recorder.event(name, fields,
+`EventId` is the world-global trace index. `Recorder.event(name, fields,
 cause)` returns an optional ID; a disabled production recorder returns null.
 A cause must reference an earlier event in the same world. The `cause` field is
 reserved by this API. IDs come from events, never pointers or host thread IDs.
@@ -203,6 +214,6 @@ reopen leaves no live state and can be retried. Duplicate registration is reject
 The runner finishes managed processes after application cleanup and before
 resource checks and trace capture, so cleanup is replay-verified. Direct world
 users can call `sim.finishManagedProcesses()` at their own capture boundary;
-world teardown also releases remaining managed state. Existing manually registered
-`ProcessLifecycle` callbacks retain their default cleanup policy. Fault options
-and automatic restart dynamics remain explicit through the existing controls.
+world teardown also releases remaining managed state. Manually registered
+`ProcessLifecycle` callbacks keep their default cleanup policy. Fault options
+and automatic restart dynamics stay explicit through `Control`.

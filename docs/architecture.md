@@ -1,6 +1,6 @@
 # Architecture
 
-Marionette substitutes deterministic authorities at the same boundaries where
+Marionette substitutes deterministic authorities at the boundaries where
 application code already performs I/O or waits. The application sees `std.Io`
 and narrow sibling capabilities. The harness sees explicit simulator control.
 
@@ -16,135 +16,153 @@ runSimCase
      -> trace                        explanatory evidence
 ```
 
-`runSimCase` constructs this graph twice. It initializes app state from `Sim`,
-evaluates configured lifecycle properties, executes the scenario and explicit
-checkpoints, and deinitializes app and managed process state before capture. The first
-ordinary execution records semantic choices; the second exact-replays them and
-compares traces. Failures remain owned data in `RunReport`.
+`runSimCase` constructs this graph twice. Each execution:
+
+1. initializes app state from `Sim`;
+2. evaluates the configured lifecycle properties;
+3. runs the scenario and its explicit checkpoints;
+4. deinitializes app and managed process state before capture.
+
+The first execution records semantic choices. The second replays them exactly
+and the traces are compared. Failures are returned as owned data in
+`RunReport`.
 
 ## Authorities
 
-`Env` contains application-facing I/O, allocation, disk, recording, and
-BUGGIFY. `Control` contains time movement and fault injection. This separation
-prevents production code from accidentally acquiring crash, partition, or
-scheduler powers.
+| Authority | Holder           | Contents                                                  |
+| --------- | ---------------- | --------------------------------------------------------- |
+| `Env`     | Application code | I/O, allocation, disk, recording, and BUGGIFY             |
+| `Control` | Harness code     | Time movement and fault injection                         |
 
-Prefer passing the smallest application capabilities. Code that only needs
-files and trace events should accept `std.Io`, `std.Io.Dir`, and `Recorder`
-rather than storing `Env`.
+The split keeps production code from acquiring crash, partition, or scheduler
+powers. Pass application code the smallest capabilities it needs: code that
+only uses files and trace events should accept `std.Io`, `std.Io.Dir`, and
+`Recorder`, not `Env`.
 
 ## Deterministic `std.Io`
 
-The simulated backend implements the subsets needed by current validations:
+The simulated backend implements the subsets the current validations need:
 
-- clocks, sleeps, randomness, async/concurrent tasks, groups, cancellation,
-  futures, futexes, mutexes, and conditions;
+- clocks, sleeps, randomness, async and concurrent tasks, groups,
+  cancellation, futures, futexes, mutexes, and conditions;
 - file and directory operations over the disk model;
 - TCP-shaped streams, listeners, connects, reads, writes, deadlines, and
   process-scoped handles over the network model.
 
-Unsupported operations fail closed. Marionette does not intercept arbitrary
-host syscalls or make ambient nondeterminism reproducible.
+Unsupported operations fail closed. Marionette does not intercept host
+syscalls and cannot make ambient nondeterminism reproducible.
 
 ## Scheduling And Time
 
-Tasks run cooperatively on guarded fibers. A task switches only at modeled I/O,
+Tasks run cooperatively on guarded fibers and switch only at modeled I/O,
 wait, or explicit scheduler boundaries. Virtual time moves through `tick` or
-`runFor`; host wall time is not consulted by simulated application code.
+`runFor`. Simulated application code never consults host wall time.
 
 The scheduler is deterministic for a seed. It does not model OS preemption or
-the CPU memory model, so ordinary thread, sanitizer, integration, and platform
-testing remain necessary.
+the CPU memory model, so thread, sanitizer, integration, and platform testing
+remain necessary.
 
 ## Fault Models
 
 Disk, network, allocation, and process models share the world's random stream
-and trace. Disabled probabilistic faults consume no draws. `runFor` stops at
-scheduled fault boundaries so automatic changes happen at their exact virtual
-times.
+and trace.
 
-Disk recovery follows the named `portable_v2` contract, which keeps data and
-namespace durability separate. Network streams share
-bounded queues and byte-pool capacity. Allocation traces use counters and
-sizes, never addresses.
+- Disabled probabilistic faults consume no draws.
+- `runFor` stops at scheduled fault boundaries, so automatic changes happen at
+  their exact virtual times.
+- Disk recovery follows the named `portable_v2` contract, which keeps data and
+  namespace durability separate.
+- Network streams share bounded queues and byte-pool capacity. Typed endpoints
+  and streams run on the same network runtime.
+- Allocation traces use counters and sizes, never addresses.
+
+### Shared Filesystem Metadata
+
+A simulation's process registry owns one file metadata store.
+
+- Descriptor access mode, cursor, lock ownership, and process lifetime are
+  local to the descriptor.
+- The shared lock table is keyed by stable file identity, so rename needs no
+  rekeying.
+- The simulated disk is the authority for identity, visible length, and
+  modification time, including pending writes.
+- A non-suspending identity lookup refreshes metadata and resolves paths after
+  direct disk mutations. Custom disks may omit this lookup and keep the cached
+  adapter contract.
+- After a crash, stale metadata is rediscovered on first touch. Length,
+  timestamps, and permissions are refreshed from the disk's record of the
+  surviving inode.
 
 ## Process Lifecycles
 
-Network and I/O handles are process-scoped. Killing a process cancels its
-tasks, closes its resources, and invokes its registered lifecycle callback.
-Restart reruns the initializer against surviving durable state. Harness-owned
-application memory must be explicitly reset in the lifecycle callback. A node
-with no registered lifecycle restarts with only its I/O revived.
+Network and I/O handles are process-scoped.
+
+- **Kill** cancels the process's tasks, closes its resources, and invokes its
+  registered lifecycle callback.
+- **Restart** reruns the initializer against surviving durable state.
+- Harness-owned application memory must be reset explicitly in the lifecycle
+  callback.
+- A node with no registered lifecycle restarts with only its I/O revived.
 
 `process.zig` owns supervision, automatic transition schedules, and managed
-volatile state. `World` constructs it and exposes it through the `Sim` lifecycle
-entry points. Managed state reserves a world teardown slot before initialization;
-on success, its destructor runs before dependencies registered by the initializer.
-Tasks stop before app state is freed. Runner cleanup finishes managed processes
-before trace capture and resource checks.
+volatile state. `World` constructs it and exposes it through the `Sim`
+lifecycle entry points. Managed state reserves a world teardown slot before
+initialization. On success, its destructor runs before dependencies registered
+by the initializer. Tasks stop before app state is freed, and runner cleanup
+finishes managed processes before trace capture and resource checks.
 
-Normal runs, replay, and reduction share private callback and property preparation
-in `run.zig`. Normal runs and reduction also share owned configuration preparation;
-replay takes runtime configuration exclusively from its identity-checked capsule.
-Runner callbacks execute on a reusable fiber without becoming scheduler tasks
-or consuming steps or decisions. A terminal untyped await can return control
-directly to the runner, which retains the scheduler failure and enters cleanup
+## Runner Internals
+
+Normal runs, replay, and reduction share callback and property preparation in
+`run.zig`. Normal runs and reduction also share owned configuration
+preparation. Replay takes its runtime configuration only from the
+identity-checked capsule.
+
+Runner callbacks execute on a reusable fiber. They are not scheduler tasks and
+consume no steps or decisions. A terminal untyped await can return control
+directly to the runner, which keeps the scheduler failure and enters cleanup
 through a fresh callback frame instead of inventing a result value.
+
+The runner normalizes and owns runtime configuration once across both
+executions:
+
+- `execution.zig`: each execution returns one owned trace, decision tape,
+  completion flag, and pass or failure outcome. The comparator creates the
+  public report and owns shared metadata once.
+- `watchdog.zig`: worker isolation and bounded transport. Worker termination
+  marks the tape incomplete.
+- `execution_codec.zig`: the versioned payload shared with persistent
+  capsules.
 
 ## Decisions And Tracing
 
-Decision entries identify a semantic site, logical time, microstep, preceding
-trace event, typed alternatives, and selected value. Every trace event has a
-global index. Dynamic text is percent-escaped and simulator traces avoid
-addresses, wall-clock values, unordered iteration, and unstable error
-formatting. The tape controls replay while the trace explains and verifies the
-result.
+A decision entry identifies a semantic site, logical time, microstep,
+preceding trace event, typed alternatives, and selected value. Every trace
+event has a global index. Dynamic text is percent-escaped, and simulator
+traces contain no addresses, wall-clock values, unordered iteration, or
+unstable error formatting.
+
+The tape controls replay. The trace explains and verifies the result.
+
+`Recorder` carries explicit causal event references and operation span tokens.
+
+## Reduction And Artifacts
+
+`reduceSimCase` reuses the same lifecycle runner. Candidate exploration
+matches semantic site occurrences and records a new tape. A candidate is
+accepted only after exact replay with full failure-identity equality, so a
+minimized capsule runs through `replaySimCase` against the unchanged pinned
+harness.
+
+`runSimCase` writes requested artifacts only after deterministic execution,
+using caller-supplied host I/O. See
+[Reduction and Explanation](reduction-and-explanation.md) for the contracts.
 
 ## Production Boundary
 
 Production-shaped libraries receive host `std.Io`, a root directory, and an
-optional recorder. `Production` composes those host capabilities, but
-Marionette is not a production runtime and does not ship a socket transport.
+optional recorder. `Production` composes those host capabilities. Marionette
+is not a production runtime and ships no socket transport.
 
-Typed `Endpoint(Message)` is an experimental protocol-modeling surface. It is
-not wire parity; socket-facing code should use `std.Io.net`.
-
-
-## Shared Filesystem Metadata
-
-A simulation's process registry owns one file metadata store. Descriptor access
-mode, cursor, lock ownership, and process lifetime remain local; the shared lock
-table is keyed by stable file identity. Rename needs no lock-path rekeying. The
-simulated disk is
-the authority for identity, visible length, and modification time, including
-pending writes. A non-suspending identity lookup refreshes metadata and resolves
-paths after direct disk mutations. Custom disks may omit this optional lookup;
-they retain the cached adapter contract. Crash recovery rediscovers stale
-metadata on first touch and refreshes length, timestamps, and permissions from
-the disk's record of the surviving inode.
-
-## Owned Execution Results
-
-The runner normalizes and owns runtime configuration once across both executions.
-Each execution returns one owned trace, decision tape, completion flag, and
-pass/failure outcome (`execution.zig`). The comparator creates the public report
-and owns shared metadata once. `watchdog.zig` handles worker isolation and
-bounded transport; `execution_codec.zig` supplies the versioned payload shared
-with persistent capsules. Worker termination explicitly marks an incomplete tape.
-
-The redundant fixed packet runtime and its private `EventQueue` were removed.
-Typed endpoints and streams exercise the active shared network runtime; useful
-legacy contract tests now run against that implementation.
-
-## Reduction and Artifact Boundaries
-
-`reduceSimCase` reuses the same lifecycle runner. Candidate exploration matches
-semantic site occurrences and records a new tape; acceptance requires exact
-replay and full failure-identity equality. A minimized capsule therefore runs
-through `replaySimCase` against the unchanged pinned harness.
-
-`Recorder` carries explicit causal event references and operation span tokens.
-Managed processes own volatile state and reopen it through revived `Env` values;
-process tasks stop before that state is freed. `runSimCase` writes requested
-artifacts only after deterministic execution, using caller-supplied host I/O.
-See [Reduction and Explanation](reduction-and-explanation.md) for the contracts.
+Typed `Endpoint(Message)` is an experimental protocol-modeling surface without
+wire parity. Socket-facing code should use `std.Io.net`.

@@ -1,0 +1,207 @@
+{% extends "main.html" %}
+
+{% block styles %}
+  {{ super() }}
+  <link rel="stylesheet" href="{{ 'stylesheets/home.css' | url }}">
+{% endblock %}
+
+{% block tabs %}
+{{ super() }}
+<div class="mh">
+
+  <section class="mh-hero" id="top">
+    <canvas class="mh-hero__stage" aria-hidden="true"></canvas>
+    <div class="mh-hero__inner">
+      <h1 class="mh-hero__title">Marionette</h1>
+      <p class="mh-hero__tagline">real <code>std.Io</code> code, simulated failures</p>
+      <p class="mh-hero__actions">
+        <a class="mh-btn mh-btn--primary" href="{{ 'run/' | url }}">Get Started</a>
+        <a class="mh-btn mh-btn--secondary" href="{{ config.repo_url }}">GitHub</a>
+      </p>
+      <p class="mh-hero__links">
+        <a href="{{ config.repo_url }}/releases">Releases</a>
+        <a href="{{ config.repo_url }}/blob/main/CHANGELOG.md">Changelog</a>
+        <a href="{{ 'roadmap/' | url }}">Roadmap</a>
+      </p>
+    </div>
+    <p class="mh-hero__sim" hidden>
+      <span class="mh-hero__sim-state"></span><span class="mh-hero__sim-counts"></span>
+      <button type="button" data-sim="replay" title="Run the same seed again. It plays out identically.">replay</button>
+      <button type="button" data-sim="reseed" title="Try a different seed">new seed</button>
+    </p>
+  </section>
+
+  <div class="mh-band">
+    <span class="mh-band__label">From a clone, with Zig 0.17:</span>
+    <code class="mh-band__cmd">zig build run-example -- kv-store-bug --seed 12648430 --expect-failure --trace</code>
+    <button type="button" class="mh-band__copy" aria-label="Copy command">copy</button>
+  </div>
+
+  <section class="mh-section mh-section--light" id="about">
+    <div class="mh-wrap">
+      <h2 class="mh-reveal">What is Marionette?</h2>
+      <p class="mh-lead mh-reveal">
+        Marionette is a deterministic simulation testing library for Zig. Write
+        production-shaped code against <code>std.Io</code>, run it under simulated
+        time, disk, network, and scheduling, inject faults from your test, and
+        replay any failure from its seed.
+      </p>
+      <div class="mh-grid mh-grid--2">
+        <div class="mh-item mh-reveal">
+          <svg class="mh-item__icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12a8 8 0 1 0 2.6-5.9"/><path d="M4 4v5h5"/></svg>
+          <div>
+            <h3>Reproducible Failures</h3>
+            <p>Every simulated choice comes from a seed. A torn write during recovery
+            or a response that lands just after a timeout stops being a one-in-a-million
+            event: the same seed recreates the same execution for a fixed build and workload.</p>
+          </div>
+        </div>
+        <div class="mh-item mh-reveal">
+          <svg class="mh-item__icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 5 13.5h6L10 22l9-12.5h-6z"/></svg>
+          <div>
+            <h3>Fault Injection</h3>
+            <p>Crash the disk, tear or reorder writes, partition the network, degrade a
+            link, fail an allocation, or restart a process, all from the test. Faults
+            produce silence where the real world would, not invented errors.</p>
+          </div>
+        </div>
+        <div class="mh-item mh-reveal">
+          <svg class="mh-item__icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 6h12M8 12h12M8 18h8"/><path d="M4 6h.01M4 12h.01M4 18h.01"/></svg>
+          <div>
+            <h3>Structured Traces</h3>
+            <p>Each run produces a byte-identical structured trace. Every packet's fate
+            and every disk operation is on the record, so a failure comes with the
+            path that led to it.</p>
+          </div>
+        </div>
+        <div class="mh-item mh-reveal">
+          <svg class="mh-item__icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m8 7-5 5 5 5M16 7l5 5-5 5M13.5 4l-3 16"/></svg>
+          <div>
+            <h3>Your Code, Unchanged</h3>
+            <p>Production code receives the host <code>std.Io</code>; simulation receives
+            Marionette's deterministic implementation. The application path stays the
+            same while the test gains explicit control over failures.</p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="mh-section mh-section--dark" id="how">
+    <div class="mh-wrap">
+      <h2 class="mh-reveal">How does Marionette work?</h2>
+      <p class="mh-lead mh-reveal">
+        Every run executes twice: the first execution records its semantic choices,
+        the second replays them exactly, and the two traces must match. When a named
+        check fails, the trace shows why and the seed brings it back.
+      </p>
+      <div class="mh-trace mh-reveal" role="img" aria-label="Shortened failure trace: a crash tears an unsynced WAL record, buggy recovery accepts it, and an invariant check fails with a replayable seed.">
+        <div class="mh-trace__bar"><i></i><i></i><i></i><span>kv-store-bug &middot; seed 12648430</span></div>
+<pre><span class="t-ev">disk.crash_write</span> op=6 path=kv.wal offset=16 len=16 <span class="t-warn">result=torn</span> landed_len=8
+<span class="t-ev">kv.recover.record</span> offset=16 key=2 value=0 <span class="t-warn">mode=buggy_accept_magic_only</span>
+<span class="t-ev">kv.invariant_violation</span> <span class="t-warn">reason=unsynced_record_recovered</span>
+
+<span class="t-fail">marionette failure:</span> kind=check_failed <span class="t-seed">seed=12648430</span> name=kv-store-bug
+  <span class="t-fail">error=UnsyncedRecordRecovered</span>
+  check="synced records recover and unsynced records are rejected"</pre>
+      </div>
+      <div class="mh-grid mh-grid--3">
+        <div class="mh-col mh-reveal">
+          <h3>Seeded Worlds</h3>
+          <p>Seeded randomness, virtual time, and cooperative scheduling replace the
+          host's nondeterminism. Deadlocks and yielding livelocks become structured,
+          replayable failures.</p>
+        </div>
+        <div class="mh-col mh-reveal">
+          <h3>Modeled Faults</h3>
+          <p>A directory-aware disk with lost, torn, reordered, and corrupt
+          operations, and a TCP-lite network fabric with handshakes, windows,
+          retransmission, partitions, and cut links.</p>
+        </div>
+        <div class="mh-col mh-reveal">
+          <h3>Replay and Reduce</h3>
+          <p>Recorded decisions persist as versioned replay capsules. The same
+          harness replays and reduces them, and unattended campaigns deduplicate
+          failures and resume after a kill.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="mh-section mh-section--light" id="evidence">
+    <div class="mh-wrap">
+      <h2 class="mh-reveal">Tested on Real Code</h2>
+      <p class="mh-lead mh-reveal">
+        Marionette is exercised against pinned, unmodified Zig projects, including
+        <code>xitdb</code>, <code>dusty</code>, <code>pg.zig</code>, and
+        <code>redis.zig</code>. Two bugs it found in <code>lalinsky/dusty</code>
+        are now fixed upstream.
+      </p>
+      <div class="mh-grid mh-grid--2">
+        <div class="mh-item mh-reveal">
+          <svg class="mh-item__icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 2h9l4 4v16H6z"/><path d="M14 2v5h5M9 12h7M9 16h7"/></svg>
+          <div>
+            <h3>A Shutdown That Needed Preemption</h3>
+            <p>Graceful shutdown with an active handler spun forever on a latched
+            event. On real threads, preemption hid it. Under a cooperative,
+            deterministic scheduler it failed every time.</p>
+            <p class="mh-item__actions">
+              <a class="mh-btn mh-btn--primary" href="{{ 'blog/a-graceful-shutdown-that-only-worked-because-of-thread-preemption/' | url }}">Read Post</a>
+              <a class="mh-btn mh-btn--secondary" href="{{ config.repo_url }}/blob/main/FOUND_BUGS.md">Findings</a>
+            </p>
+          </div>
+        </div>
+        <div class="mh-item mh-reveal">
+          <svg class="mh-item__icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 2h9l4 4v16H6z"/><path d="M14 2v5h5M9 12h7M9 16h7"/></svg>
+          <div>
+            <h3>Register Allocation Luck</h3>
+            <p>A miscompiled fiber context switch in Zig's standard library made the
+            scheduler spin forever. Both runs of the run-twice check execute the same
+            binary, so the tests had only ever passed by luck.</p>
+            <p class="mh-item__actions">
+              <a class="mh-btn mh-btn--primary" href="{{ 'blog/our-tests-only-passed-because-of-register-allocation-luck/' | url }}">Read Post</a>
+              <a class="mh-btn mh-btn--secondary" href="{{ 'blog/' | url }}">All Posts</a>
+            </p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="mh-section mh-section--slate" id="development">
+    <div class="mh-wrap">
+      <h2 class="mh-reveal">Open Source Development</h2>
+      <p class="mh-lead mh-reveal">
+        Marionette is MIT-licensed alpha software, written in Zig.
+      </p>
+      <div class="mh-grid mh-grid--3 mh-grid--links">
+        <a class="mh-link mh-reveal" href="{{ config.repo_url }}">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="5" r="2.2"/><circle cx="18" cy="5" r="2.2"/><circle cx="12" cy="19" r="2.2"/><path d="M6 7.2v2.3a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3V7.2M12 12.5v4.3"/></svg>
+          <span>Fork on GitHub</span>
+        </a>
+        <a class="mh-link mh-reveal" href="{{ 'overview/' | url }}">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 2h9l4 4v16H6z"/><path d="M14 2v5h5M9 12h7M9 16h7"/></svg>
+          <span>Read the Docs</span>
+        </a>
+        <a class="mh-link mh-reveal" href="{{ config.repo_url }}/issues">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="M9.2 9.3a2.9 2.9 0 1 1 4.2 2.6c-.9.5-1.4 1.1-1.4 2.1M12 17.2h.01"/></svg>
+          <span>Ask Questions</span>
+        </a>
+      </div>
+    </div>
+  </section>
+
+  <footer class="mh-footer">
+    Built on the deterministic simulation testing tradition of
+    <a href="https://apple.github.io/foundationdb/testing.html">FoundationDB</a>,
+    <a href="https://tigerbeetle.com/blog/2023-03-28-random-fuzzy-thoughts">TigerBeetle</a>, and
+    <a href="https://antithesis.com/">Antithesis</a>.
+    Page layout inspired by the <a href="https://shadow.github.io/">Shadow</a> simulator.
+  </footer>
+
+</div>
+<script src="{{ 'javascripts/home.js' | url }}" defer></script>
+{% endblock %}
+
+{% block content %}{% endblock %}
+{% block footer %}{% endblock %}

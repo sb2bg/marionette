@@ -1,4 +1,4 @@
-# Performance measurements: `perf`
+# Performance Measurements
 
 Measured November 4, 2026 against commit
 `03ee618cfadda5bb75c85f2b8338b40307fbf314`, using Zig 0.17.0 on native
@@ -86,11 +86,11 @@ Compilation and the verification matrix finished before measurement. No
 benchmark configurations were run concurrently, except the intentional shard
 workers. Background activity on this development machine was not controlled.
 
-- [Small workloads: initial seven pairs](../benchmarks/results/perf-aarch64-macos-baseline.json)
-- [Small workloads: follow-up nine pairs](../benchmarks/results/perf-aarch64-macos-baseline-repeat.json)
-- [Small workloads: pooled summary](../benchmarks/results/perf-aarch64-macos-baseline-pooled.json)
-- [Scaling workloads: seven pairs](../benchmarks/results/perf-aarch64-macos-scaling.json)
-- [Nightly sweep: five rounds](../benchmarks/results/perf-aarch64-macos-sweeps.json)
+- [Small workloads: initial seven pairs](https://github.com/sb2bg/marionette/blob/main/benchmarks/results/perf-aarch64-macos-baseline.json)
+- [Small workloads: follow-up nine pairs](https://github.com/sb2bg/marionette/blob/main/benchmarks/results/perf-aarch64-macos-baseline-repeat.json)
+- [Small workloads: pooled summary](https://github.com/sb2bg/marionette/blob/main/benchmarks/results/perf-aarch64-macos-baseline-pooled.json)
+- [Scaling workloads: seven pairs](https://github.com/sb2bg/marionette/blob/main/benchmarks/results/perf-aarch64-macos-scaling.json)
+- [Nightly sweep: five rounds](https://github.com/sb2bg/marionette/blob/main/benchmarks/results/perf-aarch64-macos-sweeps.json)
 
 ## Reproduce
 

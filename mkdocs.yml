@@ -6,11 +6,18 @@ repo_name: sb2bg/marionette
 
 theme:
   name: material
+  custom_dir: overrides
+  logo: assets/logo.svg
+  favicon: assets/logo.svg
+  font:
+    text: Lato
+    code: JetBrains Mono
   palette:
     scheme: default
-    primary: black
-    accent: indigo
+    primary: custom
+    accent: custom
   features:
+    - navigation.tabs
     - navigation.sections
     - navigation.indexes
     - content.code.copy
@@ -19,6 +26,9 @@ markdown_extensions:
   - admonition
   - pymdownx.highlight
   - pymdownx.superfences
+
+extra_css:
+  - stylesheets/site.css
 
 exclude_docs: |
   requirements.txt
@@ -30,6 +40,7 @@ nav:
       - Our tests only passed because of register allocation luck: blog/our-tests-only-passed-because-of-register-allocation-luck.md
       - A graceful shutdown that only worked because of thread preemption: blog/a-graceful-shutdown-that-only-worked-because-of-thread-preemption.md
   - Docs:
+      - overview.md
       - Architecture: architecture.md
       - Run: run.md
       - API: api.md
@@ -47,4 +58,5 @@ nav:
       - Disk Fault Model: disk-fault-model.md
       - Roadmap: roadmap.md
       - Local Verification: development.md
+      - Performance Measurements: performance.md
       - Releasing: releasing.md
