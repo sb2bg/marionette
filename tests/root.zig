@@ -58,3 +58,7 @@ test {
 test {
     _ = @import("harness_api.zig");
 }
+
+test {
+    _ = @import("diagnostics_010.zig");
+}
