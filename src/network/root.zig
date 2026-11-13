@@ -31,6 +31,7 @@ pub const NetworkLossOptions = types.NetworkLossOptions;
 pub const NetworkPartitionDynamicsOptions = types.NetworkPartitionDynamicsOptions;
 pub const NodeId = types.NodeId;
 pub const SimNetworkOptions = types.SimNetworkOptions;
+pub const StorageLayout = types.StorageLayout;
 
 /// Internal composition hooks for Marionette's world, I/O backend, and
 /// production environment.

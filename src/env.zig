@@ -529,6 +529,14 @@ pub const SimControl = struct {
         try self.faultEvolution().runFor(duration_ns);
     }
 
+    /// Fault and crash control for `host`'s storage domain. `disk` is host
+    /// 0's. Crashing a domain is that domain's power loss: only its hosts'
+    /// processes stop and lose their sockets, and only its pending state is
+    /// resolved.
+    pub fn diskFor(self: SimControl, host: network_module.NodeId) error{InvalidNode}!disk_module.DiskControl {
+        return (try self.world.diskForHost(host)).control();
+    }
+
     pub fn faultEvolution(self: SimControl) FaultEvolutionControl {
         return .{
             .network = self.network,

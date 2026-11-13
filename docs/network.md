@@ -37,7 +37,9 @@ A `tcp_v1` capsule carries `model_version`
 - `semantics`, `address_model`, and `timing` (see below);
 - `tcp`: per-socket send and receive buffer sizes and the segment size;
 - `path_capacity`: queued capacity per directed path for `legacy_v0` streams
-  and typed endpoints.
+  and typed endpoints;
+- `storage` and `shared_storage_hosts`: the hosts' storage domains (see
+  [Storage Domains](disk-fault-model.md#storage-domains)).
 
 Node IDs are stable `u16` values. Links are directed, so cutting `A -> B` does
 not cut `B -> A`.
@@ -249,5 +251,6 @@ under the same delivery contract once a pinned workload needs UDP.
 The model does not provide UDP, Unix sockets, real DNS, congestion control,
 Nagle's algorithm, keepalive, urgent data, or socket options beyond those
 listed in [`std.Io.net` Conformance](std-io-net-conformance.md). Every host
-shares one disk and one clock. See [the client/server example](std-io-net-example.md)
+shares one clock; each host has its own storage domain unless sharing is
+requested. See [the client/server example](std-io-net-example.md)
 for usage.

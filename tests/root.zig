@@ -62,3 +62,7 @@ test {
 test {
     _ = @import("diagnostics_010.zig");
 }
+
+test {
+    _ = @import("storage_domains_011.zig");
+}

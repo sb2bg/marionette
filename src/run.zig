@@ -67,6 +67,8 @@ pub fn SimCase(comptime App: type) type {
         crash_point: ?u64 = null,
         /// The sweep's named crash profile, applied when the point is armed.
         crash_profile: ?CrashProfile = null,
+        /// The host whose storage domain the sweep crashes.
+        crash_host: u16 = 0,
         crash_point_armed: bool = false,
         crash_point_trigger: @import("disk/control.zig").DiskControl.CrashTrigger = .{},
         /// Null until this scenario arms a sweep point; retained after finish.
@@ -85,8 +87,9 @@ pub fn SimCase(comptime App: type) type {
         /// nothing outside a sweep, so the same scenario runs normally too.
         pub fn armCrashPoint(self: *Self) !void {
             const point = self.crash_point orelse return;
-            if (self.crash_profile) |profile| try self.control().disk.setCrashProfile(profile);
-            try self.control().disk.crashAfterOpsTracked(point, &self.crash_point_trigger);
+            const disk = try self.control().diskFor(self.crash_host);
+            if (self.crash_profile) |profile| try disk.setCrashProfile(profile);
+            try disk.crashAfterOpsTracked(point, &self.crash_point_trigger);
             self.crash_point_armed = true;
             if (self.crash_point_fired == null) self.crash_point_fired = false;
         }
@@ -98,7 +101,7 @@ pub fn SimCase(comptime App: type) type {
         /// A separate request armed during recovery is left alone.
         pub fn finishCrashPoint(self: *Self) !bool {
             if (!self.crash_point_armed) return false;
-            _ = try self.control().disk.disarmTrackedCrash(&self.crash_point_trigger);
+            _ = try (try self.control().diskFor(self.crash_host)).disarmTrackedCrash(&self.crash_point_trigger);
             const fired = self.crash_point_trigger.fired;
             self.crash_point_armed = false;
             self.crash_point_fired = (self.crash_point_fired orelse false) or fired;
@@ -420,11 +423,31 @@ fn crashPointFromOptions(options: RunOptions) ?u64 {
 }
 
 /// Internal crash-point sweep execution: one recorded case at `point`.
-pub fn runCrashPoint(config: anytype, point: u64, profile: CrashProfile) RunError!RunReport {
-    return runConfiguredCaseWith(config, null, .record, &.{
+pub fn runCrashPoint(config: anytype, point: u64, profile: CrashProfile, host: u16) RunError!RunReport {
+    if (host == 0) return runConfiguredCaseWith(config, null, .record, &.{
         runAttribute(crash_point_attribute, point),
         runAttribute(crash_profile_attribute, @tagName(profile)),
     });
+    return runConfiguredCaseWith(config, null, .record, &.{
+        runAttribute(crash_point_attribute, point),
+        runAttribute(crash_profile_attribute, @tagName(profile)),
+        runAttribute(crash_host_attribute, host),
+    });
+}
+
+/// Run attribute naming the host whose storage domain a sweep crashes, when
+/// it is not host 0.
+pub const crash_host_attribute = "marionette.crash_host";
+
+fn crashHostFromOptions(options: RunOptions) u16 {
+    for (options.attributes) |attribute| {
+        if (!std.mem.eql(u8, attribute.key, crash_host_attribute)) continue;
+        return switch (attribute.value) {
+            .uint => |host| std.math.cast(u16, host) orelse 0,
+            else => 0,
+        };
+    }
+    return 0;
 }
 
 fn runOptionsFromConfig(config: anytype, seed_override: ?u64, extra_attributes: []const RunAttribute) std.mem.Allocator.Error!RunOptions {
@@ -805,6 +828,7 @@ fn runOnceWithSimCase(
         .state_checks = state_checks,
         .crash_point = crashPointFromOptions(options),
         .crash_profile = crashProfileFromOptions(options),
+        .crash_host = crashHostFromOptions(options),
         .app = invokeHarness(sim, init_app, .{sim}) catch |err| {
             try finishManagedProcesses(sim);
             // An initializer that ran out of steps reports the budget, not

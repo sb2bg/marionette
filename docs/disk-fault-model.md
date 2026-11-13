@@ -104,6 +104,29 @@ defer result.deinit();
 // result.points, result.injected, result.eligible, result.effective, result.effects
 ```
 
+## Storage Domains
+
+A storage domain is one simulated disk: one namespace and one crash domain.
+With a network, each host has its own domain by default
+(`SimNetworkOptions.storage = .per_host`), so hosts can use the same local
+paths independently. `shared_storage_hosts` is a bit mask of hosts that share
+one domain and fail together; `.storage = .shared` puts every host on one
+domain, the layout before 0.11. Capsules record the layout, and options
+recorded without one decode as `.shared`.
+
+`control.diskFor(host)` returns the `DiskControl` of a host's domain;
+`control.disk` is host 0's, and `envForNode(host).disk` is the host's own.
+Crashing a domain is that domain's power loss: only its pending state is
+resolved, only its hosts' processes stop, and only their sockets vanish.
+Process restart remains a separate operation. Other domains keep their
+durable and pending storage and their processes keep running.
+
+With more than one domain, every disk event leads with `domain=<id>`, where
+the id is the lowest host in the domain, and each domain's `disk.model` event
+ends with `hosts=<mask>`. A single-domain trace is unchanged. Crash-point
+sweeps take `.host` to crash that host's domain and record it as the
+`marionette.crash_host` run attribute.
+
 ## Capabilities
 
 One `mar.SimDisk` provides two views over the same state:
@@ -284,7 +307,8 @@ would, never with a misleading `FileNotFound`:
 | Memory maps | `AccessDenied` |
 | Zero-copy file-to-file and file-to-socket transfer | `Unimplemented`, so the standard writer falls back to reading and writing |
 
-Permissions are recorded, not enforced, and every node shares one disk. Names
+Permissions are recorded, not enforced, and each host sees its own storage
+domain (see below). Names
 are case-sensitive byte strings with no Unicode normalization.
 
 ## Limits

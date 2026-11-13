@@ -518,7 +518,7 @@ test "io: process kill aborts main-context pathname waits" {
 
     var world = try World.init(task_world_allocator, .{ .seed = 0xA80F7, .tick_ns = 10 });
     defer world.deinit();
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2 } });
+    const sim = try world.simulate(.{ .network = .{ .storage = .shared, .semantics = .legacy_v0, .nodes = 2 } });
     const node_one_io = (try sim.envForNode(1)).io();
     const node_zero_backend = try world_module.internal.ioRuntime(sim).backendForNode(0);
     const node_one_backend = try world_module.internal.ioRuntime(sim).backendForNode(1);
@@ -2059,7 +2059,7 @@ test "io: disk crash closes process-local std.Io.net listeners" {
     var world = try World.init(task_world_allocator, .{ .seed = 0xA5B, .tick_ns = 10 });
     defer world.deinit();
 
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2, .path_capacity = 4 } });
+    const sim = try world.simulate(.{ .network = .{ .storage = .shared, .semantics = .legacy_v0, .nodes = 2, .path_capacity = 4 } });
     const server_io = (try sim.envForNode(0)).io();
     const client_io = (try sim.envForNode(1)).io();
     const server_backend = try world_module.internal.ioRuntime(sim).backendForNode(0);
@@ -2180,7 +2180,7 @@ test "io: disk crash closes live std.Io.net connections and wakes readers" {
     var world = try World.init(task_world_allocator, .{ .seed = 0xA5E, .tick_ns = 10 });
     defer world.deinit();
 
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2, .path_capacity = 4 } });
+    const sim = try world.simulate(.{ .network = .{ .storage = .shared, .semantics = .legacy_v0, .nodes = 2, .path_capacity = 4 } });
     const server_io = (try sim.envForNode(0)).io();
     const client_io = (try sim.envForNode(1)).io();
 
@@ -2601,7 +2601,7 @@ test "io: manual restart invalidates process-local file metadata" {
     var world = try World.init(task_world_allocator, .{ .seed = 0xA641, .tick_ns = 10 });
     defer world.deinit();
 
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2 } });
+    const sim = try world.simulate(.{ .network = .{ .storage = .shared, .semantics = .legacy_v0, .nodes = 2 } });
     const node_zero_io = (try sim.envForNode(0)).io();
     const node_one_io = (try sim.envForNode(1)).io();
 
@@ -4839,7 +4839,7 @@ test "io: simulated directory iteration returns direct children only" {
 test "io: directories are shared across processes and obey metadata durability" {
     var world = try World.init(std.testing.allocator, .{ .seed = 1234 });
     defer world.deinit();
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2 } });
+    const sim = try world.simulate(.{ .network = .{ .storage = .shared, .semantics = .legacy_v0, .nodes = 2 } });
     try registerNoopProcess(sim, 1);
     const node_zero_io = (try sim.envForNode(0)).io();
     const node_one_io = (try sim.envForNode(1)).io();
@@ -4908,7 +4908,7 @@ test "io: file creation and rename enforce directory namespace invariants" {
 test "io: pending empty file creation prevents directory creation at the same path" {
     var world = try World.init(std.testing.allocator, .{ .seed = 1234 });
     defer world.deinit();
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2 } });
+    const sim = try world.simulate(.{ .network = .{ .storage = .shared, .semantics = .legacy_v0, .nodes = 2 } });
     const node_zero_io = (try sim.envForNode(0)).io();
     const node_one_io = (try sim.envForNode(1)).io();
 
@@ -4964,7 +4964,7 @@ test "io: file stat and directory iteration report the same inode" {
 test "io: pending file inode stays stable after another process discovers synced metadata" {
     var world = try World.init(std.testing.allocator, .{ .seed = 1234 });
     defer world.deinit();
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2 } });
+    const sim = try world.simulate(.{ .network = .{ .storage = .shared, .semantics = .legacy_v0, .nodes = 2 } });
     const node_zero_io = (try sim.envForNode(0)).io();
     const node_one_io = (try sim.envForNode(1)).io();
     const cwd = Io.Dir.cwd();
@@ -5046,7 +5046,7 @@ test "io: simulated exclusive file locks release on close" {
 test "io: rename over an actively locked destination fails without panicking" {
     var world = try World.init(std.testing.allocator, .{ .seed = 1234 });
     defer world.deinit();
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2 } });
+    const sim = try world.simulate(.{ .network = .{ .storage = .shared, .semantics = .legacy_v0, .nodes = 2 } });
     const node_zero_io = (try sim.envForNode(0)).io();
     const node_one_io = (try sim.envForNode(1)).io();
     const cwd = Io.Dir.cwd();
@@ -5073,7 +5073,7 @@ test "io: rename over an actively locked destination fails without panicking" {
 test "io: cross-process source lock holders release renamed lock path" {
     var world = try World.init(std.testing.allocator, .{ .seed = 1234 });
     defer world.deinit();
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2 } });
+    const sim = try world.simulate(.{ .network = .{ .storage = .shared, .semantics = .legacy_v0, .nodes = 2 } });
     const node_zero_io = (try sim.envForNode(0)).io();
     const node_one_io = (try sim.envForNode(1)).io();
     const cwd = Io.Dir.cwd();
@@ -5099,7 +5099,7 @@ test "io: cross-process source lock holders release renamed lock path" {
 test "io: rename updates file metadata caches across processes" {
     var world = try World.init(std.testing.allocator, .{ .seed = 1234 });
     defer world.deinit();
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2 } });
+    const sim = try world.simulate(.{ .network = .{ .storage = .shared, .semantics = .legacy_v0, .nodes = 2 } });
     const node_zero_io = (try sim.envForNode(0)).io();
     const node_one_io = (try sim.envForNode(1)).io();
     const cwd = Io.Dir.cwd();
@@ -5136,7 +5136,7 @@ test "io: rename updates file metadata caches across processes" {
 test "io: delete invalidates file metadata caches across processes" {
     var world = try World.init(std.testing.allocator, .{ .seed = 1234 });
     defer world.deinit();
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2 } });
+    const sim = try world.simulate(.{ .network = .{ .storage = .shared, .semantics = .legacy_v0, .nodes = 2 } });
     const node_zero_io = (try sim.envForNode(0)).io();
     const node_one_io = (try sim.envForNode(1)).io();
     const cwd = Io.Dir.cwd();
@@ -5191,7 +5191,7 @@ test "io: rename preserves source and destination lock waiters" {
     defer world.deinit();
     const sim = try world.simulate(.{
         .disk = .{ .min_latency_ns = 100 },
-        .network = .{ .semantics = .legacy_v0, .nodes = 2 },
+        .network = .{ .storage = .shared, .semantics = .legacy_v0, .nodes = 2 },
     });
     const node_zero_io = (try sim.envForNode(0)).io();
     const node_one_io = (try sim.envForNode(1)).io();
@@ -5265,7 +5265,7 @@ test "io: rename reserves destination lock across disk latency" {
     defer world.deinit();
     const sim = try world.simulate(.{
         .disk = .{ .min_latency_ns = 100 },
-        .network = .{ .semantics = .legacy_v0, .nodes = 2 },
+        .network = .{ .storage = .shared, .semantics = .legacy_v0, .nodes = 2 },
     });
     const node_zero_io = (try sim.envForNode(0)).io();
     const node_one_io = (try sim.envForNode(1)).io();
@@ -5306,7 +5306,7 @@ test "io: rename reserves destination lock across disk latency" {
 test "io: file locks follow file rename" {
     var world = try World.init(std.testing.allocator, .{ .seed = 1234 });
     defer world.deinit();
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2 } });
+    const sim = try world.simulate(.{ .network = .{ .storage = .shared, .semantics = .legacy_v0, .nodes = 2 } });
     const node_zero_io = (try sim.envForNode(0)).io();
     const node_one_io = (try sim.envForNode(1)).io();
     const cwd = Io.Dir.cwd();
@@ -5342,7 +5342,7 @@ test "io: file locks coordinate processes and blocking acquisition waits" {
 
     var world = try World.init(task_world_allocator, .{ .seed = 1234, .tick_ns = 10 });
     defer world.deinit();
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2 } });
+    const sim = try world.simulate(.{ .network = .{ .storage = .shared, .semantics = .legacy_v0, .nodes = 2 } });
     const node_zero_io = (try sim.envForNode(0)).io();
     const node_one_io = (try sim.envForNode(1)).io();
     const cwd = Io.Dir.cwd();
@@ -5426,7 +5426,7 @@ test "io: process kill retires blocked file lock waiters" {
 
     var world = try World.init(task_world_allocator, .{ .seed = 1234, .tick_ns = 10 });
     defer world.deinit();
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2 } });
+    const sim = try world.simulate(.{ .network = .{ .storage = .shared, .semantics = .legacy_v0, .nodes = 2 } });
     const node_zero_io = (try sim.envForNode(0)).io();
     const node_one_io = (try sim.envForNode(1)).io();
 

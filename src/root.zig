@@ -164,6 +164,8 @@ pub const NetworkPartitionDynamicsOptions = network_module.NetworkPartitionDynam
 
 /// Runtime topology for a composition-root network simulation.
 pub const SimNetworkOptions = network_module.SimNetworkOptions;
+/// How hosts map to storage domains: shared, or one per host.
+pub const StorageLayout = network_module.StorageLayout;
 
 /// Typed app-facing process endpoint.
 pub const Endpoint = network_module.Endpoint;
@@ -408,6 +410,8 @@ pub const CrashEffectRequirement = @import("crash_points.zig").EffectRequirement
 pub const crash_point_attribute = @import("run.zig").crash_point_attribute;
 /// Run attribute that records a sweep's crash profile.
 pub const crash_profile_attribute = @import("run.zig").crash_profile_attribute;
+/// Run attribute that records the host whose storage domain a sweep crashes.
+pub const crash_host_attribute = @import("run.zig").crash_host_attribute;
 
 /// World-owned volatile state for one logical process, reopened on restart.
 pub const ManagedProcess = @import("world.zig").ManagedProcess;

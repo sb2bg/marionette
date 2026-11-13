@@ -11,7 +11,8 @@
 //! checks that every acknowledged write survived on every replica. The
 //! planted bug acknowledges before syncing; the tests show the failure, its
 //! exact capsule replay, its reduction, and its preservation as a seed
-//! regression. 0.11 extends this with independent per-host power loss.
+//! regression. Each host has its own storage domain, so the example also cuts
+//! power to one backup alone and shows the other hosts unaffected.
 
 const std = @import("std");
 const mar = @import("marionette");
@@ -210,11 +211,49 @@ pub fn Service(comptime mode: Mode) type {
             second.await(app.ios[2]);
             inline for (1..3) |node| app.listeners[node].deinit(app.ios[node]);
 
-            // Power loss: every process stops and anything unsynced is lost.
-            // Each managed replica then reopens and recovers its log.
-            try case.control().disk.crashWith(.lost_write);
-            try case.control().disk.restart();
-            inline for (0..3) |node| try case.control().process.restart(node);
+            // Power loss on every host: each host's storage domain crashes,
+            // its processes stop, and anything unsynced is lost. Each managed
+            // replica then reopens and recovers its log.
+            inline for (0..3) |node| {
+                const disk = try case.control().diskFor(node);
+                try disk.crashWith(.lost_write);
+                try disk.restart();
+                try case.control().process.restart(node);
+            }
+        }
+
+        /// Replicate, then cut power to backup 2 alone. Its own storage
+        /// domain loses its unsynced state; the primary and backup 1 keep
+        /// running with their durable and pending storage untouched.
+        pub fn independentPowerLoss(case: *Case) !void {
+            const app = &case.app;
+            inline for (1..3) |node| {
+                app.listeners[node] = try mar.AnyNetworkControl.hostIp4(node, port).listen(app.ios[node], .{});
+            }
+            var first = try Io.concurrent(app.ios[1], backupTask, .{ app, @as(usize, 1) });
+            var second = try Io.concurrent(app.ios[2], backupTask, .{ app, @as(usize, 2) });
+            var primary = try Io.concurrent(app.ios[0], primaryTask, .{app});
+            primary.await(app.ios[0]);
+            first.await(app.ios[1]);
+            second.await(app.ios[2]);
+            inline for (1..3) |node| app.listeners[node].deinit(app.ios[node]);
+
+            // Backup 1 has unsynced state on its own disk when backup 2 fails.
+            var scratch = try Io.Dir.cwd().createFile(app.ios[1], "scratch", .{ .read = true });
+            defer scratch.close(app.ios[1]);
+            try scratch.writePositionalAll(app.ios[1], "PEND", 0);
+
+            const lost = try case.control().diskFor(2);
+            try lost.crashWith(.lost_write);
+            try lost.restart();
+
+            // Hosts 0 and 1 never stopped: their logs and the unsynced
+            // scratch bytes are still there, through their open handles.
+            if (app.replicas[0].state() == null or app.replicas[1].state() == null) return error.HostStoppedByAnotherCrash;
+            var bytes: [4]u8 = undefined;
+            _ = try scratch.readPositionalAll(app.ios[1], &bytes, 0);
+            if (!std.mem.eql(u8, &bytes, "PEND")) return error.PendingStorageLost;
+            try case.control().process.restart(2);
         }
 
         fn acknowledgedWritesSurvive(case: *const Case) !void {
@@ -232,15 +271,26 @@ pub fn Service(comptime mode: Mode) type {
             .check = acknowledgedWritesSurvive,
         }};
 
+        const simulate: mar.World.SimulateOptions = .{
+            .network = .{ .nodes = 3 },
+            .disk = .{ .sector_size = record_len },
+        };
+
         pub const H = mar.Harness(.{
             .name = "replicated_service",
             .init = init,
             .scenario = scenario,
             .checks = &checks,
-            .simulate = mar.World.SimulateOptions{
-                .network = .{ .nodes = 3 },
-                .disk = .{ .sector_size = record_len },
-            },
+            .simulate = simulate,
+        });
+
+        /// The same service and check, with power cut to one backup.
+        pub const IndependentH = mar.Harness(.{
+            .name = "replicated_service.independent_power_loss",
+            .init = init,
+            .scenario = independentPowerLoss,
+            .checks = &checks,
+            .simulate = simulate,
         });
     };
 }
@@ -262,7 +312,7 @@ test "replicated service: acknowledging before sync loses acknowledged writes" {
     const failure = report.failed;
     try std.testing.expectEqual(mar.RunFailureKind.check_failed, failure.kind);
     try std.testing.expectEqualStrings("AcknowledgedWriteLost", failure.error_name.?);
-    try mar.expectTraceContains(failure.first_trace, "disk.crash_profile name=lost_write");
+    try mar.expectTraceContains(failure.first_trace, "disk.crash_profile domain=0 name=lost_write");
     try mar.expectTraceContains(failure.first_trace, "replicated.acknowledged count=");
 
     // Retain the failure as a capsule and replay it exactly.
@@ -291,4 +341,25 @@ test "replicated service: the planted bug stays caught at its regression seed" {
     });
     // The corrected service passes at the same seed.
     try Correct.expectPass(std.testing.allocator, .{ .seed = regression_seed });
+}
+
+test "replicated service: one backup's power loss leaves the other hosts running" {
+    inline for (.{ Service(.sync_before_ack).IndependentH, Service(.ack_before_sync).IndependentH }) |H| {
+        var report = try H.run(std.testing.allocator, .{ .seed = regression_seed });
+        defer report.deinit();
+        // Unsynced data is lost only on the crashed host; with the bug,
+        // that host is short of acknowledged writes, and only that host.
+        const trace = switch (report) {
+            .passed => |passed| passed.trace,
+            .failed => |failure| failure.first_trace,
+        };
+        try mar.expectTraceContains(trace, "disk.crash domain=2 ");
+        try std.testing.expect(std.mem.indexOf(u8, trace, "process.kill node=0 reason=disk_crash") == null);
+        try std.testing.expect(std.mem.indexOf(u8, trace, "process.kill node=1 reason=disk_crash") == null);
+        try mar.expectTraceContains(trace, "process.kill node=2 reason=disk_crash");
+    }
+    try Service(.sync_before_ack).IndependentH.expectPass(std.testing.allocator, .{ .seed = regression_seed });
+    try Service(.ack_before_sync).IndependentH.expectFailure(std.testing.allocator, .{ .seed = regression_seed }, .{
+        .error_name = "AcknowledgedWriteLost",
+    });
 }

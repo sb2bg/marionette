@@ -552,6 +552,11 @@ pub const Backend = struct {
     process_alive: bool = true,
     /// Restarts of this node's process; evidence names the incarnation.
     incarnation: u64 = 0,
+    /// Index of this host's storage domain in the process registry.
+    storage_domain: usize = 0,
+    /// The domain's id (its lowest host) when there are several domains,
+    /// so evidence can name it; null for one shared domain.
+    storage_domain_id: ?u16 = null,
     next_network_node: network_module.NodeId = 0,
     futex_wait_set: ?FutexWaitSet = null,
     task_runtime: ?TaskRuntime = null,
@@ -733,7 +738,7 @@ pub const Backend = struct {
     };
 
     pub fn fileStore(self: *Backend) *FileStore {
-        return if (self.process_registry) |registry| &registry.files else &self.local_files;
+        return if (self.process_registry) |registry| &registry.domains[self.storage_domain].files else &self.local_files;
     }
 
     pub fn refreshFileMeta(self: *Backend, meta: *FileMeta) void {
@@ -1857,12 +1862,12 @@ pub const Backend = struct {
     }
 
     fn fileLockRegistry(self: *Backend) *FileLockRegistry {
-        if (self.process_registry) |registry| return &registry.locks;
+        if (self.process_registry) |registry| return &registry.domains[self.storage_domain].locks;
         return &self.locks;
     }
 
     fn pathGate(self: *Backend) *PathGate {
-        if (self.process_registry) |registry| return &registry.path_gate;
+        if (self.process_registry) |registry| return &registry.domains[self.storage_domain].path_gate;
         return &self.path_gate;
     }
 
@@ -1938,8 +1943,27 @@ pub const Backend = struct {
     }
 };
 
-pub const ProcessRegistry = struct {
+/// File metadata, locks, and path ownership of one storage domain. Hosts in
+/// the same domain share them, as processes on one machine share a disk.
+pub const DomainStorage = struct {
     files: FileStore = .{},
+    locks: FileLockRegistry,
+    path_gate: PathGate,
+
+    fn init(allocator: std.mem.Allocator) DomainStorage {
+        return .{ .locks = .init(allocator), .path_gate = .init(allocator) };
+    }
+
+    fn deinit(self: *DomainStorage, allocator: std.mem.Allocator) void {
+        self.files.deinit(allocator);
+        self.locks.deinit();
+        self.path_gate.deinit();
+        self.* = undefined;
+    }
+};
+
+pub const ProcessRegistry = struct {
+    domains: []DomainStorage = &.{},
     allocator: std.mem.Allocator,
     backends: []Backend = &.{},
     listeners: std.ArrayList(ListenerRegistration) = .empty,
@@ -1948,8 +1972,6 @@ pub const ProcessRegistry = struct {
     next_group_id: usize = 1,
     next_handle: SocketHandle = 1000,
     next_ephemeral_port: u16 = Backend.ephemeral_port_min,
-    locks: FileLockRegistry,
-    path_gate: PathGate,
 
     const ListenerRegistration = struct {
         backend: *Backend,
@@ -1964,20 +1986,20 @@ pub const ProcessRegistry = struct {
         waiters: usize = 0,
     };
 
-    pub fn init(allocator: std.mem.Allocator) ProcessRegistry {
+    pub fn init(allocator: std.mem.Allocator, domain_count: usize) std.mem.Allocator.Error!ProcessRegistry {
+        const domains = try allocator.alloc(DomainStorage, domain_count);
+        for (domains) |*domain| domain.* = .init(allocator);
         return .{
             .allocator = allocator,
-            .locks = .init(allocator),
-            .path_gate = .init(allocator),
+            .domains = domains,
         };
     }
 
     pub fn deinit(self: *ProcessRegistry) void {
-        self.files.deinit(self.allocator);
+        for (self.domains) |*domain| domain.deinit(self.allocator);
+        self.allocator.free(self.domains);
         self.futex_keys.deinit(self.allocator);
         self.listeners.deinit(self.allocator);
-        self.locks.deinit();
-        self.path_gate.deinit();
         self.* = undefined;
     }
 
@@ -2103,6 +2125,27 @@ pub const ProcessRegistry = struct {
     }
 };
 
+/// A leaked handle, naming its node and, with several storage domains, the
+/// node's domain.
+fn recordLeak(world: *World, backend: *const Backend, node: anytype, kind: []const u8, handle: anytype, path: []const u8) !void {
+    if (backend.storage_domain_id) |domain| {
+        try world.recordFields("resource.leak", &.{
+            traceField("node", .{ .uint = node }),
+            traceField("domain", .{ .uint = domain }),
+            traceField("kind", .{ .text = kind }),
+            traceField("handle", .{ .uint = @intCast(handle) }),
+            traceField("path", .{ .text = path }),
+        });
+    } else {
+        try world.recordFields("resource.leak", &.{
+            traceField("node", .{ .uint = node }),
+            traceField("kind", .{ .text = kind }),
+            traceField("handle", .{ .uint = @intCast(handle) }),
+            traceField("path", .{ .text = path }),
+        });
+    }
+}
+
 pub const ProcessRuntime = struct {
     allocator: std.mem.Allocator,
     world: *World,
@@ -2112,6 +2155,7 @@ pub const ProcessRuntime = struct {
     backends: []Backend,
     task_control: ?ProcessTaskControl = null,
 
+    /// Every process on one shared storage domain.
     pub fn init(
         self: *ProcessRuntime,
         allocator: std.mem.Allocator,
@@ -2120,24 +2164,53 @@ pub const ProcessRuntime = struct {
         sector_size: u64,
         process_count: usize,
     ) std.mem.Allocator.Error!void {
+        const host_disks = try allocator.alloc(disk_module.Disk, process_count);
+        defer allocator.free(host_disks);
+        @memset(host_disks, disk);
+        const host_domains = try allocator.alloc(usize, process_count);
+        defer allocator.free(host_domains);
+        @memset(host_domains, 0);
+        try self.initDomains(allocator, world, host_disks, host_domains, 1, sector_size);
+    }
+
+    /// One process per host, each on its host's storage domain. Hosts with
+    /// the same domain index share its disk, file metadata, and locks.
+    pub fn initDomains(
+        self: *ProcessRuntime,
+        allocator: std.mem.Allocator,
+        world: *World,
+        host_disks: []const disk_module.Disk,
+        host_domains: []const usize,
+        domain_count: usize,
+        sector_size: u64,
+    ) std.mem.Allocator.Error!void {
+        const process_count = host_disks.len;
         std.debug.assert(process_count > 0);
         std.debug.assert(process_count <= std.math.maxInt(ProcessId) + 1);
+        std.debug.assert(host_domains.len == process_count);
 
         const backends = try allocator.alloc(Backend, process_count);
         errdefer allocator.free(backends);
+        var registry = try ProcessRegistry.init(allocator, domain_count);
+        errdefer registry.deinit();
 
         self.* = .{
             .allocator = allocator,
             .world = world,
-            .disk = disk,
+            .disk = host_disks[0],
             .sector_size = sector_size,
-            .registry = .init(allocator),
+            .registry = registry,
             .backends = backends,
         };
         self.registry.backends = backends;
 
         for (self.backends, 0..) |*backend, index| {
-            backend.* = Backend.init(allocator, world, disk, sector_size);
+            backend.* = Backend.init(allocator, world, host_disks[index], sector_size);
+            backend.storage_domain = host_domains[index];
+            if (domain_count > 1) {
+                const lowest = std.mem.indexOfScalar(usize, host_domains, host_domains[index]).?;
+                backend.storage_domain_id = @intCast(lowest);
+            }
             backend.attachProcessRegistry(&self.registry, @intCast(index));
         }
     }
@@ -2182,21 +2255,11 @@ pub const ProcessRuntime = struct {
                 };
                 if (path.len == 0) continue;
                 leaked = true;
-                try self.world.recordFields("resource.leak", &.{
-                    traceField("node", .{ .uint = node }),
-                    traceField("kind", .{ .text = @tagName(entry.state) }),
-                    traceField("handle", .{ .uint = @intCast(entry.handle) }),
-                    traceField("path", .{ .text = path }),
-                });
+                try recordLeak(self.world, backend, node, @tagName(entry.state), entry.handle, path);
             }
             for (backend.directory_handles.items) |dir| {
                 leaked = true;
-                try self.world.recordFields("resource.leak", &.{
-                    traceField("node", .{ .uint = node }),
-                    traceField("kind", .{ .text = "directory" }),
-                    traceField("handle", .{ .uint = @intCast(dir.handle) }),
-                    traceField("path", .{ .text = dir.path }),
-                });
+                try recordLeak(self.world, backend, node, "directory", dir.handle, dir.path);
             }
         }
         if (leaked) return error.ResourceLeak;
@@ -2269,7 +2332,14 @@ pub const ProcessRuntime = struct {
     }
 
     pub fn onDiskCrash(self: *ProcessRuntime) void {
+        self.onDomainCrash(null);
+    }
+
+    /// A power loss of one storage domain (or, with null, of every domain):
+    /// only that domain's processes stop and lose their sockets.
+    pub fn onDomainCrash(self: *ProcessRuntime, domain: ?usize) void {
         for (self.backends, 0..) |*backend, index| {
+            if (domain) |crashed| if (backend.storage_domain != crashed) continue;
             backend.onDiskCrash();
             self.killProcessTasks(@intCast(index));
             retireKilledAsyncClosures(backend, self.task_control);

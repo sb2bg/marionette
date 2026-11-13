@@ -170,6 +170,8 @@ pub const ProcessSupervisor = struct {
     fn environmentForNode(self: *ProcessSupervisor, node: network_module.NodeId) !env_module.Env {
         var env = self.base_env;
         env.io_backend = try self.io_runtime.io(node);
+        // Each host reopens its own storage domain.
+        env.disk = self.io_runtime.backends[node].disk;
         return env;
     }
 
@@ -282,8 +284,19 @@ pub const ProcessSupervisor = struct {
     /// disk or process state changes. The enclosing disk transaction rolls
     /// all of these records back if any one fails.
     pub fn prepareDiskCrash(self: *ProcessSupervisor) disk_module.DiskError!void {
+        try self.prepareDomainCrash(null);
+    }
+
+    fn inDomain(self: *const ProcessSupervisor, index: usize, domain: ?usize) bool {
+        const crashed = domain orelse return true;
+        return self.io_runtime.backends[index].storage_domain == crashed;
+    }
+
+    /// Record the kills of one storage domain's power loss (null: every
+    /// domain) before the disk transition.
+    pub fn prepareDomainCrash(self: *ProcessSupervisor, domain: ?usize) disk_module.DiskError!void {
         for (self.states, 0..) |state, index| {
-            if (state != .alive) continue;
+            if (state != .alive or !self.inDomain(index, domain)) continue;
             try self.world.recordFields("process.kill", &.{
                 traceField("node", .{ .uint = @intCast(index) }),
                 traceField("reason", .{ .literal = "disk_crash" }),
@@ -293,9 +306,14 @@ pub const ProcessSupervisor = struct {
 
     /// Commit the infallible half of a prepared disk-crash notification.
     pub fn commitDiskCrash(self: *ProcessSupervisor) void {
-        self.io_runtime.onDiskCrash();
+        self.commitDomainCrash(null);
+    }
+
+    /// Stop one storage domain's processes (null: every domain).
+    pub fn commitDomainCrash(self: *ProcessSupervisor, domain: ?usize) void {
+        self.io_runtime.onDomainCrash(domain);
         for (self.states, 0..) |state, index| {
-            if (state != .alive) continue;
+            if (state != .alive or !self.inDomain(index, domain)) continue;
             if (self.lifecycles[index]) |lifecycle| {
                 if (lifecycle.on_kill) |on_kill| on_kill(lifecycle.ptr);
             }

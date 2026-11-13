@@ -3,8 +3,8 @@
 This ledger classifies every public surface ahead of the first stabilization
 candidate. 1.0 commits to the **candidate** rows; **experimental** rows may
 change in any release; **deprecated** rows will be removed or frozen before
-the first candidate. The final freeze follows 0.11, which gives each host its
-own storage domain: rows marked *settles in 0.11* may still change there.
+the first candidate. 0.11 gave each host its own storage domain and settled the
+host-storage handles, so the candidate rows are complete.
 
 ## Candidates For The 1.0 Contract
 
@@ -13,8 +13,8 @@ own storage domain: rows marked *settles in 0.11* may still change there.
 | Simulated `std.Io` (files, directories, `std.Io.net` streams, time, randomness, tasks, futexes, `Batch`) | The subsets in [`std.Io.net` Conformance](std-io-net-conformance.md) and the [disk fault model](disk-fault-model.md). Unsupported operations fail with honest errors. |
 | `Env`, `Production`, `Recorder` (`record`, `event`, `beginOperation`, `fromSink`), `Operation` | Application-facing capabilities. Recording never fails at the call site. |
 | `mar.Harness` and its methods, `SimCase`, `StateCheck`, `CheckPhase` | The typed harness: run, capture, typed inputs, expectations, fuzz, replay, reduction, campaigns, crash-point sweeps. |
-| `Control` and its sub-controls (`allocation`, `disk`, `network`, `process`, `tasks`) | Including `failRun`, the decision helpers, `record`, `traceBytes`, `now`, and `harnessAllocator`. Disk control *settles in 0.11* with per-host crash domains. |
-| `CrashProfile`, crash-point sweep options and results, `CrashEffects`, `crashEffects` | Named durability profiles and effect requirements; the `portable_v2` disk contract. Domains *settle in 0.11*. |
+| `Control` and its sub-controls (`allocation`, `disk`, `network`, `process`, `tasks`) | Including `failRun`, the decision helpers, `record`, `traceBytes`, `now`, and `harnessAllocator`. `diskFor(host)` controls one host's storage domain. |
+| `CrashProfile`, crash-point sweep options and results, `CrashEffects`, `crashEffects` | Named durability profiles and effect requirements; the `portable_v2` disk contract, per-host storage domains (`StorageLayout`, `shared_storage_hosts`), and sweeps aimed at one host. |
 | `TraceFocus`, `writeTraceHistory`, `writeTraceTail`, `firstTraceDifference`, `RunFailure.writeDiagnosis` | Text diagnostics derived from trace bytes. |
 | `SimulateOptions.strict_capabilities`, `TimeError` | Unsupported-operation runs and descriptive time errors. |
 | Network fault handles (`partition`, `isolate`, `cut`, `degrade`, `healFault`) and `tcp_v1` | The [network model](network.md). |

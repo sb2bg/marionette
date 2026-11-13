@@ -16,6 +16,7 @@ pub const NetworkError = error{
     InvalidNode,
     /// A duration is zero where progress requires a positive interval, not
     /// aligned to the world's tick, or would overflow simulated time.
+    InvalidStorageLayout,
     InvalidDuration,
     DurationNotTickAligned,
     ClockOverflow,
@@ -136,6 +137,17 @@ pub const NetworkPartitionDynamicsOptions = struct {
     unpartition_stability_min_ns: clock_module.Duration = 0,
 };
 
+/// How hosts map to storage domains. A storage domain is one disk: one
+/// namespace and one crash domain.
+pub const StorageLayout = enum {
+    /// Every host shares one domain: same paths, and one power loss stops
+    /// every process. The layout before 0.11.
+    shared,
+    /// Each host has its own domain, except the hosts named by
+    /// `shared_storage_hosts`, which share one and fail together.
+    per_host,
+};
+
 /// Runtime topology for a composition-root network simulation.
 pub const SimNetworkOptions = struct {
     /// Total simulated processes/nodes.
@@ -161,8 +173,33 @@ pub const SimNetworkOptions = struct {
     /// carry it; replay rejects a capsule whose version differs. Leave it at
     /// its default.
     model_version: u32 = network_semantic_version,
+    /// Storage domains. Each host owns its storage unless sharing is
+    /// requested.
+    storage: StorageLayout = .per_host,
+    /// With `per_host`, a bit mask of hosts that share one storage domain and
+    /// crash together. At most 64 hosts can be named.
+    shared_storage_hosts: u64 = 0,
 
     pub const default_semantics: Semantics = .tcp_v1;
+
+    /// The storage domain of `host`, named by its lowest member host.
+    pub fn storageDomainOf(self: SimNetworkOptions, host: usize) u16 {
+        switch (self.storage) {
+            .shared => return 0,
+            .per_host => {
+                if (host < 64 and (self.shared_storage_hosts >> @intCast(host)) & 1 == 1) {
+                    return @ctz(self.shared_storage_hosts);
+                }
+                return @intCast(host);
+            },
+        }
+    }
+
+    pub fn validateStorage(self: SimNetworkOptions) NetworkError!void {
+        if (self.shared_storage_hosts == 0) return;
+        if (self.storage != .per_host) return error.InvalidStorageLayout;
+        if (self.nodes < 64 and self.shared_storage_hosts >> @intCast(self.nodes) != 0) return error.InvalidStorageLayout;
+    }
 
     pub fn resolvedAddressModel(self: SimNetworkOptions) AddressModel {
         return self.address_model orelse switch (self.semantics) {
@@ -208,6 +245,15 @@ pub const SimNetworkOptions = struct {
             try writer.objectField("model_version");
             try writer.write(self.model_version);
         }
+        // Missing on parse means `shared`, the layout before 0.11.
+        if (self.storage != .shared) {
+            try writer.objectField("storage");
+            try writer.write(self.storage);
+        }
+        if (self.shared_storage_hosts != 0) {
+            try writer.objectField("shared_storage_hosts");
+            try writer.write(self.shared_storage_hosts);
+        }
         try writer.endObject();
     }
 
@@ -220,6 +266,8 @@ pub const SimNetworkOptions = struct {
         timing: TimingProfile = .linux,
         tcp: TcpOptions = .{},
         model_version: u32 = network_semantic_version,
+        storage: StorageLayout = .shared,
+        shared_storage_hosts: u64 = 0,
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !SimNetworkOptions {
@@ -242,6 +290,8 @@ pub const SimNetworkOptions = struct {
             .timing = wire.timing,
             .tcp = wire.tcp,
             .model_version = wire.model_version,
+            .storage = wire.storage,
+            .shared_storage_hosts = wire.shared_storage_hosts,
         };
     }
 };

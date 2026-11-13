@@ -705,23 +705,67 @@ pub const SimDisk = struct {
     root_mode: ?u32 = null,
     crash_observer: ?CrashObserver = null,
     latency_runtime: ?DiskLatencyRuntime = null,
+    domain: ?Domain = null,
+
+    /// One storage domain among several: its id (the lowest host in it) and
+    /// a mask of its hosts. Disk events then carry `domain=<id>`.
+    pub const Domain = struct {
+        id: u16,
+        hosts: u64,
+    };
 
     /// Construct an empty simulated disk over the world's clock, random
     /// stream, and trace. Latency values must be tick-aligned.
     pub fn init(world: *World, options: DiskOptions) DiskError!Self {
+        return initDomain(world, options, null);
+    }
+
+    /// Construct the disk of one storage domain. With a domain, every disk
+    /// event names it, so evidence from several domains stays unambiguous;
+    /// without one, the trace is that of the single shared disk.
+    pub fn initDomain(world: *World, options: DiskOptions, domain: ?Domain) DiskError!Self {
         const resolved_options = try resolveOptions(world, options);
-        try world.recordFields("disk.model", &.{
-            traceField("contract", .{ .literal = @tagName(model.disk_semantic_contract) }),
-            traceField("version", .{ .uint = model.disk_semantic_version }),
-            traceField("sector_size", .{ .uint = resolved_options.sector_size }),
-            traceField("torn_write", .{ .literal = "sector_prefix" }),
-            traceField("reorder", .{ .literal = "crash_global_reverse" }),
-            traceField("lifecycle", .{ .literal = "identity_pending" }),
-        });
-        return .{
+        var self: Self = .{
             .world = world,
             .options = resolved_options,
+            .domain = domain,
         };
+        if (domain) |owned| {
+            try self.recordDiskFields("disk.model", &.{
+                traceField("contract", .{ .literal = @tagName(model.disk_semantic_contract) }),
+                traceField("version", .{ .uint = model.disk_semantic_version }),
+                traceField("sector_size", .{ .uint = resolved_options.sector_size }),
+                traceField("torn_write", .{ .literal = "sector_prefix" }),
+                traceField("reorder", .{ .literal = "crash_global_reverse" }),
+                traceField("lifecycle", .{ .literal = "identity_pending" }),
+                traceField("hosts", .{ .uint = owned.hosts }),
+            });
+        } else {
+            try self.recordDiskFields("disk.model", &.{
+                traceField("contract", .{ .literal = @tagName(model.disk_semantic_contract) }),
+                traceField("version", .{ .uint = model.disk_semantic_version }),
+                traceField("sector_size", .{ .uint = resolved_options.sector_size }),
+                traceField("torn_write", .{ .literal = "sector_prefix" }),
+                traceField("reorder", .{ .literal = "crash_global_reverse" }),
+                traceField("lifecycle", .{ .literal = "identity_pending" }),
+            });
+        }
+        return self;
+    }
+
+    /// Record a disk event, naming this disk's domain when there are several.
+    fn recordDiskFields(self: *const Self, name: []const u8, fields: []const world_module.TraceField) DiskError!void {
+        const domain = self.domain orelse return try self.world.recordFields(name, fields);
+        var buffer: [16]world_module.TraceField = undefined;
+        std.debug.assert(fields.len < buffer.len);
+        buffer[0] = traceField("domain", .{ .uint = domain.id });
+        @memcpy(buffer[1..][0..fields.len], fields);
+        try self.world.recordFields(name, buffer[0 .. fields.len + 1]);
+    }
+
+    /// This disk's storage domain, or null for the single shared disk.
+    pub fn storageDomain(self: *const Self) ?Domain {
+        return self.domain;
     }
 
     /// Return the app-facing disk handle.
@@ -777,7 +821,7 @@ pub const SimDisk = struct {
     fn setCrashProfile(self: *Self, profile: model.CrashProfile) DiskError!void {
         const faults = self.faults.withCrashProfile(profile);
         var buffers: [4][32]u8 = undefined;
-        try self.world.recordFields("disk.crash_profile", &.{
+        try self.recordDiskFields("disk.crash_profile", &.{
             traceField("name", .{ .literal = @tagName(profile) }),
             traceField("lost_write", .{ .literal = formatRate(&buffers[0], faults.crash_lost_write_rate) }),
             traceField("torn_write", .{ .literal = formatRate(&buffers[1], faults.crash_torn_write_rate) }),
@@ -799,7 +843,7 @@ pub const SimDisk = struct {
         const sector = try self.getOrCreateSector(file, offset / self.options.sector_size);
         sector.corrupt = true;
 
-        try self.world.recordFields("disk.fault", &.{
+        try self.recordDiskFields("disk.fault", &.{
             traceField("path", .{ .text = path }),
             traceField("offset", .{ .uint = offset }),
             traceField("kind", .{ .literal = "scripted_corruption" }),
@@ -922,7 +966,7 @@ pub const SimDisk = struct {
         else
             0;
 
-        try self.world.recordFields("disk.sync", &.{
+        try self.recordDiskFields("disk.sync", &.{
             traceField("op", .{ .uint = op_id }),
             traceField("path", .{ .text = options.path }),
             traceField("status", .{ .literal = "ok" }),
@@ -939,7 +983,7 @@ pub const SimDisk = struct {
         const latency_ns = try self.advanceLatency();
         const committed = self.commitPendingMetadata(options.path);
 
-        try self.world.recordFields("disk.sync_dir", &.{
+        try self.recordDiskFields("disk.sync_dir", &.{
             traceField("op", .{ .uint = op_id }),
             traceField("path", .{ .text = options.path }),
             traceField("status", .{ .literal = "ok" }),
@@ -960,7 +1004,7 @@ pub const SimDisk = struct {
         };
         const inode = self.findFile(options.path).?.inode;
 
-        try self.world.recordFields("disk.stat", &.{
+        try self.recordDiskFields("disk.stat", &.{
             traceField("op", .{ .uint = op_id }),
             traceField("path", .{ .text = options.path }),
             traceField("status", .{ .literal = "ok" }),
@@ -1033,7 +1077,7 @@ pub const SimDisk = struct {
             return error.FileNotFound;
         }
 
-        try self.world.recordFields("disk.set_times", &.{
+        try self.recordDiskFields("disk.set_times", &.{
             traceField("op", .{ .uint = op_id }),
             traceField("path", .{ .text = options.path }),
             traceField("access_ns", if (options.access_ns) |time| .{ .uint = time } else .{ .literal = "unchanged" }),
@@ -1059,7 +1103,7 @@ pub const SimDisk = struct {
             try self.recordPathOp("disk.set_mode", op_id, options.path, "not_found", latency_ns);
             return error.FileNotFound;
         }
-        try self.world.recordFields("disk.set_mode", &.{
+        try self.recordDiskFields("disk.set_mode", &.{
             traceField("op", .{ .uint = op_id }),
             traceField("path", .{ .text = options.path }),
             traceField("mode", .{ .uint = options.mode }),
@@ -1230,7 +1274,7 @@ pub const SimDisk = struct {
             options.buffer[0] ^= 0xff;
         }
 
-        try self.world.recordFields("disk.read_some", &.{
+        try self.recordDiskFields("disk.read_some", &.{
             traceField("op", .{ .uint = op_id }),
             traceField("path", .{ .text = options.path }),
             traceField("offset", .{ .uint = options.offset }),
@@ -1499,7 +1543,7 @@ pub const SimDisk = struct {
         try staged.validateChangedPaths();
         try staged.prepareCommit();
 
-        try self.world.recordFields("disk.crash", &.{
+        try self.recordDiskFields("disk.crash", &.{
             traceField("pending_writes", .{ .uint = @intCast(pending_count) }),
             traceField("landed", .{ .uint = landed }),
             traceField("lost", .{ .uint = lost }),
@@ -1531,7 +1575,7 @@ pub const SimDisk = struct {
 
     fn restart(self: *Self, _: Restart) DiskError!void {
         self.crashed = false;
-        try self.world.recordFields("disk.restart", &.{
+        try self.recordDiskFields("disk.restart", &.{
             traceField("status", .{ .literal = "ok" }),
         });
     }
@@ -1568,7 +1612,7 @@ pub const SimDisk = struct {
         if (self.armed_crash_budget) |budget| {
             if (budget == 0) {
                 // Distinguishes an armed crash from one the harness requested.
-                try self.world.recordFields("disk.fault", &.{
+                try self.recordDiskFields("disk.fault", &.{
                     traceField("kind", .{ .literal = "armed_crash" }),
                     traceField("fired", .{ .literal = "true" }),
                 });
@@ -1585,7 +1629,7 @@ pub const SimDisk = struct {
 
     fn armCrash(self: *Self, ops: u64, trigger: ?*DiskControl.CrashTrigger) DiskError!void {
         try self.ensureRunning();
-        try self.world.recordFields("disk.fault", &.{
+        try self.recordDiskFields("disk.fault", &.{
             traceField("kind", .{ .literal = "armed_crash" }),
             traceField("after_ops", .{ .uint = ops }),
         });
@@ -1596,7 +1640,7 @@ pub const SimDisk = struct {
 
     fn disarmCrash(self: *Self) DiskError!bool {
         if (self.armed_crash_budget == null) return false;
-        try self.world.recordFields("disk.fault", &.{
+        try self.recordDiskFields("disk.fault", &.{
             traceField("kind", .{ .literal = "armed_crash" }),
             traceField("disarmed", .{ .literal = "true" }),
         });
@@ -1678,7 +1722,7 @@ pub const SimDisk = struct {
             .{ rate.numerator, rate.denominator },
         ) catch unreachable;
 
-        try self.world.recordFields("disk.fault", &.{
+        try self.recordDiskFields("disk.fault", &.{
             traceField("op", .{ .uint = op_id }),
             traceField("path", .{ .text = path }),
             traceField("kind", .{ .literal = kind }),
@@ -2266,14 +2310,14 @@ pub const SimDisk = struct {
         result: []const u8,
     ) DiskError!void {
         switch (pending.op) {
-            .write => |write_op| try self.world.recordFields("disk.crash_write", &.{
+            .write => |write_op| try self.recordDiskFields("disk.crash_write", &.{
                 traceField("op", .{ .uint = pending.op_id }),
                 traceField("path", .{ .text = pending.path }),
                 traceField("offset", .{ .uint = write_op.offset }),
                 traceField("len", .{ .uint = @intCast(write_op.bytes.len) }),
                 traceField("result", .{ .literal = result }),
             }),
-            .set_length => |len| try self.world.recordFields("disk.crash_set_length", &.{
+            .set_length => |len| try self.recordDiskFields("disk.crash_set_length", &.{
                 traceField("op", .{ .uint = pending.op_id }),
                 traceField("path", .{ .text = pending.path }),
                 traceField("len", .{ .uint = len }),
@@ -2287,7 +2331,7 @@ pub const SimDisk = struct {
         pending: *const PendingMetadata,
         result: []const u8,
     ) DiskError!void {
-        try self.world.recordFields("disk.crash_metadata", &.{
+        try self.recordDiskFields("disk.crash_metadata", &.{
             traceField("op", .{ .uint = pending.op_id }),
             traceField("dir", .{ .text = pending.dir }),
             traceField("kind", .{ .literal = @tagName(pending.kind) }),
@@ -2303,7 +2347,7 @@ pub const SimDisk = struct {
         status: []const u8,
         latency_ns: clock_module.Duration,
     ) DiskError!void {
-        try self.world.recordFields(name, &.{
+        try self.recordDiskFields(name, &.{
             traceField("op", .{ .uint = op_id }),
             traceField("path", .{ .text = path }),
             traceField("status", .{ .literal = status }),
@@ -2320,7 +2364,7 @@ pub const SimDisk = struct {
         status: []const u8,
         latency_ns: clock_module.Duration,
     ) DiskError!void {
-        try self.world.recordFields(name, &.{
+        try self.recordDiskFields(name, &.{
             traceField("op", .{ .uint = op_id }),
             traceField("path", .{ .text = path }),
             traceField("len", .{ .uint = len }),
@@ -2339,7 +2383,7 @@ pub const SimDisk = struct {
         latency_ns: clock_module.Duration,
     ) DiskError!void {
         if (new_path) |renamed_to| {
-            try self.world.recordFields(name, &.{
+            try self.recordDiskFields(name, &.{
                 traceField("op", .{ .uint = op_id }),
                 traceField("path", .{ .text = path }),
                 traceField("new_path", .{ .text = renamed_to }),
@@ -2347,7 +2391,7 @@ pub const SimDisk = struct {
                 traceField("latency_ns", .{ .uint = latency_ns }),
             });
         } else {
-            try self.world.recordFields(name, &.{
+            try self.recordDiskFields(name, &.{
                 traceField("op", .{ .uint = op_id }),
                 traceField("path", .{ .text = path }),
                 traceField("status", .{ .literal = status }),
@@ -2366,7 +2410,7 @@ pub const SimDisk = struct {
         status: []const u8,
         latency_ns: clock_module.Duration,
     ) DiskError!void {
-        try self.world.recordFields(name, &.{
+        try self.recordDiskFields(name, &.{
             traceField("op", .{ .uint = op_id }),
             traceField("path", .{ .text = path }),
             traceField("offset", .{ .uint = offset }),

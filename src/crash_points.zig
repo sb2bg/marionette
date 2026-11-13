@@ -40,6 +40,10 @@ pub const Options = struct {
     profile: CrashProfile,
     /// Effects the sweep must observe; checked when no point fails.
     require: EffectRequirement = .none,
+    /// The host whose storage domain the armed crash targets. With
+    /// per-host storage, only that domain crashes and only its processes
+    /// stop. Recorded as the `marionette.crash_host` run attribute.
+    host: u16 = 0,
     /// Upper bound on points, so an operation that never completes cannot
     /// sweep forever.
     max_points: u64 = 1024,
@@ -102,7 +106,7 @@ pub fn sweepCrashPoints(config: anytype, options: Options) Error!Result {
     var result: Result = .{};
     while (result.points < options.max_points) {
         const point = result.points;
-        var report = try run.runCrashPoint(config, point, options.profile);
+        var report = try run.runCrashPoint(config, point, options.profile, options.host);
         result.points += 1;
         if (report == .failed) {
             errdefer report.deinit();

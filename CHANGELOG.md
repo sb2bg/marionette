@@ -1,5 +1,36 @@
 # Changelog
 
+## v0.11.0 - Unreleased
+
+Independent host storage: each host owns a storage namespace and a crash
+domain, shared only on request.
+
+- **Breaking: per-host storage by default.** With a network, every host gets
+  its own simulated disk (`SimNetworkOptions.storage = .per_host`), so hosts
+  can use the same local paths independently. `shared_storage_hosts` names
+  hosts that share one domain and fail together, and `.storage = .shared`
+  restores one domain for every host. Workloads in which one host reads
+  another's files must request sharing. Capsules record the layout; options
+  recorded before 0.11 decode as `.shared`. `InvalidStorageLayout` rejects a
+  mask that names missing hosts or is combined with `.shared`.
+- **Per-domain power loss.** `control.diskFor(host)` returns that host's
+  domain control (`control.disk` stays host 0's), and `envForNode(host).disk`
+  is the host's own disk. Crashing a domain resolves only its pending state,
+  stops only its hosts' processes, and drops only their sockets; the other
+  hosts keep running with their durable and pending storage intact. Process
+  restart reopens the host's own domain.
+- **Domains in evidence.** With more than one domain, every disk event leads
+  with `domain=<id>` and each `disk.model` event ends with `hosts=<mask>`;
+  single-domain traces are unchanged. Resource-leak records name the domain
+  too. Crash-point sweeps take `.host` and record it as the
+  `marionette.crash_host` run attribute.
+- The replicated-service example cuts power on every host's own domain and
+  adds an independent power loss of one backup, under which the primary and
+  the other backup keep running and keep their unsynced state.
+  `tests/storage_domains_011.zig` covers same-path independence, crashing one
+  host among three, explicitly shared hosts failing together, layout
+  validation and encoding, and sweeps aimed at one host.
+
 ## v0.10.0 - Unreleased
 
 Harness and diagnostics: the common workflow, settled with the pinned

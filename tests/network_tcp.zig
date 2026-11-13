@@ -516,7 +516,7 @@ test "tcp_v1: closing over unread data resets the peer" {
 test "tcp_v1: a disk crash is a machine crash: sockets vanish without a packet" {
     var world = try newWorld(0x94);
     defer world.deinit();
-    var pair = try Pair.init(&world, .{ .nodes = 2 });
+    var pair = try Pair.init(&world, .{ .nodes = 2, .storage = .shared });
     const sends_before = std.mem.count(u8, world.traceBytes(), "net.send ");
 
     try pair.sim.control.disk.crash();

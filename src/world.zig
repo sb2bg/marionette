@@ -180,6 +180,8 @@ pub const World = struct {
     last_fault: ?FaultRef = null,
     /// `SimulateOptions.strict_capabilities` for this simulation.
     strict_capabilities: bool = false,
+    /// The simulation's storage domains, once created.
+    storage_domains: ?*StorageDomains = null,
     /// First unmodeled operation touched under strict capabilities.
     unsupported_operation: ?[]const u8 = null,
 
@@ -424,6 +426,7 @@ pub const World = struct {
         pub fn envForNode(self: Simulation, node: network_module.NodeId) !env_module.Env {
             var env = self.env;
             env.io_backend = try self.ioRuntime().io(node);
+            env.disk = (try self.control.world.diskForHost(node)).disk();
             return env;
         }
 
@@ -554,15 +557,16 @@ pub const World = struct {
         const teardown_checkpoint = self.teardowns.items.len;
         errdefer self.rollbackTeardowns(teardown_checkpoint);
 
-        const sim_disk = try self.allocator.create(disk_module.SimDisk);
-        var sim_disk_registered = false;
-        errdefer if (!sim_disk_registered) self.allocator.destroy(sim_disk);
-
-        sim_disk.* = try disk_module.SimDisk.init(self, options.disk);
-        errdefer if (!sim_disk_registered) sim_disk.deinit();
-
-        try self.registerTeardown(sim_disk, deinitSimDisk);
-        sim_disk_registered = true;
+        if (options.network) |network_options| try network_options.validateStorage();
+        const host_count = if (options.network) |network_options| @max(network_options.nodes, 1) else 1;
+        const storage = try StorageDomains.create(self, options, host_count);
+        var storage_registered = false;
+        errdefer if (!storage_registered) StorageDomains.destroyOpaque(storage, self.allocator);
+        try self.registerTeardown(storage, StorageDomains.destroyOpaque);
+        storage_registered = true;
+        self.storage_domains = storage;
+        errdefer self.storage_domains = null;
+        const sim_disk = storage.diskForHost(0);
 
         const sim_allocation = try self.allocator.create(allocation_module.Authority);
         var sim_allocation_registered = false;
@@ -587,7 +591,11 @@ pub const World = struct {
         var sim_io_registered = false;
         errdefer if (!sim_io_registered) self.allocator.destroy(sim_io);
 
-        try sim_io.init(self.allocator, self, sim_disk.disk(), sim_disk.sectorSize(), process_count);
+        std.debug.assert(process_count == host_count);
+        const host_disks = try self.allocator.alloc(disk_module.Disk, process_count);
+        defer self.allocator.free(host_disks);
+        for (host_disks, 0..) |*host_disk, host| host_disk.* = storage.diskForHost(host).disk();
+        try sim_io.initDomains(self.allocator, self, host_disks, storage.host_domain, storage.disks.len, sim_disk.sectorSize());
         errdefer if (!sim_io_registered) sim_io.deinit();
 
         try self.registerTeardown(sim_io, io_module.internal.deinitProcessRuntimeOpaque);
@@ -623,7 +631,7 @@ pub const World = struct {
             network_control,
             io_module.internal.tcpNotifier(sim_io),
         );
-        sim_disk.attachLatencyRuntime(scheduler_module.diskLatencyRuntime(scheduler));
+        for (storage.disks) |domain_disk| domain_disk.attachLatencyRuntime(scheduler_module.diskLatencyRuntime(scheduler));
 
         const base_env: env_module.Env = .{
             .io_backend = try sim_io.io(0),
@@ -643,11 +651,7 @@ pub const World = struct {
         try self.registerTeardown(process_supervisor, deinitProcessSupervisorOpaque);
         process_supervisor_registered = true;
 
-        sim_disk.setCrashObserver(.{
-            .ptr = process_supervisor,
-            .prepare = prepareProcessSupervisorDiskCrashOpaque,
-            .commit = commitProcessSupervisorDiskCrashOpaque,
-        });
+        storage.attachSupervisor(process_supervisor);
 
         const control: env_module.SimControl = .{
             .allocation = sim_allocation.control(),
@@ -670,26 +674,110 @@ pub const World = struct {
         allocator.destroy(authority);
     }
 
-    fn deinitSimDisk(ptr: *anyopaque, allocator: std.mem.Allocator) void {
-        const sim_disk: *disk_module.SimDisk = @ptrCast(@alignCast(ptr));
-        sim_disk.deinit();
-        allocator.destroy(sim_disk);
-    }
-
     fn deinitProcessSupervisorOpaque(ptr: *anyopaque, allocator: std.mem.Allocator) void {
         const process_supervisor: *ProcessSupervisor = @ptrCast(@alignCast(ptr));
         process_supervisor.deinit();
         allocator.destroy(process_supervisor);
     }
 
-    fn prepareProcessSupervisorDiskCrashOpaque(ptr: *anyopaque) disk_module.DiskError!void {
-        const process_supervisor: *ProcessSupervisor = @ptrCast(@alignCast(ptr));
-        try process_supervisor.prepareDiskCrash();
-    }
+    /// Host storage domains: one simulated disk per domain, and the domain
+    /// of every host. With a single domain the disk's trace is unchanged;
+    /// with several, every disk event names its domain.
+    pub const StorageDomains = struct {
+        disks: []*disk_module.SimDisk,
+        /// Index into `disks` for each host.
+        host_domain: []usize,
+        observers: []Observer,
 
-    fn commitProcessSupervisorDiskCrashOpaque(ptr: *anyopaque) void {
-        const process_supervisor: *ProcessSupervisor = @ptrCast(@alignCast(ptr));
-        process_supervisor.commitDiskCrash();
+        const Observer = struct {
+            supervisor: ?*ProcessSupervisor = null,
+            /// Null when one domain holds every host.
+            domain: ?usize,
+        };
+
+        fn create(world: *World, options: SimulateOptions, host_count: usize) !*StorageDomains {
+            const allocator = world.allocator;
+            const host_domain = try allocator.alloc(usize, host_count);
+            errdefer allocator.free(host_domain);
+            // Domain ids are the lowest host in each domain, in host order.
+            var ids: std.ArrayList(u16) = .empty;
+            defer ids.deinit(allocator);
+            for (host_domain, 0..) |*slot, host| {
+                const id: u16 = if (options.network) |network_options| network_options.storageDomainOf(host) else 0;
+                const index = std.mem.indexOfScalar(u16, ids.items, id) orelse index: {
+                    try ids.append(allocator, id);
+                    break :index ids.items.len - 1;
+                };
+                slot.* = index;
+            }
+
+            const self = try allocator.create(StorageDomains);
+            errdefer allocator.destroy(self);
+            const disks = try allocator.alloc(*disk_module.SimDisk, ids.items.len);
+            errdefer allocator.free(disks);
+            const observers = try allocator.alloc(Observer, ids.items.len);
+            errdefer allocator.free(observers);
+            var created: usize = 0;
+            errdefer for (disks[0..created]) |disk| {
+                disk.deinit();
+                allocator.destroy(disk);
+            };
+            const several = ids.items.len > 1;
+            for (ids.items, 0..) |id, index| {
+                var hosts: u64 = 0;
+                for (host_domain, 0..) |domain, host| {
+                    if (domain == index and host < 64) hosts |= @as(u64, 1) << @intCast(host);
+                }
+                const disk = try allocator.create(disk_module.SimDisk);
+                errdefer allocator.destroy(disk);
+                disk.* = try disk_module.SimDisk.initDomain(world, options.disk, if (several) .{ .id = id, .hosts = hosts } else null);
+                disks[index] = disk;
+                observers[index] = .{ .domain = if (several) index else null };
+                created += 1;
+            }
+            self.* = .{ .disks = disks, .host_domain = host_domain, .observers = observers };
+            return self;
+        }
+
+        fn attachSupervisor(self: *StorageDomains, supervisor: *ProcessSupervisor) void {
+            for (self.disks, self.observers) |disk, *observer| {
+                observer.supervisor = supervisor;
+                disk.setCrashObserver(.{ .ptr = observer, .prepare = prepare, .commit = commit });
+            }
+        }
+
+        fn prepare(ptr: *anyopaque) disk_module.DiskError!void {
+            const observer: *Observer = @ptrCast(@alignCast(ptr));
+            try observer.supervisor.?.prepareDomainCrash(observer.domain);
+        }
+
+        fn commit(ptr: *anyopaque) void {
+            const observer: *Observer = @ptrCast(@alignCast(ptr));
+            observer.supervisor.?.commitDomainCrash(observer.domain);
+        }
+
+        pub fn diskForHost(self: *const StorageDomains, host: usize) *disk_module.SimDisk {
+            return self.disks[self.host_domain[host]];
+        }
+
+        fn destroyOpaque(ptr: *anyopaque, allocator: std.mem.Allocator) void {
+            const self: *StorageDomains = @ptrCast(@alignCast(ptr));
+            for (self.disks) |disk| {
+                disk.deinit();
+                allocator.destroy(disk);
+            }
+            allocator.free(self.disks);
+            allocator.free(self.host_domain);
+            allocator.free(self.observers);
+            allocator.destroy(self);
+        }
+    };
+
+    /// The storage domain disk of `host`.
+    pub fn diskForHost(self: *const World, host: network_module.NodeId) error{InvalidNode}!*disk_module.SimDisk {
+        const storage = self.storage_domains orelse return error.InvalidNode;
+        if (host >= storage.host_domain.len) return error.InvalidNode;
+        return storage.diskForHost(host);
     }
 
     /// Return the world's simulated clock.

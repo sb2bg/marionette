@@ -10,39 +10,26 @@ Marionette should make failures in Zig systems code reproducible, explainable,
 and reducible while keeping application code shaped around `std.Io` and narrow
 application-owned capabilities.
 
-## Next: 0.11: Independent Host Storage
+## Next: Stabilization Candidates
 
 0.8.3 corrected storage durability with `portable_v2`. 0.9 made the network
-honest: TCP-lite over a push-based fabric, hosts that own their addresses,
-faults as handles that produce silence, every packet's fate in the trace, and
-`tcp_v1` as the default. 0.10 settled the harness workflow, with every pinned
-validation on `mar.Harness`, a complete replicated-service example, escaped
-structured recording, descriptive time errors, and failures that explain
-their decisions, fault effects, and operations; see `CHANGELOG.md`.
+honest, with `tcp_v1` as the default. 0.10 settled the harness workflow, with
+every pinned validation on `mar.Harness`, a complete replicated-service
+example, and failures that explain their decisions, fault effects, and
+operations. 0.11 gave each host its own storage namespace and crash domain,
+shared only on request, carried through traces and sweeps; see
+`CHANGELOG.md`. The public contract is now complete; the candidates below
+freeze it.
 
-Give each host its own storage namespace and crash domain, building on 0.9's
-host identities and 0.10's process-control surface.
-
-- **Scope volumes and crashes.** Assign storage and pending writes to explicit
-  host domains, with sharing only when requested. Hosts can use the same local
-  paths independently. Host power loss resolves only that domain's pending
-  state and stops its processes; process restart remains a separate operation.
-- **Carry domains through evidence.** Capsules, fault records, resource checks,
-  and crash-point sweeps identify the affected domain. Shared-domain failures
-  have an explicit, tested scope.
-- **Exercise replicated storage.** Extend the canonical example and pinned
-  Raft validation with independent power loss, recovery, replay, and reduction.
-  Settle the application and harness handles before stabilization.
-
-Exit when crashing A leaves B and C alive with their durable and pending storage
-intact, explicit shared domains fail together as declared, and retained
-multi-node failures exact-replay and reduce. Independent clock skew and drift
-remain deferred.
+One item from 0.11's plan waits on a workload outside this repository: the
+pinned Raft validation is downstream (raftz), so its independent power-loss
+scenarios run there; the replicated-service example covers the same path
+here.
 
 ## Stabilization And 1.0 Acceptance
 
-With 0.8.3's storage gaps closed, 0.9's network defaults flipped, and 0.10's
-workflow settled, once 0.11 settles the host-storage APIs, a release-candidate phase
+With 0.8.3's storage gaps closed, 0.9's network defaults flipped, 0.10's
+workflow settled, and 0.11's host-storage APIs in place, a release-candidate phase
 should close the following evidence gates. 1.0 commits to the documented
 deterministic `std.Io` subset and testing workflow.
 
@@ -89,7 +76,7 @@ workload evidence. They are not prerequisites for a narrow, dependable 1.0.
 - Add allocation-site stacks and generic user-resource tracking beyond the
   existing simulated-handle checks.
 - Add independent host clock skew and drift for lease and timeout workloads;
-  independent storage crash domains are scheduled in 0.11.
+  0.11 delivered independent storage crash domains.
 - Reduce individual occurrences after site-level removal when a workload needs
   finer minimization. Preserve full failure identity and executable replay;
   today's minimality guarantee remains relative to whole site groups.
