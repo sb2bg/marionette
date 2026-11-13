@@ -447,6 +447,16 @@ pub const Engine = struct {
         return self.fabric.world.clock().ceilDuration(duration_ns);
     }
 
+    fn sampleJitter(self: *Engine, comptime site: []const u8, maximum_ns: Duration) Duration {
+        const tick = self.world().clock().tick_ns;
+        const maximum_ticks = maximum_ns / tick;
+        const ticks = if (maximum_ticks == std.math.maxInt(u64))
+            self.world().chooseU64(site) catch 0
+        else
+            self.world().chooseIntLessThan(site, u64, maximum_ticks + 1) catch 0;
+        return ticks * tick;
+    }
+
     // ------------------------------------------------------------------
     // Addresses and names.
 
@@ -1075,18 +1085,14 @@ pub const Engine = struct {
         if (!loopback) {
             delay = options.min_latency_ns;
             if (options.latency_jitter_ns > 0) {
-                const tick = world_ptr.clock().tick_ns;
-                const ticks = world_ptr.chooseIntLessThan("network.tcp_latency", u64, options.latency_jitter_ns / tick + 1) catch 0;
-                delay +|= ticks * tick;
+                delay +|= self.sampleJitter("network.tcp_latency", options.latency_jitter_ns);
             }
             for (self.fabric.registry.faults.items) |*fault| {
                 if (!fault.covers(path)) continue;
                 if (fault.mode == .slow) {
                     delay +|= fault.delay_ns;
                     if (fault.jitter_ns > 0) {
-                        const tick = world_ptr.clock().tick_ns;
-                        const ticks = world_ptr.chooseIntLessThan("network.tcp_degrade_latency", u64, fault.jitter_ns / tick + 1) catch 0;
-                        delay +|= ticks * tick;
+                        delay +|= self.sampleJitter("network.tcp_degrade_latency", fault.jitter_ns);
                     }
                     if (fault.drop_rate.numerator > 0) {
                         const roll = world_ptr.chooseIntLessThan("network.tcp_degrade_drop", u32, fault.drop_rate.denominator) catch 0;

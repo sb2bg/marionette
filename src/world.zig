@@ -485,7 +485,8 @@ pub const World = struct {
         /// non-core failures permanent so a bounded run can prove the core
         /// makes progress.
         ///
-        /// A crashed disk restarts before core processes revive. Killed
+        /// Every storage domain containing a core host restarts before core
+        /// processes revive; domains outside the core stay crashed. Killed
         /// core processes rerun their registered lifecycle, or only revive
         /// their I/O without one; alive core processes keep their current
         /// incarnation. Core node ids are checked before any state changes,
@@ -511,7 +512,8 @@ pub const World = struct {
             // while the core is restored.
             try supervisor.disableDynamics();
             try self.control.allocation.setFaults(.{});
-            try self.control.disk.setFaults(.{});
+            const storage = world.storage_domains.?;
+            for (storage.disks) |disk| try disk.control().setFaults(.{});
             if (network_module.internal.processCountFromControl(self.control.network) != null) {
                 try self.control.network.setLossiness(.{});
                 try self.control.network.setClogs(.{});
@@ -519,8 +521,13 @@ pub const World = struct {
                 try self.control.network.restoreCoreLiveness(core);
             }
 
-            if (self.simDisk().crashed) {
-                try self.control.disk.restart();
+            for (storage.disks, 0..) |disk, domain| {
+                if (!disk.crashed) continue;
+                for (core) |host| {
+                    if (storage.host_domain[host] != domain) continue;
+                    try disk.control().restart();
+                    break;
+                }
             }
             try supervisor.reviveCore(core);
             world.liveness_transitioned = true;
@@ -528,10 +535,6 @@ pub const World = struct {
 
         fn processSupervisor(self: Simulation) *ProcessSupervisor {
             return @ptrCast(@alignCast(self.control.process.ptr));
-        }
-
-        fn simDisk(self: Simulation) *disk_module.SimDisk {
-            return @ptrCast(@alignCast(self.control.disk.ptr));
         }
 
         fn ioRuntime(self: Simulation) *io_module.internal.ProcessRuntime {
@@ -557,7 +560,13 @@ pub const World = struct {
         const teardown_checkpoint = self.teardowns.items.len;
         errdefer self.rollbackTeardowns(teardown_checkpoint);
 
-        if (options.network) |network_options| try network_options.validateStorage();
+        if (options.network) |network_options| {
+            // Domain ids are NodeIds too. Reject invalid topologies before
+            // allocating domains or casting a host index into that type.
+            if (network_options.nodes == 0 or network_options.nodes > @as(usize, std.math.maxInt(network_module.NodeId)) + 1)
+                return error.InvalidNode;
+            try network_options.validateStorage();
+        }
         const host_count = if (options.network) |network_options| @max(network_options.nodes, 1) else 1;
         const storage = try StorageDomains.create(self, options, host_count);
         var storage_registered = false;

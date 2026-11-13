@@ -5,6 +5,19 @@
 Independent host storage: each host owns a storage namespace and a crash
 domain, shared only on request.
 
+- **Correctness follow-ups.** Fault registration transfers path ownership
+  exactly once on allocation and trace failures, including automatic
+  partitions. Typed endpoint construction also avoids duplicate cleanup if
+  runtime registration fails. The liveness transition clears faults on every
+  storage domain and restarts domains containing core hosts before reviving their processes;
+  non-core domains stay crashed. Typed endpoints honor overlapping and timed
+  holds, drop/reject precedence, and directed slow-fault latency, jitter, and
+  loss; `tcp_v1` preserves FIFO delivery on each typed-message path.
+  TCP latency sampling handles full-range jitter without overflowing its
+  random bound, and invalid host counts fail before storage-domain allocation.
+  Network model version 2 rejects capsules recorded under the earlier
+  endpoint behavior instead of silently changing their interpretation.
+
 - **Breaking: per-host storage by default.** With a network, every host gets
   its own simulated disk (`SimNetworkOptions.storage = .per_host`), so hosts
   can use the same local paths independently. `shared_storage_hosts` names

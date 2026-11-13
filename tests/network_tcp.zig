@@ -124,6 +124,25 @@ test "tcp_v1: connecting to a closed port is refused after one round trip" {
     try std.testing.expectEqual(@as(u64, 2 * ms), world.now());
 }
 
+test "tcp_v1: full-range TCP latency jitter preserves application timeouts" {
+    inline for (.{ false, true }) |degraded| {
+        var world = try mar.World.init(std.testing.allocator, .{ .seed = 7, .tick_ns = 1 });
+        defer world.deinit();
+        const sim = try world.simulate(.{ .network = .{ .nodes = 2 } });
+        const server_io = (try sim.envForNode(0)).io();
+        const client_io = (try sim.envForNode(1)).io();
+        try sim.control.network.setLatency(.{ .min_latency_ns = 0, .latency_jitter_ns = if (degraded) 0 else std.math.maxInt(u64) });
+        if (degraded) _ = try sim.control.network.degrade(1, 0, .{ .jitter_ns = std.math.maxInt(u64) });
+        var listener = try serverAddress(7000).listen(server_io, .{});
+        defer listener.deinit(server_io);
+        try std.testing.expectError(error.Timeout, serverAddress(7000).connect(client_io, .{
+            .mode = .stream,
+            .timeout = .{ .duration = .{ .raw = .fromNanoseconds(10), .clock = .awake } },
+        }));
+        try std.testing.expectEqual(@as(u64, 10), world.now());
+    }
+}
+
 const Pair = struct {
     sim: mar.Sim,
     server_io: std.Io,
@@ -477,7 +496,9 @@ test "tcp_v1: capsules record the network model and replay exactly" {
     const bytes = try mar.ReplayCapsule.encode(std.testing.allocator, &report, identity);
     defer std.testing.allocator.free(bytes);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\"semantics\":\"tcp_v1\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"model_version\":1") != null);
+    const model_marker = try std.fmt.allocPrint(std.testing.allocator, "\"model_version\":{}", .{mar.net.semantic_version});
+    defer std.testing.allocator.free(model_marker);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, model_marker) != null);
 
     var capsule = try mar.ReplayCapsule.decode(std.testing.allocator, bytes);
     defer capsule.deinit();
@@ -486,7 +507,7 @@ test "tcp_v1: capsules record the network model and replay exactly" {
     defer replay.deinit();
     try std.testing.expect(replay == .passed);
 
-    const changed = try std.mem.replaceOwned(u8, std.testing.allocator, bytes, "\"model_version\":1", "\"model_version\":2");
+    const changed = try std.mem.replaceOwned(u8, std.testing.allocator, bytes, model_marker, "\"model_version\":1");
     defer std.testing.allocator.free(changed);
     try std.testing.expectError(error.IncompatibleNetworkModel, mar.ReplayCapsule.decode(std.testing.allocator, changed));
 
@@ -496,6 +517,43 @@ test "tcp_v1: capsules record the network model and replay exactly" {
     var legacy_capsule = try mar.ReplayCapsule.decode(std.testing.allocator, legacy);
     defer legacy_capsule.deinit();
     try std.testing.expectEqual(mar.NetworkSemantics.legacy_v0, legacy_capsule.simulateOptions().network.?.semantics);
+}
+
+const TypedFaultApp = struct {
+    fn init(_: mar.Sim) @This() {
+        return .{};
+    }
+
+    fn scenario(case: *mar.SimCase(@This())) !void {
+        const sender = try case.sim.endpoint(u32, 0);
+        const receiver = try case.sim.endpoint(u32, 1);
+        try case.control().network.setLatency(.{ .min_latency_ns = 10 });
+        _ = try case.control().network.degrade(0, 1, .{ .delay_ns = 10, .jitter_ns = 20 });
+        _ = try case.control().network.cut(0, 1, .{ .mode = .hold, .duration_ns = 20 });
+        try sender.send(1, 1);
+        try sender.send(1, 2);
+        try std.testing.expectEqual(@as(u32, 1), (try receiver.awaitDelivery()).?.message);
+        try std.testing.expectEqual(@as(u32, 2), (try receiver.awaitDelivery()).?.message);
+    }
+};
+
+test "endpoint: composed faults record and replay through a capsule" {
+    const H = mar.Harness(.{
+        .init = TypedFaultApp.init,
+        .scenario = TypedFaultApp.scenario,
+        .simulate = mar.World.SimulateOptions{ .network = .{ .nodes = 2 } },
+    });
+    var report = try H.run(std.testing.allocator, .{ .seed = 0xFA017, .tick_ns = 10 });
+    defer report.deinit();
+    try std.testing.expect(report == .passed);
+    const identity: mar.ReplayIdentity = .{ .build = "typed-faults", .sut = "endpoint" };
+    const bytes = try mar.ReplayCapsule.encode(std.testing.allocator, &report, identity);
+    defer std.testing.allocator.free(bytes);
+    var capsule = try mar.ReplayCapsule.decode(std.testing.allocator, bytes);
+    defer capsule.deinit();
+    var replay = try H.replay(std.testing.allocator, &capsule, identity);
+    defer replay.deinit();
+    try std.testing.expect(replay == .passed);
 }
 
 test "tcp_v1: closing over unread data resets the peer" {

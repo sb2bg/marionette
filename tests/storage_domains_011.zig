@@ -194,3 +194,56 @@ test "011: resource checks name the leaking host's storage domain" {
     try std.testing.expectEqual(mar.RunFailureKind.resource_leak, report.failed.kind);
     try mar.expectTraceContains(report.failed.first_trace, "resource.leak node=1 domain=1 kind=file");
 }
+
+test "011: liveness restores every core disk before restarting its process" {
+    const State = struct {
+        restarts: usize = 0,
+
+        fn restart(raw: *anyopaque, env: mar.Env) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try writeFile(env.io(), "reopened", "CORE", false);
+            self.restarts += 1;
+        }
+    };
+    var world = try mar.World.init(std.testing.allocator, .{ .seed = 11 });
+    defer world.deinit();
+    const sim = try world.simulate(.{ .network = .{ .nodes = 3 }, .disk = .{ .sector_size = 4 } });
+    var state: State = .{};
+    const outside_disk = (try sim.envForNode(0)).disk;
+    try sim.registerProcess(1, .{ .ptr = &state, .restart = State.restart });
+    try (try sim.control.diskFor(0)).crash();
+    try (try sim.control.diskFor(1)).crash();
+    // An alive core host must also lose its configured operation faults.
+    try (try sim.control.diskFor(2)).setFaults(.{ .write_error_rate = .always() });
+
+    try sim.transitionToLiveness(&.{ 1, 2 });
+    try std.testing.expectEqual(@as(usize, 1), state.restarts);
+    var buffer: [4]u8 = undefined;
+    try std.testing.expectEqualStrings("CORE", try readFile((try sim.envForNode(1)).io(), "reopened", &buffer));
+    try writeFile((try sim.envForNode(2)).io(), "healthy", "LIVE", false);
+    try std.testing.expectError(error.DiskCrashed, outside_disk.write(.{ .path = "outside", .offset = 0, .bytes = "DOWN" }));
+    try std.testing.expectError(error.ProcessKilled, sim.envForNode(0));
+    try mar.expectTraceContains(world.traceBytes(), "disk.restart domain=1 status=ok");
+    try std.testing.expect(std.mem.indexOf(u8, world.traceBytes(), "disk.restart domain=0") == null);
+}
+
+test "011: liveness restarts a shared core domain once and leaves non-core processes killed" {
+    var world = try mar.World.init(std.testing.allocator, .{ .seed = 11 });
+    defer world.deinit();
+    const sim = try simulate(&world, .{ .nodes = 3, .shared_storage_hosts = 0b110 });
+    try (try sim.control.diskFor(2)).crash();
+    try sim.transitionToLiveness(&.{1});
+    try writeFile((try sim.envForNode(1)).io(), "healthy", "LIVE", false);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, world.traceBytes(), "disk.restart domain=1"));
+    try std.testing.expect(std.mem.indexOf(u8, world.traceBytes(), "process.restart node=2") == null);
+    try std.testing.expectError(error.ProcessKilled, sim.envForNode(2));
+}
+
+test "011: invalid host counts are rejected before constructing storage domains" {
+    var world = try mar.World.init(std.testing.allocator, .{ .seed = 11 });
+    defer world.deinit();
+    try std.testing.expectError(error.InvalidNode, world.simulate(.{ .network = .{ .nodes = 0 } }));
+    try std.testing.expectError(error.InvalidNode, world.simulate(.{ .network = .{ .nodes = @as(usize, std.math.maxInt(mar.NodeId)) + 2 } }));
+    const sim = try simulate(&world, .{ .nodes = 2 });
+    try writeFile((try sim.envForNode(1)).io(), "healthy", "LIVE", false);
+}
