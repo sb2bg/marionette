@@ -9,7 +9,7 @@ const world_module = @import("world.zig");
 /// A focused history: every event that names this node, operation, path, or
 /// fault.
 pub const Focus = union(enum) {
-    /// `node=`, `from=`, `to=`, or `owner=` fields.
+    /// `node=`, `host=`, `from=`, `to=`, or `owner=` fields.
     node: u64,
     /// Disk operation ids (`op=`).
     op: u64,
@@ -41,7 +41,7 @@ pub const Focus = union(enum) {
             const key = field[0..equals];
             const value = field[equals + 1 ..];
             switch (self) {
-                .node => |node| if (isAny(key, &.{ "node", "from", "to", "owner" }) and uintEquals(value, node)) return true,
+                .node => |node| if (isAny(key, &.{ "node", "host", "from", "to", "owner" }) and uintEquals(value, node)) return true,
                 .op => |op| if (std.mem.eql(u8, key, "op") and uintEquals(value, op)) return true,
                 .path => |path| if (isAny(key, &.{ "path", "new_path" }) and escapedEquals(value, path)) return true,
                 .fault => |fault| if (isAny(key, &.{ "fault", "fault_event" }) and uintEquals(value, fault)) return true,

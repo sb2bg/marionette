@@ -238,7 +238,7 @@ trace tail: last 16 of 230 events (41 empty wakes omitted)
 
 The first difference appears only when two executions disagree. `print`
 writes both. `mar.writeTraceHistory(writer, trace, focus)` writes every event
-naming a `TraceFocus`: `node:<id>` (`node=`, `from=`, `to=`, `owner=`),
+naming a `TraceFocus`: `node:<id>` (`node=`, `host=`, `from=`, `to=`, `owner=`),
 `op:<id>` (disk operation ids), `path:<path>` (`path=` or `new_path=`), or
 `fault:<id>` (network fault handles and `fault_event=` references).
 
