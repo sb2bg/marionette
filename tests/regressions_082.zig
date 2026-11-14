@@ -252,6 +252,8 @@ test "082: sweep outcomes belong to the sweep's particular armed crash" {
             defer result.deinit();
             try std.testing.expect(result.failure == null);
             try std.testing.expectEqual(@as(u64, if (index < 2) 2 else 1), result.points);
+            try std.testing.expectEqual(@as(u64, if (index < 2) 1 else 0), result.injected);
+            try std.testing.expectEqual(result.injected, result.effects.injected);
         }
     }
 }

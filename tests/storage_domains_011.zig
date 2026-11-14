@@ -43,7 +43,7 @@ test "011: hosts use the same local paths independently" {
     }
     // Each domain announces itself with its hosts.
     try mar.expectTraceContains(world.traceBytes(), "disk.model domain=0 contract=portable_v2");
-    try mar.expectTraceContains(world.traceBytes(), "disk.model domain=2 contract=portable_v2 version=2 sector_size=4 torn_write=sector_prefix reorder=crash_global_reverse lifecycle=identity_pending hosts=4");
+    try mar.expectTraceContains(world.traceBytes(), "disk.model domain=2 contract=portable_v2 version=3 sector_size=4 torn_write=sector_prefix reorder=crash_global_reverse lifecycle=identity_pending hosts=4");
 }
 
 test "011: crashing host A leaves B and C alive with their storage intact" {
@@ -98,7 +98,7 @@ test "011: explicitly shared hosts fail together as declared" {
     try mar.expectTraceContains(world.traceBytes(), "process.kill node=1 reason=disk_crash");
     try mar.expectTraceContains(world.traceBytes(), "process.kill node=2 reason=disk_crash");
     try std.testing.expect(std.mem.indexOf(u8, world.traceBytes(), "process.kill node=0 reason=disk_crash") == null);
-    try mar.expectTraceContains(world.traceBytes(), "disk.model domain=1 contract=portable_v2 version=2 sector_size=4 torn_write=sector_prefix reorder=crash_global_reverse lifecycle=identity_pending hosts=6");
+    try mar.expectTraceContains(world.traceBytes(), "disk.model domain=1 contract=portable_v2 version=3 sector_size=4 torn_write=sector_prefix reorder=crash_global_reverse lifecycle=identity_pending hosts=6");
 }
 
 test "011: storage layouts are validated and capsules record them" {
@@ -181,6 +181,46 @@ const Leaky = struct {
         case.app.file = try std.Io.Dir.cwd().createFile(io, "left-open", .{});
     }
 };
+
+test "011: another domain's tracked crash cannot satisfy a sweep requirement" {
+    const App = struct {
+        fn init(_: mar.Sim) @This() {
+            return .{};
+        }
+        fn scenario(case: *mar.SimCase(@This())) !void {
+            // The sweep targets host 1. All work below is on host 0, whose
+            // separately tracked request must not count as the sweep's.
+            try case.armCrashPoint();
+            const disk = case.env().disk;
+            try disk.write(.{ .path = "durable", .offset = 0, .bytes = "OLD1" });
+            try disk.sync(.{ .path = "durable" });
+            try disk.syncDir(.{ .path = "." });
+            try disk.write(.{ .path = "durable", .offset = 0, .bytes = "NEW1" });
+            try disk.write(.{ .path = "temporary", .offset = 0, .bytes = "" });
+            try case.control().disk.setCrashProfile(.lost_write);
+            var trigger: mar.DiskControl.CrashTrigger = .{};
+            try case.control().disk.crashAfterOpsTracked(0, &trigger);
+            try std.testing.expectError(error.DiskCrashed, disk.stat(.{ .path = "durable" }));
+            try std.testing.expect(trigger.fired);
+            try case.control().disk.restart();
+            try case.control().process.restart(0);
+            try std.testing.expect(!try case.finishCrashPoint());
+        }
+    };
+    const config = .{
+        .allocator = std.testing.allocator,
+        .simulate = mar.World.SimulateOptions{ .network = .{ .nodes = 2 }, .disk = .{ .sector_size = 4 } },
+        .init = App.init,
+        .scenario = App.scenario,
+    };
+    var result = try mar.sweepCrashPoints(config, .{ .profile = .lost_write, .host = 1 });
+    defer result.deinit();
+    try std.testing.expect(result.failure == null);
+    try std.testing.expectEqual(@as(u64, 1), result.points);
+    try std.testing.expectEqual(@as(u64, 0), result.injected);
+    try std.testing.expectEqual(mar.CrashEffects{}, result.effects);
+    try std.testing.expectError(error.CrashEffectRequirementUnmet, mar.sweepCrashPoints(config, .{ .profile = .lost_write, .host = 1, .require = .data_and_metadata }));
+}
 
 test "011: resource checks name the leaking host's storage domain" {
     var report = try mar.runSimCase(.{

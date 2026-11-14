@@ -5,6 +5,17 @@
 Independent host storage: each host owns a storage namespace and a crash
 domain, shared only on request.
 
+- **Storage review fixes.** Torn writes now land in the same sequence as full
+  writes and length changes; a pending truncation no longer erases a later
+  torn prefix unless a reorder fault reverses them. Crash-point sweep counts
+  and effect requirements include only the sweep's tracked requests, excluding
+  setup, recovery, replacement, and other-domain crashes.
+- **Breaking: disk model revision 3.** The `portable_v2` contract is unchanged,
+  but its corrected crash ordering changes replay. Older disk revisions fail
+  replay and reduction with `IncompatibleDiskModel`; replay their capsules
+  using the original pinned build. Tracked crash summaries now carry the
+  arming event id, and `run.crash_point` identifies the sweep's request.
+
 - **Correctness follow-ups.** Fault registration transfers path ownership
   exactly once on allocation and trace failures, including automatic
   partitions. Typed endpoint construction also avoids duplicate cleanup if

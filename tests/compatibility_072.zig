@@ -2,7 +2,8 @@
 //! cleanup under the `portable_v1` disk contract and is kept unchanged as
 //! historical evidence; `fixtures/0.8.3` is the same scenarios under
 //! `portable_v2`, and `fixtures/0.10.0` under trace format version 5, whose
-//! decision events name their choice site. Every difference between
+//! decision events name their choice site. `fixtures/0.11.0` advances the
+//! disk model revision to 3. Every difference between
 //! consecutive sets is classified below.
 const std = @import("std");
 const mar = @import("marionette");
@@ -52,7 +53,7 @@ const App = struct {
 };
 
 fn fixture(comptime name: []const u8, actual: []const u8) !void {
-    try std.testing.expectEqualStrings(@embedFile("fixtures/0.10.0/" ++ name), actual);
+    try std.testing.expectEqualStrings(@embedFile("fixtures/0.11.0/" ++ name), actual);
 }
 
 fn compareArtifacts(comptime name: []const u8, report: *const mar.RunReport) !void {
@@ -217,6 +218,22 @@ test "0.10 compatibility: trace version 5 changes only decision site fields" {
     inline for (.{ "process", "reduced" }) |name| {
         inline for (.{ "-trace.txt", "-replay.json", "-manifest.json" }) |suffix| {
             try expectOnlySiteFields(name ++ suffix);
+        }
+    }
+}
+
+test "0.11 compatibility: unchanged workloads differ only in disk revision" {
+    inline for (.{ "process", "reduced" }) |name| {
+        inline for (.{ "-trace.txt", "-replay.json", "-manifest.json" }) |suffix| {
+            const previous = @embedFile("fixtures/0.10.0/" ++ name ++ suffix);
+            const current = @embedFile("fixtures/0.11.0/" ++ name ++ suffix);
+            const model = try std.mem.replaceOwned(u8, std.testing.allocator, current, "contract=portable_v2 version=3", "contract=portable_v2 version=2");
+            defer std.testing.allocator.free(model);
+            const compact = try std.mem.replaceOwned(u8, std.testing.allocator, model, "\"disk_version\":3", "\"disk_version\":2");
+            defer std.testing.allocator.free(compact);
+            const pretty = try std.mem.replaceOwned(u8, std.testing.allocator, compact, "\"disk_version\": 3", "\"disk_version\": 2");
+            defer std.testing.allocator.free(pretty);
+            try std.testing.expectEqualStrings(previous, pretty);
         }
     }
 }
