@@ -1,0 +1,854 @@
+{
+  "host": "macOS-26.5.1-arm64-arm-64bit-Mach-O",
+  "runs": 9,
+  "method": "one warmup per executable, then alternating paired runs; medians; compilation excluded",
+  "deterministic_outputs_equal": true,
+  "comparison": {
+    "kv": {
+      "before_median_ns": 553614458,
+      "after_median_ns": 485088125,
+      "speedup": 1.1412657401168087,
+      "time_saved_percent": 12.377988329199308,
+      "ranges_ns": {
+        "before": [
+          518208667,
+          603549333
+        ],
+        "after": [
+          456318500,
+          559485125
+        ]
+      }
+    },
+    "reduction": {
+      "before_median_ns": 2319686083,
+      "after_median_ns": 2131171791,
+      "speedup": 1.0884556997216748,
+      "time_saved_percent": 8.126715652671358,
+      "ranges_ns": {
+        "before": [
+          2027201750,
+          2628975417
+        ],
+        "after": [
+          1950827792,
+          2744435625
+        ]
+      }
+    },
+    "net": {
+      "before_median_ns": 468629916,
+      "after_median_ns": 377470583,
+      "speedup": 1.2415004959472564,
+      "time_saved_percent": 19.452307649945254,
+      "ranges_ns": {
+        "before": [
+          456389459,
+          512006417
+        ],
+        "after": [
+          371788625,
+          392030209
+        ]
+      }
+    }
+  },
+  "raw": {
+    "before": [
+      {
+        "zig": "0.17.0",
+        "target": "aarch64-macos",
+        "optimize": "fast",
+        "samples": 10000,
+        "first_seed": 12648430,
+        "kv": {
+          "elapsed_ns": 603549333,
+          "totals": {
+            "trace_bytes": 39165167,
+            "tape_bytes": 2140446,
+            "decisions": 17402,
+            "events": 512533
+          }
+        },
+        "reduction": {
+          "elapsed_ns": 2440316708,
+          "max_attempts": 256,
+          "attempts": 50000,
+          "original": {
+            "trace_bytes": 7270000,
+            "tape_bytes": 3340000,
+            "decisions": 30000,
+            "events": 140000
+          },
+          "minimized": {
+            "trace_bytes": 7010000,
+            "tape_bytes": 3340000,
+            "decisions": 30000,
+            "events": 130000
+          }
+        },
+        "net": {
+          "samples": 1000,
+          "transfer_bytes": 65536,
+          "elapsed_ns": 477714375,
+          "totals": {
+            "trace_bytes": 56924910,
+            "tape_bytes": 29896803,
+            "decisions": 263439,
+            "events": 667363
+          }
+        }
+      },
+      {
+        "zig": "0.17.0",
+        "target": "aarch64-macos",
+        "optimize": "fast",
+        "samples": 10000,
+        "first_seed": 12648430,
+        "kv": {
+          "elapsed_ns": 553614458,
+          "totals": {
+            "trace_bytes": 39165167,
+            "tape_bytes": 2140446,
+            "decisions": 17402,
+            "events": 512533
+          }
+        },
+        "reduction": {
+          "elapsed_ns": 2313364542,
+          "max_attempts": 256,
+          "attempts": 50000,
+          "original": {
+            "trace_bytes": 7270000,
+            "tape_bytes": 3340000,
+            "decisions": 30000,
+            "events": 140000
+          },
+          "minimized": {
+            "trace_bytes": 7010000,
+            "tape_bytes": 3340000,
+            "decisions": 30000,
+            "events": 130000
+          }
+        },
+        "net": {
+          "samples": 1000,
+          "transfer_bytes": 65536,
+          "elapsed_ns": 456389459,
+          "totals": {
+            "trace_bytes": 56924910,
+            "tape_bytes": 29896803,
+            "decisions": 263439,
+            "events": 667363
+          }
+        }
+      },
+      {
+        "zig": "0.17.0",
+        "target": "aarch64-macos",
+        "optimize": "fast",
+        "samples": 10000,
+        "first_seed": 12648430,
+        "kv": {
+          "elapsed_ns": 589924209,
+          "totals": {
+            "trace_bytes": 39165167,
+            "tape_bytes": 2140446,
+            "decisions": 17402,
+            "events": 512533
+          }
+        },
+        "reduction": {
+          "elapsed_ns": 2471544625,
+          "max_attempts": 256,
+          "attempts": 50000,
+          "original": {
+            "trace_bytes": 7270000,
+            "tape_bytes": 3340000,
+            "decisions": 30000,
+            "events": 140000
+          },
+          "minimized": {
+            "trace_bytes": 7010000,
+            "tape_bytes": 3340000,
+            "decisions": 30000,
+            "events": 130000
+          }
+        },
+        "net": {
+          "samples": 1000,
+          "transfer_bytes": 65536,
+          "elapsed_ns": 512006417,
+          "totals": {
+            "trace_bytes": 56924910,
+            "tape_bytes": 29896803,
+            "decisions": 263439,
+            "events": 667363
+          }
+        }
+      },
+      {
+        "zig": "0.17.0",
+        "target": "aarch64-macos",
+        "optimize": "fast",
+        "samples": 10000,
+        "first_seed": 12648430,
+        "kv": {
+          "elapsed_ns": 528530416,
+          "totals": {
+            "trace_bytes": 39165167,
+            "tape_bytes": 2140446,
+            "decisions": 17402,
+            "events": 512533
+          }
+        },
+        "reduction": {
+          "elapsed_ns": 2319686083,
+          "max_attempts": 256,
+          "attempts": 50000,
+          "original": {
+            "trace_bytes": 7270000,
+            "tape_bytes": 3340000,
+            "decisions": 30000,
+            "events": 140000
+          },
+          "minimized": {
+            "trace_bytes": 7010000,
+            "tape_bytes": 3340000,
+            "decisions": 30000,
+            "events": 130000
+          }
+        },
+        "net": {
+          "samples": 1000,
+          "transfer_bytes": 65536,
+          "elapsed_ns": 464132458,
+          "totals": {
+            "trace_bytes": 56924910,
+            "tape_bytes": 29896803,
+            "decisions": 263439,
+            "events": 667363
+          }
+        }
+      },
+      {
+        "zig": "0.17.0",
+        "target": "aarch64-macos",
+        "optimize": "fast",
+        "samples": 10000,
+        "first_seed": 12648430,
+        "kv": {
+          "elapsed_ns": 579770291,
+          "totals": {
+            "trace_bytes": 39165167,
+            "tape_bytes": 2140446,
+            "decisions": 17402,
+            "events": 512533
+          }
+        },
+        "reduction": {
+          "elapsed_ns": 2628975417,
+          "max_attempts": 256,
+          "attempts": 50000,
+          "original": {
+            "trace_bytes": 7270000,
+            "tape_bytes": 3340000,
+            "decisions": 30000,
+            "events": 140000
+          },
+          "minimized": {
+            "trace_bytes": 7010000,
+            "tape_bytes": 3340000,
+            "decisions": 30000,
+            "events": 130000
+          }
+        },
+        "net": {
+          "samples": 1000,
+          "transfer_bytes": 65536,
+          "elapsed_ns": 501603333,
+          "totals": {
+            "trace_bytes": 56924910,
+            "tape_bytes": 29896803,
+            "decisions": 263439,
+            "events": 667363
+          }
+        }
+      },
+      {
+        "zig": "0.17.0",
+        "target": "aarch64-macos",
+        "optimize": "fast",
+        "samples": 10000,
+        "first_seed": 12648430,
+        "kv": {
+          "elapsed_ns": 575784708,
+          "totals": {
+            "trace_bytes": 39165167,
+            "tape_bytes": 2140446,
+            "decisions": 17402,
+            "events": 512533
+          }
+        },
+        "reduction": {
+          "elapsed_ns": 2488410000,
+          "max_attempts": 256,
+          "attempts": 50000,
+          "original": {
+            "trace_bytes": 7270000,
+            "tape_bytes": 3340000,
+            "decisions": 30000,
+            "events": 140000
+          },
+          "minimized": {
+            "trace_bytes": 7010000,
+            "tape_bytes": 3340000,
+            "decisions": 30000,
+            "events": 130000
+          }
+        },
+        "net": {
+          "samples": 1000,
+          "transfer_bytes": 65536,
+          "elapsed_ns": 469427334,
+          "totals": {
+            "trace_bytes": 56924910,
+            "tape_bytes": 29896803,
+            "decisions": 263439,
+            "events": 667363
+          }
+        }
+      },
+      {
+        "zig": "0.17.0",
+        "target": "aarch64-macos",
+        "optimize": "fast",
+        "samples": 10000,
+        "first_seed": 12648430,
+        "kv": {
+          "elapsed_ns": 534723334,
+          "totals": {
+            "trace_bytes": 39165167,
+            "tape_bytes": 2140446,
+            "decisions": 17402,
+            "events": 512533
+          }
+        },
+        "reduction": {
+          "elapsed_ns": 2027201750,
+          "max_attempts": 256,
+          "attempts": 50000,
+          "original": {
+            "trace_bytes": 7270000,
+            "tape_bytes": 3340000,
+            "decisions": 30000,
+            "events": 140000
+          },
+          "minimized": {
+            "trace_bytes": 7010000,
+            "tape_bytes": 3340000,
+            "decisions": 30000,
+            "events": 130000
+          }
+        },
+        "net": {
+          "samples": 1000,
+          "transfer_bytes": 65536,
+          "elapsed_ns": 458994458,
+          "totals": {
+            "trace_bytes": 56924910,
+            "tape_bytes": 29896803,
+            "decisions": 263439,
+            "events": 667363
+          }
+        }
+      },
+      {
+        "zig": "0.17.0",
+        "target": "aarch64-macos",
+        "optimize": "fast",
+        "samples": 10000,
+        "first_seed": 12648430,
+        "kv": {
+          "elapsed_ns": 520662209,
+          "totals": {
+            "trace_bytes": 39165167,
+            "tape_bytes": 2140446,
+            "decisions": 17402,
+            "events": 512533
+          }
+        },
+        "reduction": {
+          "elapsed_ns": 2127853959,
+          "max_attempts": 256,
+          "attempts": 50000,
+          "original": {
+            "trace_bytes": 7270000,
+            "tape_bytes": 3340000,
+            "decisions": 30000,
+            "events": 140000
+          },
+          "minimized": {
+            "trace_bytes": 7010000,
+            "tape_bytes": 3340000,
+            "decisions": 30000,
+            "events": 130000
+          }
+        },
+        "net": {
+          "samples": 1000,
+          "transfer_bytes": 65536,
+          "elapsed_ns": 468629916,
+          "totals": {
+            "trace_bytes": 56924910,
+            "tape_bytes": 29896803,
+            "decisions": 263439,
+            "events": 667363
+          }
+        }
+      },
+      {
+        "zig": "0.17.0",
+        "target": "aarch64-macos",
+        "optimize": "fast",
+        "samples": 10000,
+        "first_seed": 12648430,
+        "kv": {
+          "elapsed_ns": 518208667,
+          "totals": {
+            "trace_bytes": 39165167,
+            "tape_bytes": 2140446,
+            "decisions": 17402,
+            "events": 512533
+          }
+        },
+        "reduction": {
+          "elapsed_ns": 2034759208,
+          "max_attempts": 256,
+          "attempts": 50000,
+          "original": {
+            "trace_bytes": 7270000,
+            "tape_bytes": 3340000,
+            "decisions": 30000,
+            "events": 140000
+          },
+          "minimized": {
+            "trace_bytes": 7010000,
+            "tape_bytes": 3340000,
+            "decisions": 30000,
+            "events": 130000
+          }
+        },
+        "net": {
+          "samples": 1000,
+          "transfer_bytes": 65536,
+          "elapsed_ns": 463516958,
+          "totals": {
+            "trace_bytes": 56924910,
+            "tape_bytes": 29896803,
+            "decisions": 263439,
+            "events": 667363
+          }
+        }
+      }
+    ],
+    "after": [
+      {
+        "zig": "0.17.0",
+        "target": "aarch64-macos",
+        "optimize": "fast",
+        "samples": 10000,
+        "first_seed": 12648430,
+        "kv": {
+          "elapsed_ns": 476680125,
+          "totals": {
+            "trace_bytes": 39165167,
+            "tape_bytes": 2140446,
+            "decisions": 17402,
+            "events": 512533
+          }
+        },
+        "reduction": {
+          "elapsed_ns": 2744435625,
+          "max_attempts": 256,
+          "attempts": 50000,
+          "original": {
+            "trace_bytes": 7270000,
+            "tape_bytes": 3340000,
+            "decisions": 30000,
+            "events": 140000
+          },
+          "minimized": {
+            "trace_bytes": 7010000,
+            "tape_bytes": 3340000,
+            "decisions": 30000,
+            "events": 130000
+          }
+        },
+        "net": {
+          "samples": 1000,
+          "transfer_bytes": 65536,
+          "elapsed_ns": 390291917,
+          "totals": {
+            "trace_bytes": 56924910,
+            "tape_bytes": 29896803,
+            "decisions": 263439,
+            "events": 667363
+          }
+        }
+      },
+      {
+        "zig": "0.17.0",
+        "target": "aarch64-macos",
+        "optimize": "fast",
+        "samples": 10000,
+        "first_seed": 12648430,
+        "kv": {
+          "elapsed_ns": 478962334,
+          "totals": {
+            "trace_bytes": 39165167,
+            "tape_bytes": 2140446,
+            "decisions": 17402,
+            "events": 512533
+          }
+        },
+        "reduction": {
+          "elapsed_ns": 1976001292,
+          "max_attempts": 256,
+          "attempts": 50000,
+          "original": {
+            "trace_bytes": 7270000,
+            "tape_bytes": 3340000,
+            "decisions": 30000,
+            "events": 140000
+          },
+          "minimized": {
+            "trace_bytes": 7010000,
+            "tape_bytes": 3340000,
+            "decisions": 30000,
+            "events": 130000
+          }
+        },
+        "net": {
+          "samples": 1000,
+          "transfer_bytes": 65536,
+          "elapsed_ns": 371788625,
+          "totals": {
+            "trace_bytes": 56924910,
+            "tape_bytes": 29896803,
+            "decisions": 263439,
+            "events": 667363
+          }
+        }
+      },
+      {
+        "zig": "0.17.0",
+        "target": "aarch64-macos",
+        "optimize": "fast",
+        "samples": 10000,
+        "first_seed": 12648430,
+        "kv": {
+          "elapsed_ns": 559485125,
+          "totals": {
+            "trace_bytes": 39165167,
+            "tape_bytes": 2140446,
+            "decisions": 17402,
+            "events": 512533
+          }
+        },
+        "reduction": {
+          "elapsed_ns": 2323316833,
+          "max_attempts": 256,
+          "attempts": 50000,
+          "original": {
+            "trace_bytes": 7270000,
+            "tape_bytes": 3340000,
+            "decisions": 30000,
+            "events": 140000
+          },
+          "minimized": {
+            "trace_bytes": 7010000,
+            "tape_bytes": 3340000,
+            "decisions": 30000,
+            "events": 130000
+          }
+        },
+        "net": {
+          "samples": 1000,
+          "transfer_bytes": 65536,
+          "elapsed_ns": 377470583,
+          "totals": {
+            "trace_bytes": 56924910,
+            "tape_bytes": 29896803,
+            "decisions": 263439,
+            "events": 667363
+          }
+        }
+      },
+      {
+        "zig": "0.17.0",
+        "target": "aarch64-macos",
+        "optimize": "fast",
+        "samples": 10000,
+        "first_seed": 12648430,
+        "kv": {
+          "elapsed_ns": 456318500,
+          "totals": {
+            "trace_bytes": 39165167,
+            "tape_bytes": 2140446,
+            "decisions": 17402,
+            "events": 512533
+          }
+        },
+        "reduction": {
+          "elapsed_ns": 1950827792,
+          "max_attempts": 256,
+          "attempts": 50000,
+          "original": {
+            "trace_bytes": 7270000,
+            "tape_bytes": 3340000,
+            "decisions": 30000,
+            "events": 140000
+          },
+          "minimized": {
+            "trace_bytes": 7010000,
+            "tape_bytes": 3340000,
+            "decisions": 30000,
+            "events": 130000
+          }
+        },
+        "net": {
+          "samples": 1000,
+          "transfer_bytes": 65536,
+          "elapsed_ns": 392030209,
+          "totals": {
+            "trace_bytes": 56924910,
+            "tape_bytes": 29896803,
+            "decisions": 263439,
+            "events": 667363
+          }
+        }
+      },
+      {
+        "zig": "0.17.0",
+        "target": "aarch64-macos",
+        "optimize": "fast",
+        "samples": 10000,
+        "first_seed": 12648430,
+        "kv": {
+          "elapsed_ns": 488765500,
+          "totals": {
+            "trace_bytes": 39165167,
+            "tape_bytes": 2140446,
+            "decisions": 17402,
+            "events": 512533
+          }
+        },
+        "reduction": {
+          "elapsed_ns": 2131171791,
+          "max_attempts": 256,
+          "attempts": 50000,
+          "original": {
+            "trace_bytes": 7270000,
+            "tape_bytes": 3340000,
+            "decisions": 30000,
+            "events": 140000
+          },
+          "minimized": {
+            "trace_bytes": 7010000,
+            "tape_bytes": 3340000,
+            "decisions": 30000,
+            "events": 130000
+          }
+        },
+        "net": {
+          "samples": 1000,
+          "transfer_bytes": 65536,
+          "elapsed_ns": 376144584,
+          "totals": {
+            "trace_bytes": 56924910,
+            "tape_bytes": 29896803,
+            "decisions": 263439,
+            "events": 667363
+          }
+        }
+      },
+      {
+        "zig": "0.17.0",
+        "target": "aarch64-macos",
+        "optimize": "fast",
+        "samples": 10000,
+        "first_seed": 12648430,
+        "kv": {
+          "elapsed_ns": 552567000,
+          "totals": {
+            "trace_bytes": 39165167,
+            "tape_bytes": 2140446,
+            "decisions": 17402,
+            "events": 512533
+          }
+        },
+        "reduction": {
+          "elapsed_ns": 2422082208,
+          "max_attempts": 256,
+          "attempts": 50000,
+          "original": {
+            "trace_bytes": 7270000,
+            "tape_bytes": 3340000,
+            "decisions": 30000,
+            "events": 140000
+          },
+          "minimized": {
+            "trace_bytes": 7010000,
+            "tape_bytes": 3340000,
+            "decisions": 30000,
+            "events": 130000
+          }
+        },
+        "net": {
+          "samples": 1000,
+          "transfer_bytes": 65536,
+          "elapsed_ns": 381869125,
+          "totals": {
+            "trace_bytes": 56924910,
+            "tape_bytes": 29896803,
+            "decisions": 263439,
+            "events": 667363
+          }
+        }
+      },
+      {
+        "zig": "0.17.0",
+        "target": "aarch64-macos",
+        "optimize": "fast",
+        "samples": 10000,
+        "first_seed": 12648430,
+        "kv": {
+          "elapsed_ns": 469096292,
+          "totals": {
+            "trace_bytes": 39165167,
+            "tape_bytes": 2140446,
+            "decisions": 17402,
+            "events": 512533
+          }
+        },
+        "reduction": {
+          "elapsed_ns": 2021054584,
+          "max_attempts": 256,
+          "attempts": 50000,
+          "original": {
+            "trace_bytes": 7270000,
+            "tape_bytes": 3340000,
+            "decisions": 30000,
+            "events": 140000
+          },
+          "minimized": {
+            "trace_bytes": 7010000,
+            "tape_bytes": 3340000,
+            "decisions": 30000,
+            "events": 130000
+          }
+        },
+        "net": {
+          "samples": 1000,
+          "transfer_bytes": 65536,
+          "elapsed_ns": 374333291,
+          "totals": {
+            "trace_bytes": 56924910,
+            "tape_bytes": 29896803,
+            "decisions": 263439,
+            "events": 667363
+          }
+        }
+      },
+      {
+        "zig": "0.17.0",
+        "target": "aarch64-macos",
+        "optimize": "fast",
+        "samples": 10000,
+        "first_seed": 12648430,
+        "kv": {
+          "elapsed_ns": 485088125,
+          "totals": {
+            "trace_bytes": 39165167,
+            "tape_bytes": 2140446,
+            "decisions": 17402,
+            "events": 512533
+          }
+        },
+        "reduction": {
+          "elapsed_ns": 2022735334,
+          "max_attempts": 256,
+          "attempts": 50000,
+          "original": {
+            "trace_bytes": 7270000,
+            "tape_bytes": 3340000,
+            "decisions": 30000,
+            "events": 140000
+          },
+          "minimized": {
+            "trace_bytes": 7010000,
+            "tape_bytes": 3340000,
+            "decisions": 30000,
+            "events": 130000
+          }
+        },
+        "net": {
+          "samples": 1000,
+          "transfer_bytes": 65536,
+          "elapsed_ns": 371834625,
+          "totals": {
+            "trace_bytes": 56924910,
+            "tape_bytes": 29896803,
+            "decisions": 263439,
+            "events": 667363
+          }
+        }
+      },
+      {
+        "zig": "0.17.0",
+        "target": "aarch64-macos",
+        "optimize": "fast",
+        "samples": 10000,
+        "first_seed": 12648430,
+        "kv": {
+          "elapsed_ns": 524847917,
+          "totals": {
+            "trace_bytes": 39165167,
+            "tape_bytes": 2140446,
+            "decisions": 17402,
+            "events": 512533
+          }
+        },
+        "reduction": {
+          "elapsed_ns": 2427507833,
+          "max_attempts": 256,
+          "attempts": 50000,
+          "original": {
+            "trace_bytes": 7270000,
+            "tape_bytes": 3340000,
+            "decisions": 30000,
+            "events": 140000
+          },
+          "minimized": {
+            "trace_bytes": 7010000,
+            "tape_bytes": 3340000,
+            "decisions": 30000,
+            "events": 130000
+          }
+        },
+        "net": {
+          "samples": 1000,
+          "transfer_bytes": 65536,
+          "elapsed_ns": 378960417,
+          "totals": {
+            "trace_bytes": 56924910,
+            "tape_bytes": 29896803,
+            "decisions": 263439,
+            "events": 667363
+          }
+        }
+      }
+    ]
+  }
+}

@@ -282,6 +282,14 @@ twice. It stops at the first failure; use [`runCampaign`](campaigns.md) to keep
 going, group failures, and retain evidence. Focused unit tests should use small
 counts.
 
+For independent worker processes, set `H.FuzzOptions.shard` (or the `shard`
+field on `expectSimFuzz`) to `mar.SeedShard{ .index = worker, .count = workers }`.
+`seeds` remains the total across all workers. Shard `i` visits original indices
+`i`, `i + workers`, and so on, using exactly the same seeds as an unsharded run.
+Indices are zero-based; a zero worker count or an index outside the worker
+count returns `InvalidSeedShard`. Empty shards succeed without running a case.
+`FuzzOptions.rerun` still runs the requested exact seed, regardless of shard.
+
 ## Fault Coverage
 
 A passing run only shows fault tolerance if the faults actually did something.

@@ -67,6 +67,10 @@ pub const TaskScheduler = struct {
     main_context: fiber.Context = undefined,
     tasks: std.ArrayList(*Task) = .empty,
     ready: std.ArrayList(TaskId) = .empty,
+    // Used only during non-suspending scheduler bookkeeping.
+    // No borrowed slice survives a call into application code.
+    scratch_ids: std.ArrayList(TaskId) = .empty,
+    scratch_text: std.ArrayList(u8) = .empty,
     opaque_entries: std.ArrayList(*OpaqueEntry) = .empty,
     current: ?*Task = null,
     /// Active main-context wait, if the harness/scenario itself is blocked
@@ -279,6 +283,8 @@ pub const TaskScheduler = struct {
         }
         self.tasks.deinit(self.allocator);
         self.ready.deinit(self.allocator);
+        self.scratch_ids.deinit(self.allocator);
+        self.scratch_text.deinit(self.allocator);
         for (self.opaque_entries.items) |adapter| self.allocator.destroy(adapter);
         self.opaque_entries.deinit(self.allocator);
         self.* = undefined;
@@ -576,8 +582,8 @@ pub const TaskScheduler = struct {
 
     /// Move every blocked task whose deadline has passed into the ready set.
     fn wakeDueTasks(self: *Self) TaskSchedulerError!void {
-        var due: std.ArrayList(TaskId) = .empty;
-        defer due.deinit(self.allocator);
+        const due = &self.scratch_ids;
+        due.clearRetainingCapacity();
 
         const now = self.world.now();
         for (self.tasks.items) |task| {
@@ -629,8 +635,8 @@ pub const TaskScheduler = struct {
             }
         }
 
-        var candidates: std.ArrayList(TaskId) = .empty;
-        defer candidates.deinit(self.allocator);
+        const candidates = &self.scratch_ids;
+        candidates.clearRetainingCapacity();
 
         for (self.tasks.items) |task| {
             if (task.state == .blocked and task.blocked_key != null and task.blocked_key.? == key) {
@@ -642,8 +648,7 @@ pub const TaskScheduler = struct {
         var woken: usize = 0;
         while (woken < remaining and candidates.items.len > 0) : (woken += 1) {
             const selected = selected: {
-                var formatted = try self.formatTaskIds(candidates.items);
-                defer formatted.deinit(self.allocator);
+                const formatted = try self.formatTaskIds(candidates.items);
 
                 const draw = try self.world.chooseIntLessThan(
                     "scheduler.wake",
@@ -651,7 +656,7 @@ pub const TaskScheduler = struct {
                     candidates.items.len,
                 );
                 const selected = candidates.items[draw];
-                try self.recordWake(key, formatted.items, candidates.items.len, draw, selected);
+                try self.recordWake(key, formatted, candidates.items.len, draw, selected);
                 _ = candidates.orderedRemove(draw);
                 break :selected selected;
             };
@@ -685,8 +690,7 @@ pub const TaskScheduler = struct {
         sortTaskIds(scheduler.ready.items);
 
         const selected = selected: {
-            var candidates = try scheduler.formatReadySet();
-            defer candidates.deinit(scheduler.allocator);
+            const candidates = try scheduler.formatTaskIds(scheduler.ready.items);
 
             const draw = try scheduler.world.chooseIntLessThan(
                 "scheduler.select",
@@ -694,7 +698,7 @@ pub const TaskScheduler = struct {
                 scheduler.ready.items.len,
             );
             const selected = scheduler.ready.items[draw];
-            try scheduler.recordSelect(candidates.items, draw, selected);
+            try scheduler.recordSelect(candidates, draw, selected);
             _ = scheduler.ready.orderedRemove(draw);
             break :selected selected;
         };
@@ -924,8 +928,8 @@ pub const TaskScheduler = struct {
         }
         const wake_at = self.world.now();
 
-        var due: std.ArrayList(TaskId) = .empty;
-        defer due.deinit(self.allocator);
+        const due = &self.scratch_ids;
+        due.clearRetainingCapacity();
 
         for (self.tasks.items) |task| {
             if (task.state == .blocked and task.blocked_deadline_ns != null and task.blocked_deadline_ns.? <= wake_at) {
@@ -989,20 +993,15 @@ pub const TaskScheduler = struct {
         return null;
     }
 
-    fn formatReadySet(self: *Self) std.mem.Allocator.Error!std.ArrayList(u8) {
-        return self.formatTaskIds(self.ready.items);
-    }
-
-    fn formatTaskIds(self: *Self, task_ids: []const TaskId) std.mem.Allocator.Error!std.ArrayList(u8) {
-        var candidates: std.ArrayList(u8) = .empty;
-        errdefer candidates.deinit(self.allocator);
-
+    /// Borrowed until the next formatting call; consumed before any dispatch.
+    fn formatTaskIds(self: *Self, task_ids: []const TaskId) std.mem.Allocator.Error![]const u8 {
+        const candidates = &self.scratch_text;
+        candidates.clearRetainingCapacity();
         for (task_ids, 0..) |task_id, index| {
             if (index > 0) try candidates.append(self.allocator, ',');
             try candidates.print(self.allocator, "{}", .{task_id});
         }
-
-        return candidates;
+        return candidates.items;
     }
 
     fn recordSpawn(

@@ -1,0 +1,60 @@
+{
+  "host": "macOS-26.5.1-arm64-arm-64bit-Mach-O",
+  "runs": 16,
+  "method": "Pooled medians of all 16 pairs from two batches (7 + 9); no samples discarded. The second batch investigated inconsistent small-workload results. Raw observations remain in source files.",
+  "sources": [
+    "perf-aarch64-macos-baseline.json",
+    "perf-aarch64-macos-baseline-repeat.json"
+  ],
+  "deterministic_outputs_equal": true,
+  "comparison": {
+    "kv": {
+      "before_median_ns": 531626875.0,
+      "after_median_ns": 486926812.5,
+      "speedup": 1.0918003719501481,
+      "time_saved_percent": 8.408164560905618,
+      "ranges_ns": {
+        "before": [
+          482747459,
+          614904375
+        ],
+        "after": [
+          444828250,
+          559485125
+        ]
+      }
+    },
+    "reduction": {
+      "before_median_ns": 2226659000.0,
+      "after_median_ns": 2207952062.5,
+      "speedup": 1.008472528827831,
+      "time_saved_percent": 0.8401348163324496,
+      "ranges_ns": {
+        "before": [
+          1888321875,
+          2628975417
+        ],
+        "after": [
+          1879926042,
+          2744435625
+        ]
+      }
+    },
+    "net": {
+      "before_median_ns": 457691958.5,
+      "after_median_ns": 376807583.5,
+      "speedup": 1.2146569722634046,
+      "time_saved_percent": 17.67222986942647,
+      "ranges_ns": {
+        "before": [
+          442836291,
+          512006417
+        ],
+        "after": [
+          361996500,
+          392030209
+        ]
+      }
+    }
+  }
+}

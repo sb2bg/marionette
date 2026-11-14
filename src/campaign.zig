@@ -9,11 +9,13 @@ const artifact = @import("artifact.zig");
 const reduce = @import("reduce.zig");
 const replay = @import("replay.zig");
 const run = @import("run.zig");
+const SeedShard = @import("seed.zig").Shard;
 const types = @import("run_types.zig");
 const trace_summary = @import("trace_summary.zig");
 
 pub const Error = std.mem.Allocator.Error || artifact.Error || trace_summary.TraceSummaryError || error{
     InvalidCampaignOptions,
+    InvalidSeedShard,
     InvalidCampaignJournal,
     IncompatibleCampaign,
     CampaignFinished,
@@ -29,6 +31,8 @@ pub const Options = struct {
     /// Cases to run. Case `i` uses the same seed as `expectSimFuzz`
     /// iteration `i` for the config's `seed`. Must be positive.
     cases: u64,
+    /// Each worker uses a distinct artifact directory. `cases` stays global.
+    shard: SeedShard = .{},
     /// Host monotonic budget for the whole campaign, including earlier
     /// invocations of a resumed campaign and reduction. Like `max_failures`,
     /// it is checked before every case but the first. With a watchdog, one
@@ -118,11 +122,14 @@ pub const Metrics = struct {
 };
 
 /// Owned campaign totals. Counts include earlier invocations of a resumed
-/// campaign; `start_case` is the first case this invocation ran.
+/// campaign. Case indices are global; counts are local to this shard.
+/// `start_case` is the first case this invocation ran, or `planned_cases` when
+/// there is no remaining case in this shard.
 pub const Summary = struct {
     allocator: std.mem.Allocator,
     base_seed: u64,
     planned_cases: u64,
+    shard: SeedShard = .{},
     start_case: u64 = 0,
     executed_cases: u64 = 0,
     passed_cases: u64 = 0,
@@ -157,14 +164,15 @@ const journal_name = "campaign.json";
 const journal_format = "marionette.campaign";
 
 /// Serialized campaign state. `stop_reason` is null while the campaign runs or
-/// after it was killed; the executed count is the next case to run.
+/// after it was killed; the executed count is the next local ordinal.
 const Journal = struct {
     format: []const u8 = journal_format,
-    version: u32 = 1,
+    version: u32 = 2,
     identity: replay.Identity,
     name: ?[]const u8,
     base_seed: u64,
     planned_cases: u64,
+    shard: SeedShard = .{},
     executed_cases: u64,
     passed_cases: u64,
     failed_cases: u64,
@@ -188,6 +196,7 @@ pub fn runCampaign(config: anytype, options: Options) Error!Summary {
     }
     comptime run.requireKnownConfigFields(@TypeOf(config), "runCampaign", &.{});
     if (options.cases == 0) return error.InvalidCampaignOptions;
+    try options.shard.validate();
     if (options.max_failures) |limit| if (limit == 0) return error.InvalidCampaignOptions;
     if (@hasField(@TypeOf(config), "watchdog")) {
         if (@as(?types.WatchdogOptions, config.watchdog) != null and !@import("watchdog.zig").supported) return error.WatchdogUnavailable;
@@ -198,7 +207,7 @@ pub fn runCampaign(config: anytype, options: Options) Error!Summary {
         .io = options.io,
         .name = if (@hasField(@TypeOf(config), "name")) @as(?[]const u8, config.name) else null,
         .reduction = options.reduction,
-        .summary = .{ .allocator = config.allocator, .base_seed = run.configSeed(config), .planned_cases = options.cases },
+        .summary = .{ .allocator = config.allocator, .base_seed = run.configSeed(config), .planned_cases = options.cases, .shard = options.shard },
     };
     defer campaign.deinit();
     if (options.artifacts) |target| try campaign.open(target);
@@ -207,12 +216,12 @@ pub fn runCampaign(config: anytype, options: Options) Error!Summary {
     const started = now(options.io);
     var last_checkpoint = started;
     var new_failure = false;
-    var case = campaign.summary.executed_cases;
-    campaign.summary.start_case = case;
-    const stop_reason: StopReason = while (case < options.cases) : (case += 1) {
+    var ordinal = campaign.summary.executed_cases;
+    campaign.summary.start_case = options.shard.caseIndex(options.cases, ordinal) orelse options.cases;
+    const stop_reason: StopReason = while (options.shard.caseIndex(options.cases, ordinal)) |case| : (ordinal += 1) {
         // Limits apply before every case but the first, so a fresh campaign
         // runs at least one case and a resumed one may run none.
-        if (case > 0) {
+        if (ordinal > 0) {
             if (options.max_failures) |limit| if (campaign.summary.failed_cases >= limit) break .failure_limit;
             if (options.time_budget_ns) |budget| if (campaign.summary.elapsed_ns >= budget) break .time_budget;
             if (campaign.directory != null and (new_failure or
@@ -246,7 +255,7 @@ pub fn loadSummary(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) Er
     try campaign.restore(journal.value);
     campaign.summary.base_seed = journal.value.base_seed;
     campaign.summary.planned_cases = journal.value.planned_cases;
-    campaign.summary.start_case = journal.value.executed_cases;
+    campaign.summary.start_case = journal.value.shard.caseIndex(journal.value.planned_cases, journal.value.executed_cases) orelse journal.value.planned_cases;
     campaign.summary.stop_reason = journal.value.stop_reason;
     return campaign.finish();
 }
@@ -300,8 +309,9 @@ const Campaign = struct {
         defer journal.deinit();
         const value = journal.value;
         if (!value.identity.compatible(self.identity) or value.base_seed != self.summary.base_seed or
-            value.planned_cases != self.summary.planned_cases) return error.IncompatibleCampaign;
-        if (value.executed_cases >= value.planned_cases) return error.CampaignFinished;
+            value.planned_cases != self.summary.planned_cases or value.shard.index != self.summary.shard.index or
+            value.shard.count != self.summary.shard.count) return error.IncompatibleCampaign;
+        if (value.executed_cases >= value.shard.caseCount(value.planned_cases)) return error.CampaignFinished;
         try self.restore(value);
     }
 
@@ -317,12 +327,17 @@ const Campaign = struct {
             else => return error.InvalidCampaignJournal,
         };
         errdefer parsed.deinit();
-        if (!std.mem.eql(u8, parsed.value.format, journal_format) or parsed.value.version != 1) return error.InvalidCampaignJournal;
+        const value = parsed.value;
+        if (!std.mem.eql(u8, value.format, journal_format) or (value.version != 1 and value.version != 2)) return error.InvalidCampaignJournal;
+        value.shard.validate() catch return error.InvalidCampaignJournal;
+        if (value.version == 1 and (value.shard.index != 0 or value.shard.count != 1)) return error.InvalidCampaignJournal;
+        if (value.executed_cases > value.shard.caseCount(value.planned_cases)) return error.InvalidCampaignJournal;
         return parsed;
     }
 
     /// Copy journal totals, failures, and errors into owned campaign state.
     fn restore(self: *Campaign, journal: Journal) Error!void {
+        self.summary.shard = journal.shard;
         self.summary.executed_cases = journal.executed_cases;
         self.summary.passed_cases = journal.passed_cases;
         self.summary.failed_cases = journal.failed_cases;
@@ -458,6 +473,7 @@ const Campaign = struct {
             .name = self.name,
             .base_seed = self.summary.base_seed,
             .planned_cases = self.summary.planned_cases,
+            .shard = self.summary.shard,
             .executed_cases = self.summary.executed_cases,
             .passed_cases = self.summary.passed_cases,
             .failed_cases = self.summary.failed_cases,

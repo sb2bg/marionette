@@ -136,16 +136,7 @@ fn allocationRandomIntLessThan(ptr: *anyopaque, less_than: u32) !u32 {
 pub fn writeEscapedTraceText(writer: anytype, bytes: []const u8, allow_empty: bool) TraceError!void {
     if (bytes.len == 0 and !allow_empty) return error.InvalidTracePayload;
 
-    const hex = "0123456789ABCDEF";
-    for (bytes) |byte| {
-        if (isPlainTraceTextByte(byte)) {
-            writer.writeByte(byte) catch return error.InvalidTracePayload;
-        } else {
-            writer.writeByte('%') catch return error.InvalidTracePayload;
-            writer.writeByte(hex[byte >> 4]) catch return error.InvalidTracePayload;
-            writer.writeByte(hex[byte & 0x0f]) catch return error.InvalidTracePayload;
-        }
-    }
+    record_format.writeEscaped(writer, bytes) catch return error.InvalidTracePayload;
 }
 
 /// Container for deterministic simulation engine state.
@@ -1005,11 +996,11 @@ pub const World = struct {
 
         try self.trace_log.print(self.allocator, "event={} ", .{self.event_index});
         const payload_start = self.trace_log.items.len;
-        // Literal format text is validated at compile time and `{s}` string
-        // arguments are escaped, so only non-string values can still produce
-        // an invalid payload.
+        // Literal grammar, nonempty escaped strings, and ordinary scalars
+        // establish validity without reparsing the trace. Keep the full check
+        // for empty strings, custom formatters, and unfamiliar specifiers.
         try record_format.appendRecord(&self.trace_log, self.allocator, fmt, args);
-        if (!isValidTracePayload(self.trace_log.items[payload_start..])) {
+        if (!record_format.payloadKnownValid(fmt, args) and !isValidTracePayload(self.trace_log.items[payload_start..])) {
             return error.InvalidTracePayload;
         }
         try self.trace_log.append(self.allocator, '\n');
@@ -1130,26 +1121,9 @@ pub const World = struct {
     ) (std.mem.Allocator.Error || TraceError)!void {
         if (bytes.len == 0 and !allow_empty) return error.InvalidTracePayload;
 
-        const hex = "0123456789ABCDEF";
-        for (bytes) |byte| {
-            if (isPlainTraceTextByte(byte)) {
-                try self.trace_log.append(self.allocator, byte);
-            } else {
-                try self.trace_log.append(self.allocator, '%');
-                try self.trace_log.append(self.allocator, hex[byte >> 4]);
-                try self.trace_log.append(self.allocator, hex[byte & 0x0f]);
-            }
-        }
+        try record_format.appendEscaped(&self.trace_log, self.allocator, bytes);
     }
 };
-
-fn isPlainTraceTextByte(byte: u8) bool {
-    if (byte <= ' ' or byte >= 0x7f) return false;
-    return switch (byte) {
-        '=', '%', '\\' => false,
-        else => true,
-    };
-}
 
 pub fn isValidTracePayload(payload: []const u8) bool {
     if (payload.len == 0) return false;
@@ -1609,6 +1583,27 @@ test "world: record escapes ordinary string values" {
 
     try world.record("service.message value={s} len={}", .{ "hello world=\n", @as(u64, 13) });
     try std.testing.expect(std.mem.indexOf(u8, world.traceBytes(), "service.message value=hello%20world%3D%0A len=13") != null);
+}
+
+test "world: trusted record formats keep validation for unsafe or empty values" {
+    var world = try World.init(std.testing.allocator, .{ .seed = 99 });
+    defer world.deinit();
+    // Empty substitutions are legal inside an otherwise nonempty value.
+    try world.record("app.empty value=prefix{s}{s}", .{ "", "" });
+    try world.record("app.scalars n={} hex={x} flag={} float={d}", .{ @as(i64, -17), @as(u32, 255), true, @as(f64, 1.25) });
+    const length = world.traceBytes().len;
+    const events = world.nextEventIndex();
+    try std.testing.expectError(error.InvalidTracePayload, world.record("app.empty value={s}{s}", .{ "", "" }));
+    try std.testing.expectError(error.InvalidTracePayload, world.record("app.char value={c}", .{@as(u8, ' ')}));
+    try std.testing.expectError(error.InvalidTracePayload, world.record("app.padded value={d:4}", .{@as(u8, 1)}));
+    const Custom = struct {
+        pub fn format(_: @This(), writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            try writer.writeAll("bad=value");
+        }
+    };
+    try std.testing.expectError(error.InvalidTracePayload, world.record("app.custom value={f}", .{Custom{}}));
+    try std.testing.expectEqual(events, world.nextEventIndex());
+    try std.testing.expectEqual(length, world.traceBytes().len);
 }
 
 test "world: structured fields escape ambiguous text bytes" {

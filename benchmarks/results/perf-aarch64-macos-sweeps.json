@@ -1,0 +1,41 @@
+{
+  "host": "macOS-26.5.1-arm64-arm-64bit-Mach-O",
+  "runs": 5,
+  "cases_per_scenario": 30000,
+  "scenarios": 3,
+  "shards": 4,
+  "optimize": "safe",
+  "allocator": "std.testing.allocator",
+  "method": "one warmup per configuration, alternating run order; wall time includes startup; compilation excluded",
+  "median_ns": {
+    "before": 7779983167,
+    "after": 6854070292,
+    "parallel": 2132384583
+  },
+  "raw_ns": {
+    "before": [
+      7424583084,
+      7779983167,
+      7367891209,
+      8239609666,
+      8395983709
+    ],
+    "after": [
+      6862725125,
+      6854070292,
+      8236417125,
+      6679367416,
+      6632322500
+    ],
+    "parallel": [
+      2230882375,
+      2223451833,
+      1907078958,
+      2132384583,
+      2028410292
+    ]
+  },
+  "serial_speedup": 1.135089492163615,
+  "parallel_speedup_over_before": 3.6484896903796455,
+  "parallel_speedup_over_after": 3.214274923314806
+}

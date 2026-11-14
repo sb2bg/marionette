@@ -324,6 +324,8 @@ pub fn Harness(comptime spec: anytype) type {
         pub const FuzzOptions = struct {
             /// Deterministic seeds derived from `Options.seed`.
             seeds: usize,
+            /// Partition the original `seeds` cases across isolated workers.
+            shard: seed_module.Shard = .{},
             /// Run exactly this seed instead, as a failure reported it.
             /// Wire it to `-Dmarionette-seed` with `addReproOptions`.
             rerun: ?u64 = null,
@@ -338,7 +340,9 @@ pub fn Harness(comptime spec: anytype) type {
                 return expectPass(allocator, rerun_options);
             }
             if (fuzz_options.seeds == 0) return error.InvalidSeedCount;
-            for (0..fuzz_options.seeds) |iteration| {
+            try fuzz_options.shard.validate();
+            var ordinal: u64 = 0;
+            while (fuzz_options.shard.caseIndex(fuzz_options.seeds, ordinal)) |iteration| : (ordinal += 1) {
                 var iteration_options = options;
                 iteration_options.seed = run_module.fuzzSeed(options.seed, iteration);
                 var report = try run(allocator, iteration_options);

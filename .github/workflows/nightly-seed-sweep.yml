@@ -39,6 +39,7 @@ jobs:
           zig build seed-sweep
           -Doptimize=safe
           -Dseed-sweep-count="$SEED_SWEEP_COUNT"
+          -Dseed-sweep-shards=2
           --test-timeout 40m
 
   campaigns:

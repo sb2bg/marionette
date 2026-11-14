@@ -53,6 +53,29 @@ pub const Result = struct {
         return result;
     }
 
+    /// Final capture immediately before world teardown. Recorded buffers move
+    /// into the result. Replay borrows its input tape, whose owner must outlive
+    /// the result (the runner keeps the first execution alive until comparison;
+    /// watchdog workers serialize the result before exiting).
+    pub fn take(world: *World, failure: ?Failure) !Result {
+        var result: Result = .{ .allocator = world.allocator, .trace = &.{}, .event_count = world.nextEventIndex() };
+        errdefer result.deinit();
+        // Diagnostics can refer into the world's tape; clone before moving it.
+        if (failure) |value| {
+            const owned = try value.clone(world.allocator);
+            result.outcome = .{ .failed = owned };
+        }
+        result.decision_tape = switch (world.decisions.mode) {
+            .replay => |entries| .{ .entries = entries },
+            .record, .reduce => .{
+                .allocator = world.allocator,
+                .entries = try world.decisions.recorded.toOwnedSlice(world.allocator),
+            },
+        };
+        result.trace = try world.trace_log.toOwnedSlice(world.allocator);
+        return result;
+    }
+
     pub fn deinit(self: *Result) void {
         self.allocator.free(self.trace);
         self.decision_tape.deinit();
@@ -87,4 +110,22 @@ fn cloneFailureAllocationCase(allocator: std.mem.Allocator) !void {
 
 test "execution: failure diagnostics remain unowned until cloning succeeds" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, cloneFailureAllocationCase, .{});
+}
+
+fn takeAllocationCase(allocator: std.mem.Allocator) !void {
+    var world = try World.init(allocator, .{ .seed = 17 });
+    defer world.deinit();
+    _ = try world.chooseIntLessThan("capture.choice", u8, 3);
+    const expected = try std.testing.allocator.dupe(u8, world.traceBytes());
+    defer std.testing.allocator.free(expected);
+    var result = try Result.take(&world, .{ .kind = .scenario_error, .error_name = "Planted" });
+    defer result.deinit();
+    try std.testing.expectEqualSlices(u8, expected, result.trace);
+    try std.testing.expectEqual(@as(usize, 0), world.traceBytes().len);
+    try std.testing.expectEqual(@as(usize, 0), world.decisions.recorded.items.len);
+    try std.testing.expectEqualStrings("capture.choice", result.decision_tape.entries[0].site_id);
+}
+
+test "execution: final capture transfers buffers with allocation-safe cleanup" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, takeAllocationCase, .{});
 }

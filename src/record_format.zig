@@ -129,6 +129,32 @@ fn validateShape(comptime fmt: []const u8, comptime shape: []const u8) void {
 
 const hex = "0123456789ABCDEF";
 
+/// `segments` has already checked the literal grammar. Nonempty escaped
+/// strings and these unpadded scalar formats cannot introduce an invalid
+/// field. Empty strings, custom formatters, characters, and width/alignment
+/// formats still need validation of their complete rendered payload.
+pub fn payloadKnownValid(comptime fmt: []const u8, args: anytype) bool {
+    inline for (comptime segments(fmt, @TypeOf(args))) |part| switch (part.kind) {
+        .literal => {},
+        .escaped => {
+            const bytes: []const u8 = args[part.arg];
+            if (bytes.len == 0) return false;
+        },
+        .value => {
+            const safe = comptime switch (@typeInfo(@TypeOf(args[part.arg]))) {
+                .int, .comptime_int => std.mem.eql(u8, part.text, "") or std.mem.eql(u8, part.text, "d") or
+                    std.mem.eql(u8, part.text, "x") or std.mem.eql(u8, part.text, "X") or
+                    std.mem.eql(u8, part.text, "b") or std.mem.eql(u8, part.text, "o"),
+                .float, .comptime_float => std.mem.eql(u8, part.text, "") or std.mem.eql(u8, part.text, "d") or std.mem.eql(u8, part.text, "e"),
+                .bool => std.mem.eql(u8, part.text, ""),
+                else => false,
+            };
+            if (!safe) return false;
+        },
+    };
+    return true;
+}
+
 fn isPlain(byte: u8) bool {
     if (byte <= ' ' or byte >= 0x7f) return false;
     return switch (byte) {
@@ -149,16 +175,7 @@ pub fn appendRecord(
     inline for (parts) |part| switch (part.kind) {
         .literal => try list.appendSlice(allocator, part.text),
         .value => try list.print(allocator, "{" ++ part.text ++ "}", .{args[part.arg]}),
-        .escaped => {
-            const bytes: []const u8 = args[part.arg];
-            for (bytes) |byte| {
-                if (isPlain(byte)) {
-                    try list.append(allocator, byte);
-                } else {
-                    try list.appendSlice(allocator, &.{ '%', hex[byte >> 4], hex[byte & 0x0f] });
-                }
-            }
-        },
+        .escaped => try appendEscaped(list, allocator, args[part.arg]),
     };
 }
 
@@ -168,17 +185,31 @@ pub fn writeRecord(writer: *std.Io.Writer, comptime fmt: []const u8, args: anyty
     inline for (parts) |part| switch (part.kind) {
         .literal => try writer.writeAll(part.text),
         .value => try writer.print("{" ++ part.text ++ "}", .{args[part.arg]}),
-        .escaped => {
-            const bytes: []const u8 = args[part.arg];
-            for (bytes) |byte| {
-                if (isPlain(byte)) {
-                    try writer.writeByte(byte);
-                } else {
-                    try writer.writeAll(&.{ '%', hex[byte >> 4], hex[byte & 0x0f] });
-                }
-            }
-        },
+        .escaped => try writeEscaped(writer, args[part.arg]),
     };
+}
+
+/// Copy ordinary text in spans instead of growing/checking the list per byte.
+pub fn appendEscaped(list: *std.ArrayList(u8), allocator: std.mem.Allocator, bytes: []const u8) std.mem.Allocator.Error!void {
+    var start: usize = 0;
+    for (bytes, 0..) |byte, index| {
+        if (isPlain(byte)) continue;
+        try list.appendSlice(allocator, bytes[start..index]);
+        try list.appendSlice(allocator, &.{ '%', hex[byte >> 4], hex[byte & 0x0f] });
+        start = index + 1;
+    }
+    try list.appendSlice(allocator, bytes[start..]);
+}
+
+pub fn writeEscaped(writer: anytype, bytes: []const u8) std.Io.Writer.Error!void {
+    var start: usize = 0;
+    for (bytes, 0..) |byte, index| {
+        if (isPlain(byte)) continue;
+        try writer.writeAll(bytes[start..index]);
+        try writer.writeAll(&.{ '%', hex[byte >> 4], hex[byte & 0x0f] });
+        start = index + 1;
+    }
+    try writer.writeAll(bytes[start..]);
 }
 
 test "record format escapes string arguments" {
@@ -186,6 +217,24 @@ test "record format escapes string arguments" {
     defer list.deinit(std.testing.allocator);
     try appendRecord(&list, std.testing.allocator, "app.note text={s} n={} tag={s}", .{ "hello world=1", @as(u64, 7), "ok" });
     try std.testing.expectEqualStrings("app.note text=hello%20world%3D1 n=7 tag=ok", list.items);
+}
+
+test "record format span escaping agrees for every byte and both writers" {
+    var bytes: [256]u8 = undefined;
+    for (&bytes, 0..) |*byte, i| byte.* = @intCast(i);
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(std.testing.allocator);
+    for (bytes) |byte| {
+        if (isPlain(byte)) try expected.append(std.testing.allocator, byte) else try expected.appendSlice(std.testing.allocator, &.{ '%', hex[byte >> 4], hex[byte & 0xf] });
+    }
+    var actual: std.ArrayList(u8) = .empty;
+    defer actual.deinit(std.testing.allocator);
+    try appendEscaped(&actual, std.testing.allocator, &bytes);
+    try std.testing.expectEqualSlices(u8, expected.items, actual.items);
+    var buffer: [768]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try writeEscaped(&writer, &bytes);
+    try std.testing.expectEqualSlices(u8, expected.items, writer.buffered());
 }
 
 test "record format keeps non-string specifiers and literal braces" {

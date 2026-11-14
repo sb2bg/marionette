@@ -45,8 +45,37 @@ For repeatable measurements before performance work, run
 reduction, and lossy `tcp_v1` transfer throughput and retained trace and tape
 sizes.
 
-`zig build check-baseline -Doptimize=ReleaseFast` is the regression budget:
+`zig build check-baseline -Doptimize=fast` is the regression budget:
 it fails when the deterministic totals (trace bytes, tape bytes, decisions,
 events) of any baseline workload exceed `benchmarks/budget.json`, which allows
 10% over v0.10. Elapsed time is reported but never budgeted. A change that
 grows them on purpose updates the budget in the same commit.
+
+`zig build baseline-scaling -Doptimize=fast` measures frequent task switches,
+long trace strings, and reduction of a 1,024-decision tape with repeated sites.
+It includes deterministic trace digests, event counts, and reduction attempts.
+For before/after measurements, build the **same benchmark source** against both
+revisions with the same Zig, target, optimization, and allocator, then run:
+
+```sh
+python3 tools/compare-performance.py --before /tmp/before --after /tmp/after \
+  --runs 7 --output /tmp/comparison.json
+```
+
+The script warms both executables, alternates their order, checks all
+deterministic JSON fields, and saves raw samples plus median timings. Keep
+compilation and other CPU-heavy work out of the measurement interval.
+
+See [performance measurements](performance.md) for recorded before/after
+results, raw samples, limitations, and commands to reproduce the comparisons.
+
+The nightly sweep can use isolated parallel workers:
+
+```sh
+zig build seed-sweep -Doptimize=safe -Dseed-sweep-count=10000 -Dseed-sweep-shards=4
+```
+
+The count stays the total **per scenario**, divided among the workers. One test
+executable is compiled and launched once per shard; the build runner's `-j`
+limit also bounds concurrency. The default is one shard. This retains the
+checking allocator and exact replay in each worker.

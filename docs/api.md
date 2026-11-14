@@ -93,6 +93,8 @@ checks.
   FailureExpectation{ ... }` constrains its kind, error name, and/or check
   name.
 - `expectSimFuzz` repeats a case across a derived seed sequence; add `seeds`.
+  Optional `shard: mar.seed.Shard` partitions that total across worker processes
+  without changing the seed sequence; typed harnesses use `FuzzOptions.shard`.
 - `expectTraceContains` prints the trace tail when an expected event is absent.
 
 Call `RunReport.deinit`. A passed report contains the first trace, event count,

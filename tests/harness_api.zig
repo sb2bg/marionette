@@ -5,6 +5,47 @@ const mar = @import("marionette");
 
 const fibers = builtin.os.tag == .macos or builtin.os.tag == .linux;
 
+test "harness: fuzz shards and compatibility wrapper visit the original seeds" {
+    const Audit = struct {
+        var values: [18]u64 = undefined;
+        var count: usize = 0;
+        fn init(_: mar.Sim) @This() {
+            return .{};
+        }
+        fn scenario(case: *mar.SimCase(@This())) !void {
+            values[count] = try case.control().world.chooseIntLessThan("audit.seed", u64, std.math.maxInt(u64));
+            count += 1;
+        }
+    };
+    const H = mar.Harness(.{ .init = Audit.init, .scenario = Audit.scenario });
+    Audit.count = 0;
+    try H.fuzz(std.testing.allocator, .{ .seed = 17 }, .{ .seeds = 9 });
+    try std.testing.expectEqual(@as(usize, 18), Audit.count);
+    var expected = Audit.values;
+    std.mem.sort(u64, &expected, {}, std.sort.asc(u64));
+    Audit.count = 0;
+    for (0..4) |index| try H.fuzz(std.testing.allocator, .{ .seed = 17 }, .{ .seeds = 9, .shard = .{ .index = index, .count = 4 } });
+    try std.testing.expectEqual(@as(usize, 18), Audit.count);
+    std.mem.sort(u64, &Audit.values, {}, std.sort.asc(u64));
+    try std.testing.expectEqualSlices(u64, &expected, &Audit.values);
+    Audit.count = 0;
+    for (0..4) |index| try mar.expectSimFuzz(.{
+        .allocator = std.testing.allocator,
+        .seed = 17,
+        .seeds = 9,
+        .shard = mar.SeedShard{ .index = index, .count = 4 },
+        .simulate = mar.World.SimulateOptions{},
+        .init = Audit.init,
+        .scenario = Audit.scenario,
+    });
+    try std.testing.expectEqual(@as(usize, 18), Audit.count);
+    std.mem.sort(u64, &Audit.values, {}, std.sort.asc(u64));
+    try std.testing.expectEqualSlices(u64, &expected, &Audit.values);
+    try H.fuzz(std.testing.allocator, .{}, .{ .seeds = 1, .shard = .{ .index = 1, .count = 2 } });
+    try std.testing.expectEqual(@as(usize, 18), Audit.count);
+    try std.testing.expectError(error.InvalidSeedShard, H.fuzz(std.testing.allocator, .{}, .{ .seeds = 1, .shard = .{ .count = 0 } }));
+}
+
 const FailFromTask = struct {
     control: mar.Control,
     after_failure: bool = false,

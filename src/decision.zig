@@ -176,6 +176,7 @@ pub const Engine = struct {
     last_time_ns: ?u64 = null,
     next_microstep: u64 = 0,
     divergence: ?Divergence = null,
+    reduction_index: ?ReductionIndex = null,
 
     pub const Checkpoint = struct {
         recorded_len: usize,
@@ -191,6 +192,7 @@ pub const Engine = struct {
     pub fn deinit(self: *Engine) void {
         for (self.recorded.items) |entry| entry.deinit(self.allocator);
         self.recorded.deinit(self.allocator);
+        if (self.reduction_index) |*index| index.deinit(self.allocator);
         self.* = undefined;
     }
 
@@ -207,6 +209,13 @@ pub const Engine = struct {
         std.debug.assert(checkpoint_value.recorded_len <= self.recorded.items.len);
         for (self.recorded.items[checkpoint_value.recorded_len..]) |entry| entry.deinit(self.allocator);
         self.recorded.shrinkRetainingCapacity(checkpoint_value.recorded_len);
+        if (self.reduction_index) |*index| {
+            // Rollback is uncommon and must be allocation-free. Reconstruct
+            // occurrence cursors from the surviving prefix, including sites
+            // whose alternatives did not match the source.
+            index.reset();
+            for (self.recorded.items) |entry| index.advance(entry.site_id);
+        }
         self.replay_index = checkpoint_value.replay_index;
         self.last_time_ns = checkpoint_value.last_time_ns;
         self.next_microstep = checkpoint_value.next_microstep;
@@ -269,10 +278,40 @@ pub const Engine = struct {
                 if (self.mode == .reduce) {
                     const plan = self.mode.reduce;
                     var omitted = false;
-                    for (plan.omitted_sites) |site| {
-                        if (std.mem.eql(u8, site, choice_request.site_id)) {
-                            omitted = true;
-                            break;
+                    var source: ?Decision = null;
+                    // Tiny tapes cost less to scan than to index. Long traces
+                    // otherwise rescan two growing prefixes for every choice.
+                    if (plan.source.len >= 64 or self.recorded.items.len >= 64) {
+                        if (self.reduction_index == null) {
+                            const built = try ReductionIndex.init(self.allocator, plan.source, plan.omitted_sites);
+                            self.reduction_index = built;
+                            for (self.recorded.items) |prior| self.reduction_index.?.advance(prior.site_id);
+                        }
+                        if (self.reduction_index.?.sites.get(choice_request.site_id)) |site| {
+                            omitted = site.omitted;
+                            if (site.next != ReductionIndex.end) source = plan.source[site.next];
+                        }
+                    } else {
+                        for (plan.omitted_sites) |site| {
+                            if (std.mem.eql(u8, site, choice_request.site_id)) {
+                                omitted = true;
+                                break;
+                            }
+                        }
+                        if (!omitted) {
+                            var occurrence: usize = 0;
+                            for (self.recorded.items) |prior| {
+                                if (std.mem.eql(u8, prior.site_id, choice_request.site_id)) occurrence += 1;
+                            }
+                            for (plan.source) |prior| {
+                                if (!std.mem.eql(u8, prior.site_id, choice_request.site_id)) continue;
+                                if (occurrence != 0) {
+                                    occurrence -= 1;
+                                    continue;
+                                }
+                                source = prior;
+                                break;
+                            }
                         }
                     }
                     if (omitted) {
@@ -283,22 +322,10 @@ pub const Engine = struct {
                             selected_bytes = zeros.?;
                             value = std.hash.Wyhash.hash(0, selected_bytes);
                         }
-                    } else {
-                        var occurrence: usize = 0;
-                        for (self.recorded.items) |prior| {
-                            if (std.mem.eql(u8, prior.site_id, choice_request.site_id)) occurrence += 1;
-                        }
-                        for (plan.source) |prior| {
-                            if (!std.mem.eql(u8, prior.site_id, choice_request.site_id)) continue;
-                            if (occurrence != 0) {
-                                occurrence -= 1;
-                                continue;
-                            }
-                            if (validDecision(prior) and alternativesEqual(prior.alternatives, choice_request.alternatives) and prior.alternatives.accepts(prior.selected)) {
-                                value = prior.selected;
-                                selected_bytes = prior.byte_value;
-                            }
-                            break;
+                    } else if (source) |prior| {
+                        if (validDecision(prior) and alternativesEqual(prior.alternatives, choice_request.alternatives) and prior.alternatives.accepts(prior.selected)) {
+                            value = prior.selected;
+                            selected_bytes = prior.byte_value;
                         }
                     }
                 }
@@ -314,6 +341,8 @@ pub const Engine = struct {
                 const owned = try entry.clone(self.allocator);
                 errdefer owned.deinit(self.allocator);
                 try self.recorded.append(self.allocator, owned);
+                // A failed allocation must not consume a source occurrence.
+                if (self.reduction_index) |*index| index.advance(choice_request.site_id);
                 break :record value;
             },
             .replay => |tape_entries| replay: {
@@ -397,6 +426,52 @@ pub const Engine = struct {
     }
 };
 
+/// Source-linked occurrence cursors. Keys borrow the immutable reduction plan,
+/// never the recording buffer, so rollback cannot leave dangling map keys.
+const ReductionIndex = struct {
+    const end = std.math.maxInt(usize);
+    const Site = struct { first: usize = end, next: usize = end, omitted: bool = false };
+    sites: std.StringHashMapUnmanaged(Site) = .empty,
+    successors: []usize = &.{},
+
+    fn init(allocator: std.mem.Allocator, source: []const Decision, omitted: []const []const u8) !ReductionIndex {
+        var result: ReductionIndex = .{};
+        errdefer result.deinit(allocator);
+        result.successors = try allocator.alloc(usize, source.len);
+        var i = source.len;
+        while (i > 0) {
+            i -= 1;
+            const entry = try result.sites.getOrPut(allocator, source[i].site_id);
+            if (!entry.found_existing) entry.value_ptr.* = .{};
+            result.successors[i] = entry.value_ptr.first;
+            entry.value_ptr.first = i;
+            entry.value_ptr.next = i;
+        }
+        for (omitted) |site| {
+            const entry = try result.sites.getOrPut(allocator, site);
+            if (!entry.found_existing) entry.value_ptr.* = .{};
+            entry.value_ptr.omitted = true;
+        }
+        return result;
+    }
+
+    fn deinit(self: *ReductionIndex, allocator: std.mem.Allocator) void {
+        self.sites.deinit(allocator);
+        allocator.free(self.successors);
+    }
+
+    fn advance(self: *ReductionIndex, site_id: []const u8) void {
+        if (self.sites.getPtr(site_id)) |site| {
+            if (site.next != end) site.next = self.successors[site.next];
+        }
+    }
+
+    fn reset(self: *ReductionIndex) void {
+        var sites = self.sites.valueIterator();
+        while (sites.next()) |site| site.next = site.first;
+    }
+};
+
 pub fn isValidSiteId(site_id: []const u8) bool {
     if (site_id.len == 0 or site_id[0] == '.' or site_id[site_id.len - 1] == '.') return false;
     var previous_dot = false;
@@ -452,6 +527,58 @@ test "decision: record captures typed logical ordering" {
     try std.testing.expectEqual(@as(u64, 0), engine.entries()[0].microstep);
     try std.testing.expectEqual(@as(u64, 1), engine.entries()[1].microstep);
     try std.testing.expectEqual(@as(u64, 0), engine.entries()[2].microstep);
+}
+
+fn indexedReductionCase(allocator: std.mem.Allocator) !void {
+    var source: [96]Decision = undefined;
+    for (&source, 0..) |*entry, i| entry.* = .{
+        .site_id = if (i % 2 == 0) "choice.a" else "choice.b",
+        .logical_time_ns = 0,
+        .microstep = i,
+        .preceding_event_index = null,
+        .alternatives = .any_u64,
+        .selected = i + 1,
+    };
+    // An incompatible occurrence must still be consumed.
+    source[2].alternatives = .boolean;
+    source[2].selected = 1;
+    var engine = Engine.init(allocator, .{ .reduce = .{ .source = &source, .omitted_sites = &.{"choice.b"} } });
+    defer engine.deinit();
+    const initial = engine.checkpoint();
+    for (0..2) |_| {
+        for (0..110) |i| {
+            const site = if (i % 2 == 0) "choice.a" else "choice.b";
+            const request_value = try engine.request(site, 0, null, .any_u64);
+            const expected: u64 = if (i % 2 == 1) 0 else if (i >= source.len or i == 2) 999 else i + 1;
+            try std.testing.expectEqual(expected, try engine.choose(request_value, 999));
+        }
+        engine.rollback(initial);
+    }
+}
+
+test "decision: indexed reduction preserves occurrences across rollback and allocation failures" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, indexedReductionCase, .{});
+}
+
+test "decision: indexed reduction allocation retry does not skip a source occurrence" {
+    const one: Decision = .{ .site_id = "choice.value", .logical_time_ns = 0, .microstep = 0, .preceding_event_index = null, .alternatives = .any_u64, .selected = 42 };
+    var source: [64]Decision = @splat(one);
+    source[1].selected = 43;
+    for (0..12) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        var engine = Engine.init(failing.allocator(), .{ .reduce = .{ .source = &source, .omitted_sites = &.{} } });
+        defer engine.deinit();
+        const request_value = try engine.request("choice.value", 0, null, .any_u64);
+        const selected = engine.choose(request_value, 0) catch |err| retry: {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(@as(usize, 0), engine.position());
+            failing.fail_index = std.math.maxInt(usize);
+            break :retry try engine.choose(request_value, 0);
+        };
+        try std.testing.expectEqual(@as(u64, 42), selected);
+        failing.fail_index = std.math.maxInt(usize);
+        try std.testing.expectEqual(@as(u64, 43), try engine.choose(try engine.request("choice.value", 0, null, .any_u64), 0));
+    }
 }
 
 test "decision: exact replay returns tape selections" {

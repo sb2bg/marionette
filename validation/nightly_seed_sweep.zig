@@ -13,11 +13,17 @@ const base_seed: u64 = 0x4e49_4748_544c_5900;
 test "nightly deterministic seed sweep" {
     if (options.count == 0) return error.SeedSweepCountMustBePositive;
 
-    try sweepRetryQueue();
+    const shard: mar.SeedShard = .{
+        .index = if (std.testing.environ.getPosix("MARIONETTE_SWEEP_SHARD_INDEX")) |value| try std.fmt.parseInt(u64, value, 10) else 0,
+        .count = options.shards,
+    };
+    try shard.validate();
+    try sweepRetryQueue(shard);
     try expectSimFuzzScenario("kv-store-recovery", .{
         .allocator = std.testing.allocator,
         .seed = base_seed + 1,
         .seeds = options.count,
+        .shard = shard,
         .tick_ns = examples.kv_store.tick_ns,
         .name = "kv-store-recovery",
         .simulate = examples.kv_store.simulateOptions(),
@@ -29,6 +35,7 @@ test "nightly deterministic seed sweep" {
         .allocator = std.testing.allocator,
         .seed = base_seed + 2,
         .seeds = options.count,
+        .shard = shard,
         .tick_ns = examples.durable_broadcast.tick_ns,
         .name = "durable-broadcast-network-faults",
         .simulate = examples.durable_broadcast.simulateOptions(),
@@ -38,10 +45,11 @@ test "nightly deterministic seed sweep" {
     });
 }
 
-fn sweepRetryQueue() !void {
+fn sweepRetryQueue(shard: mar.SeedShard) !void {
     const scenario = "retry-queue-late-ack";
 
-    for (0..options.count) |iteration| {
+    var ordinal: u64 = 0;
+    while (shard.caseIndex(options.count, ordinal)) |iteration| : (ordinal += 1) {
         const seed = base_seed +% @as(u64, @intCast(iteration));
         var report = examples.retry_queue.runScenarioReport(
             std.testing.allocator,
@@ -79,7 +87,7 @@ fn expectSimFuzzScenario(
 fn printFailureContext(
     scenario: []const u8,
     seed: u64,
-    iteration: usize,
+    iteration: u64,
     err: anyerror,
 ) void {
     std.debug.print(

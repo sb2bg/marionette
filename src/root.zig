@@ -274,6 +274,9 @@ pub const expectTraceContains = run_module.expectTraceContains;
 /// Expect a simulation case to pass over many seeds.
 pub const expectSimFuzz = run_module.expectSimFuzz;
 
+/// A disjoint partition of the original fuzz/campaign case indices.
+pub const SeedShard = seed_module.Shard;
+
 /// Errors returned by expectation helpers.
 pub const ExpectRunError = run_module.ExpectRunError;
 
@@ -555,6 +558,7 @@ pub const alloc = struct {
 
 /// Seeds and seed schedules.
 pub const seed = struct {
+    pub const Shard = seed_module.Shard;
     pub const DecisionPoint = seed_module.DecisionPoint;
     pub const Cutover = seed_module.SeedCutover;
     pub const Schedule = seed_module.SeedSchedule;

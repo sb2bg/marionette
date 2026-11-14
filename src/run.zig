@@ -41,6 +41,7 @@ pub const ExpectError = error{
     ExpectedRunPass,
     UnexpectedRunFailure,
     InvalidSeedCount,
+    InvalidSeedShard,
 };
 pub const ExpectRunError = RunError || ExpectError;
 
@@ -246,10 +247,12 @@ pub fn expectSimFuzz(config: anytype) ExpectRunError!void {
     if (!@hasField(@TypeOf(config), "seeds")) {
         @compileError("expectSimFuzz config requires a `seeds` field");
     }
-    comptime requireKnownConfigFields(@TypeOf(config), "expectSimFuzz", &.{"seeds"});
+    comptime requireKnownConfigFields(@TypeOf(config), "expectSimFuzz", &.{ "seeds", "shard" });
     if (config.seeds == 0) return error.InvalidSeedCount;
-
-    for (0..config.seeds) |iteration| {
+    const shard: seed_module.Shard = fieldOrDefault(config, "shard", seed_module.Shard{});
+    try shard.validate();
+    var ordinal: u64 = 0;
+    while (shard.caseIndex(config.seeds, ordinal)) |iteration| : (ordinal += 1) {
         const seed = caseSeed(config, iteration);
         var report = try runConfiguredCase(config, seed, .record);
         defer report.deinit();
@@ -929,7 +932,7 @@ fn runOnceWithSimCase(
             null,
         );
     };
-    var result = try execution.Result.capture(allocator, &world, null);
+    var result = try execution.Result.take(&world, null);
     result.crash_point_fired = crash_point_fired;
     return result;
 }
@@ -1080,11 +1083,12 @@ fn failureFromWorldName(
     error_name: ?[]const u8,
     check_name: ?[]const u8,
 ) std.mem.Allocator.Error!RunOnceResult {
+    _ = allocator;
     _ = options;
     // A failing execution must also consume its entire supplied tape.
     world.finishDecisionReplay() catch {};
     const divergence = world.decisionDivergence();
-    return execution.Result.capture(allocator, world, .{
+    return execution.Result.take(world, .{
         .kind = if (divergence != null) .replay_diverged else kind,
         .error_name = if (divergence != null) "DecisionReplayDiverged" else error_name,
         .check_name = check_name,

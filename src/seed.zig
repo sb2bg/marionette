@@ -4,6 +4,53 @@ const std = @import("std");
 
 const clock_module = @import("clock.zig");
 
+/// Partition one seed sequence across isolated workers without changing seeds.
+/// Worker `index` runs global cases `index`, `index + count`, ... below the
+/// original total. Counts in fuzz/campaign options remain global totals.
+pub const Shard = struct {
+    index: u64 = 0,
+    count: u64 = 1,
+
+    pub fn validate(self: Shard) error{InvalidSeedShard}!void {
+        if (self.count == 0 or self.index >= self.count) return error.InvalidSeedShard;
+    }
+
+    /// Requires a validated shard. Empty shards are valid.
+    pub fn caseCount(self: Shard, total: u64) u64 {
+        if (self.index >= total) return 0;
+        return (total - 1 - self.index) / self.count + 1;
+    }
+
+    /// Map a local ordinal to its original global index, without overflow even
+    /// at the u64 boundary. Requires a validated shard.
+    pub fn caseIndex(self: Shard, total: u64, ordinal: u64) ?u64 {
+        if (ordinal >= self.caseCount(total)) return null;
+        return self.index + ordinal * self.count;
+    }
+};
+
+test "seed shards cover the original sequence once including empty shards" {
+    for ([_]u64{ 1, 2, 3, 7, 20 }) |count| {
+        var seen: [17]u8 = @splat(0);
+        for (0..@intCast(count)) |index| {
+            const shard: Shard = .{ .index = index, .count = count };
+            try shard.validate();
+            var ordinal: u64 = 0;
+            while (shard.caseIndex(seen.len, ordinal)) |global| : (ordinal += 1) seen[@intCast(global)] += 1;
+            try std.testing.expectEqual(shard.caseCount(seen.len), ordinal);
+        }
+        for (seen) |n| try std.testing.expectEqual(@as(u8, 1), n);
+    }
+    const limit = std.math.maxInt(u64);
+    const large: Shard = .{ .index = limit - 2, .count = limit - 1 };
+    try large.validate();
+    try std.testing.expectEqual(@as(?u64, limit - 2), large.caseIndex(limit, 0));
+    try std.testing.expectEqual(@as(?u64, null), large.caseIndex(limit, 1));
+    try std.testing.expectEqual(@as(?u64, limit - 1), (Shard{}).caseIndex(limit, limit - 1));
+    try std.testing.expectError(error.InvalidSeedShard, (Shard{ .count = 0 }).validate());
+    try std.testing.expectError(error.InvalidSeedShard, (Shard{ .index = 2, .count = 2 }).validate());
+}
+
 /// Errors returned when parsing a user-supplied seed.
 pub const SeedParseError = error{
     /// The seed is neither a decimal `u64` nor a 40-character Git hash.

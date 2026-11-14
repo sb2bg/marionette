@@ -247,6 +247,99 @@ fn artifacts(dir: std.Io.Dir, name: []const u8, resume_existing: bool) mar.Campa
     return .{ .parent = dir, .name = name, .identity = identity, .resume_existing = resume_existing };
 }
 
+test "campaign: shards preserve global coverage and resume identity" {
+    var reference = try mar.runCampaign(buggyConfig(std.testing.allocator), .{ .io = std.testing.io, .cases = 32 });
+    defer reference.deinit();
+    var total: u64 = 0;
+    var failed: u64 = 0;
+    var faults: mar.FaultCoverage = .{};
+    for (0..3) |index| {
+        const shard: mar.SeedShard = .{ .index = index, .count = 3 };
+        var summary = try mar.runCampaign(buggyConfig(std.testing.allocator), .{ .io = std.testing.io, .cases = 32, .shard = shard });
+        defer summary.deinit();
+        try std.testing.expectEqual(shard.caseCount(32), summary.executed_cases);
+        for (summary.failures) |failure| try std.testing.expectEqual(index, failure.first_case % 3);
+        total += summary.executed_cases;
+        failed += summary.failed_cases;
+        faults.add(summary.faults);
+    }
+    try std.testing.expectEqual(reference.executed_cases, total);
+    try std.testing.expectEqual(reference.failed_cases, failed);
+    try std.testing.expectEqualDeep(reference.faults, faults);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const shard: mar.SeedShard = .{ .index = 2, .count = 3 };
+    var stopped = try mar.runCampaign(buggyConfig(std.testing.allocator), .{
+        .io = std.testing.io,
+        .cases = 32,
+        .shard = shard,
+        .time_budget_ns = 1,
+        .artifacts = artifacts(tmp.dir, "worker-2", false),
+    });
+    defer stopped.deinit();
+    try std.testing.expectEqual(@as(u64, 1), stopped.executed_cases);
+    try std.testing.expectEqual(@as(u64, 2), stopped.start_case);
+    try std.testing.expectError(error.IncompatibleCampaign, mar.runCampaign(buggyConfig(std.testing.allocator), .{
+        .io = std.testing.io,
+        .cases = 32,
+        .shard = .{ .index = 1, .count = 3 },
+        .artifacts = artifacts(tmp.dir, "worker-2", true),
+    }));
+    var dir = try tmp.dir.openDir(std.testing.io, "worker-2", .{});
+    defer dir.close(std.testing.io);
+    var loaded = try mar.loadCampaignSummary(std.testing.allocator, std.testing.io, dir);
+    defer loaded.deinit();
+    try std.testing.expectEqualDeep(shard, loaded.shard);
+    try std.testing.expectEqual(@as(u64, 5), loaded.start_case);
+    var resumed = try mar.runCampaign(buggyConfig(std.testing.allocator), .{
+        .io = std.testing.io,
+        .cases = 32,
+        .shard = shard,
+        .artifacts = artifacts(tmp.dir, "worker-2", true),
+    });
+    defer resumed.deinit();
+    var uninterrupted = try mar.runCampaign(buggyConfig(std.testing.allocator), .{
+        .io = std.testing.io,
+        .cases = 32,
+        .shard = shard,
+        .artifacts = artifacts(tmp.dir, "worker-2-reference", false),
+    });
+    defer uninterrupted.deinit();
+    try expectSameWork(uninterrupted, resumed);
+    try std.testing.expectEqual(@as(u64, 5), resumed.start_case);
+    var empty = try mar.runCampaign(buggyConfig(std.testing.allocator), .{ .io = std.testing.io, .cases = 1, .shard = shard });
+    defer empty.deinit();
+    try std.testing.expectEqual(@as(u64, 0), empty.executed_cases);
+    try std.testing.expectError(error.InvalidSeedShard, mar.runCampaign(buggyConfig(std.testing.allocator), .{ .io = std.testing.io, .cases = 1, .shard = .{ .count = 0 } }));
+}
+
+test "campaign: version one journals remain resumable" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var stopped = try mar.runCampaign(buggyConfig(std.testing.allocator), .{
+        .io = std.testing.io,
+        .cases = 4,
+        .time_budget_ns = 1,
+        .artifacts = artifacts(tmp.dir, "legacy", false),
+    });
+    stopped.deinit();
+    var dir = try tmp.dir.openDir(std.testing.io, "legacy", .{});
+    defer dir.close(std.testing.io);
+    const bytes = try readFile(dir, "campaign.json");
+    defer std.testing.allocator.free(bytes);
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
+    defer parsed.deinit();
+    parsed.value.object.getPtr("version").?.* = .{ .integer = 1 };
+    _ = parsed.value.object.swapRemove("shard");
+    const legacy = try std.json.Stringify.valueAlloc(std.testing.allocator, parsed.value, .{});
+    defer std.testing.allocator.free(legacy);
+    try dir.writeFile(std.testing.io, .{ .sub_path = "campaign.json", .data = legacy });
+    var resumed = try mar.runCampaign(buggyConfig(std.testing.allocator), .{ .io = std.testing.io, .cases = 4, .artifacts = artifacts(tmp.dir, "legacy", true) });
+    defer resumed.deinit();
+    try std.testing.expectEqual(@as(u64, 4), resumed.executed_cases);
+}
+
 test "campaign: resuming a stopped campaign finishes the same work as one run" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

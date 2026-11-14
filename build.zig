@@ -135,6 +135,15 @@ pub fn build(b: *std.Build) void {
     check_baseline.setCwd(b.path("."));
     b.step("check-baseline", "Fail when baseline trace, tape, decision, or event totals exceed benchmarks/budget.json (10% over v0.10)").dependOn(&check_baseline.step);
 
+    const scaling_mod = b.createModule(.{
+        .root_source_file = b.path("benchmarks/scaling.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    scaling_mod.addImport("marionette", mod);
+    const scaling = b.addRunArtifact(b.addExecutable(.{ .name = "marionette-scaling", .root_module = scaling_mod }));
+    b.step("baseline-scaling", "Measure task switching, trace formatting, and long-tape reduction").dependOn(&scaling.step);
+
     const run_examples_exe = b.addExecutable(.{
         .name = "marionette-run",
         .root_module = run_examples_mod,
@@ -388,8 +397,11 @@ pub fn build(b: *std.Build) void {
         "seed-sweep-count",
         "Number of deterministic seeds to run per nightly scenario",
     ) orelse 1_000;
+    const seed_sweep_shards = b.option(u32, "seed-sweep-shards", "Parallel processes over disjoint seed indices (default 1)") orelse 1;
+    if (seed_sweep_shards == 0) @panic("seed-sweep-shards must be positive");
     const seed_sweep_options = b.addOptions();
     seed_sweep_options.addOption(usize, "count", seed_sweep_count);
+    seed_sweep_options.addOption(u64, "shards", seed_sweep_shards);
 
     const seed_sweep_mod = b.createModule(.{
         .root_source_file = b.path("validation/nightly_seed_sweep.zig"),
@@ -400,12 +412,13 @@ pub fn build(b: *std.Build) void {
     seed_sweep_mod.addImport("examples", examples_mod);
     seed_sweep_mod.addOptions("seed_sweep_options", seed_sweep_options);
 
-    _ = addValidation(
-        b,
-        seed_sweep_mod,
-        "seed-sweep",
-        "Run the bounded long-running deterministic seed sweep",
-    );
+    const seed_sweep_test = b.addTest(.{ .root_module = seed_sweep_mod });
+    const seed_sweep_step = b.step("seed-sweep", "Run the deterministic seed sweep in isolated shards");
+    for (0..seed_sweep_shards) |index| {
+        const shard_run = b.addRunArtifact(seed_sweep_test);
+        shard_run.setEnvironmentVariable("MARIONETTE_SWEEP_SHARD_INDEX", b.fmt("{d}", .{index}));
+        seed_sweep_step.dependOn(&shard_run.step);
+    }
 
     const tests_mod = b.createModule(.{
         .root_source_file = b.path("tests/root.zig"),

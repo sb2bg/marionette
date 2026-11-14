@@ -5,6 +5,15 @@
 Independent host storage: each host owns a storage namespace and a crash
 domain, shared only on request.
 
+- **Seed throughput.** Reuse scheduler scratch buffers, copy escaped trace
+  text in spans, avoid reparsing provably valid record formats, transfer final
+  trace/tape ownership, and index repeated reduction-site occurrences while preserving trace and decision semantics.
+  `SeedShard` partitions the original fuzz/campaign sequence across isolated
+  workers; `-Dseed-sweep-shards` runs nightly workers from one compiled test
+  executable. Campaign journal version 2 records shard identity; version 1
+  journals remain readable and resumable. `baseline-scaling` and
+  `tools/compare-performance.py` provide reproducible before/after measurements.
+
 - **Storage review fixes.** Torn writes now land in the same sequence as full
   writes and length changes; a pending truncation no longer erases a later
   torn prefix unless a reorder fault reverses them. Crash-point sweep counts

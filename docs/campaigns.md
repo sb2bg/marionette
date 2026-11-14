@@ -30,10 +30,20 @@ Case `i` uses the same seed as `expectSimFuzz` iteration `i` for the config's
 `seed`, so a campaign and a fuzz test over the same base explore the same seeds
 in the same order. Every case is recorded and exact-replayed, as in `runSimCase`.
 
-A campaign stops after `cases` cases, when `max_failures` failing cases have been
-seen, or when `time_budget_ns` of host monotonic time has elapsed.
+For parallel processes, give each worker `.shard = .{ .index = i, .count = n }`
+in `CampaignOptions`, the same config seed and total `cases`, and its own
+artifact directory. Worker `i` visits global case indices `i`, `i + n`, ...;
+the union is the original campaign, with no overlap. Empty shards are valid.
+`planned_cases` remains the global total; executed/pass/fail counts, budgets,
+failure grouping, and metrics are local to each worker. `start_case`, failure
+`first_case`, and case-error indices remain global. An exhausted shard reports
+`start_case = planned_cases`. There is no shared mutable journal or cross-worker
+failure deduplication; aggregate the workers' results after they finish.
+
+A campaign stops after exhausting its assigned cases, when `max_failures`
+failing cases have been seen, or when `time_budget_ns` of host monotonic time has elapsed.
 `Summary.stop_reason` says which. Limits are checked before every case but the
-first, so a new campaign always runs at least one case. The time budget covers
+first, so a new nonempty shard always runs at least one case. The time budget covers
 reduction too. With a watchdog, one case can overrun the budget by at most two
 `run_timeout_ns`, one per execution, plus that case's reduction.
 
@@ -129,7 +139,13 @@ campaign was killed or stopped by a limit. The config seed, `cases`, and
 `IncompatibleCampaign`; a campaign that ran every case returns
 `CampaignFinished`. Limits may change between invocations. The time budget
 covers the whole campaign, including earlier invocations. `Summary.start_case`
-is the first case this invocation ran; all counts are campaign totals.
+is the first global case this invocation ran; counts include earlier
+invocations of the same shard.
+
+Journal version 2 records shard identity and rejects resume with another shard
+index or count. Version 1 journals remain readable and resumable as unsharded
+campaigns; subsequent checkpoints write version 2. Older Marionette builds
+cannot read version 2 journals.
 
 Cases after the last checkpoint run again, and counts come from the same
 checkpoint, so none are counted twice. If a kill landed after a failure
