@@ -7,6 +7,7 @@ const Disk = model.Disk;
 const DiskError = model.DiskError;
 const validateByteRange = model.validateByteRange;
 const validateLogicalPath = model.validateLogicalPath;
+const posix_modes = @hasDecl(std.Io.File.Permissions, "fromMode");
 
 /// Production adapter from a real root directory into Marionette's app-facing
 /// `Disk` capability.
@@ -247,7 +248,10 @@ pub const RealDisk = struct {
 
     fn setMode(self: *Self, options: Disk.SetMode) DiskError!void {
         try validateLogicalPath(options.path, .directory);
-        const permissions: std.Io.File.Permissions = .fromMode(@intCast(options.mode));
+        const permissions: std.Io.File.Permissions = if (posix_modes)
+            .fromMode(@intCast(options.mode))
+        else
+            return error.OperationUnsupported;
         if (std.mem.eql(u8, options.path, ".")) {
             self.root.setFilePermissions(self.io, ".", permissions, .{}) catch |err| return mapSetModeError(err);
             return;
@@ -825,6 +829,8 @@ test "disk: real disk sets host file and directory times" {
 }
 
 test "disk: real disk sets host file modes" {
+    if (!posix_modes) return error.SkipZigTest;
+
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 

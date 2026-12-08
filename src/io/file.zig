@@ -5,6 +5,7 @@ const std = @import("std");
 const disk_module = @import("../disk/root.zig");
 const errors = @import("errors.zig");
 const Io = std.Io;
+const posix_modes = @hasDecl(Io.File.Permissions, "fromMode");
 
 pub fn Ops(comptime Backend: type) type {
     return struct {
@@ -110,11 +111,15 @@ pub fn Ops(comptime Backend: type) type {
             return std.mem.eql(u8, sub_path, ".") and backend.directoryHandleRemoved(dir);
         }
 
+        /// Targets without POSIX modes, such as WASI, have only default
+        /// permissions, which map to the default file mode.
         fn modeOf(permissions: Io.File.Permissions) u32 {
+            if (!posix_modes) return 0o666;
             return @intCast(permissions.toMode());
         }
 
         fn permissionsOf(mode: ?u32, default: Io.File.Permissions) Io.File.Permissions {
+            if (!posix_modes) return default;
             return if (mode) |value| .fromMode(@intCast(value)) else default;
         }
 
