@@ -6779,8 +6779,6 @@ test "io: unsupported file and socket operations fail with honest errors" {
     try std.testing.expectError(error.FileNotFound, cwd.readLink(io, "missing", &buffer));
     try std.testing.expectError(error.OperationUnsupported, cwd.hardLink("plain", cwd, "hard", io, .{}));
     try std.testing.expectError(error.OperationUnsupported, file.hardLink(io, cwd, "hard", .{}));
-    try std.testing.expectError(error.OperationUnsupported, file.realPath(io, &buffer));
-    try std.testing.expectError(error.OperationUnsupported, cwd.realPathFile(io, "plain", &buffer));
 
     // Only TCP streams are modeled.
     const udp = Io.net.IpAddress.parseIp4("127.0.0.1", 4800) catch unreachable;
@@ -6788,6 +6786,36 @@ test "io: unsupported file and socket operations fail with honest errors" {
     const unix = try Io.net.UnixAddress.init("socket");
     try std.testing.expectError(error.AddressFamilyUnsupported, unix.listen(io, .{}));
     try std.testing.expectError(error.AddressFamilyUnsupported, unix.connect(io));
+}
+
+test "io: realPath returns the absolute path of files and directories under the logical root" {
+    var world = try World.init(std.testing.allocator, .{ .seed = 0x4EA1, .tick_ns = 10 });
+    defer world.deinit();
+    const sim = try world.simulate(.{});
+    const io = sim.env.io();
+    const cwd = Io.Dir.cwd();
+    var buffer: [64]u8 = undefined;
+
+    try cwd.createDirPath(io, "a/b");
+    const dir = try cwd.openDir(io, "a/b", .{});
+    defer dir.close(io);
+    const file = try dir.createFile(io, "c", .{});
+    defer file.close(io);
+
+    try std.testing.expectEqualStrings("/", buffer[0..try cwd.realPath(io, &buffer)]);
+    try std.testing.expectEqualStrings("/a/b", buffer[0..try dir.realPath(io, &buffer)]);
+    try std.testing.expectEqualStrings("/a/b/c", buffer[0..try file.realPath(io, &buffer)]);
+    try std.testing.expectEqualStrings("/a/b/c", buffer[0..try cwd.realPathFile(io, "a/b/c", &buffer)]);
+    try std.testing.expectEqualStrings("/a/b/c", buffer[0..try dir.realPathFile(io, "c", &buffer)]);
+    try std.testing.expectEqualStrings("/a", buffer[0..try dir.realPathFile(io, "/a", &buffer)]);
+    try std.testing.expectEqualStrings("/a/b", buffer[0..try dir.realPathFile(io, ".", &buffer)]);
+
+    try cwd.rename("a/b/c", cwd, "a/d", io);
+    try std.testing.expectEqualStrings("/a/d", buffer[0..try file.realPath(io, &buffer)]);
+
+    try std.testing.expectError(error.FileNotFound, cwd.realPathFile(io, "a/missing", &buffer));
+    var short: [3]u8 = undefined;
+    try std.testing.expectError(error.NameTooLong, dir.realPath(io, &short));
 }
 
 test "io: file and directory permissions can be set and survive sync and crash" {
