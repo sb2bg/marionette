@@ -938,16 +938,105 @@ pub fn Ops(comptime Backend: type) type {
             return error.OperationUnsupported;
         }
 
-        pub fn simDirRealPath(_: ?*anyopaque, _: Io.Dir, _: []u8) Io.Dir.RealPathError!usize {
-            return error.OperationUnsupported;
+        /// Writes the absolute form of a logical path: the logical root is `/`.
+        fn writeRealPath(path: []const u8, buffer: []u8) error{NameTooLong}!usize {
+            const relative = if (std.mem.eql(u8, path, ".")) "" else path;
+            if (buffer.len < relative.len + 1) return error.NameTooLong;
+            buffer[0] = '/';
+            @memcpy(buffer[1..][0..relative.len], relative);
+            return relative.len + 1;
         }
 
-        pub fn simDirRealPathFile(_: ?*anyopaque, _: Io.Dir, _: []const u8, _: []u8) Io.Dir.RealPathFileError!usize {
-            return error.OperationUnsupported;
+        pub fn simDirRealPath(userdata: ?*anyopaque, dir: Io.Dir, buffer: []u8) Io.Dir.RealPathError!usize {
+            const backend = backendFromUserdata(userdata);
+            const path = resolvePath(backend, dir, ".", .directory) catch |err| return err;
+            defer backend.freeOpScratch(path);
+            return writeRealPath(path, buffer);
         }
 
-        pub fn simFileRealPath(_: ?*anyopaque, _: Io.File, _: []u8) Io.File.RealPathError!usize {
-            return error.OperationUnsupported;
+        pub fn simDirRealPathFile(
+            userdata: ?*anyopaque,
+            dir: Io.Dir,
+            sub_path: []const u8,
+            buffer: []u8,
+        ) Io.Dir.RealPathFileError!usize {
+            const backend = backendFromUserdata(userdata);
+            if (!backend.processIsAlive()) return error.AccessDenied;
+            if (sub_path.len == 0) return error.FileNotFound;
+            const start_dir = if (sub_path[0] == '/') Io.Dir.cwd() else dir;
+            const base = backend.directoryPath(start_dir) orelse return error.AccessDenied;
+            if (backend.directoryHandleRemoved(start_dir)) return error.FileNotFound;
+
+            // A prefix can be longer than the result (e.g. "long/..").
+            // Keep it in operation scratch across disk-latency waits.
+            const scratch = backend.allocOpScratch(base.len + 1 + sub_path.len) catch return error.SystemResources;
+            defer backend.freeOpScratch(scratch);
+            var path: std.ArrayList(u8) = .initBuffer(scratch);
+            if (!std.mem.eql(u8, base, ".")) path.appendSliceAssumeCapacity(base);
+
+            var components = std.mem.tokenizeScalar(u8, sub_path, '/');
+            var component = components.next() orelse "."; // "/" names the root.
+            while (true) {
+                var require_dir = true;
+                if (std.mem.eql(u8, component, "..")) {
+                    path.shrinkRetainingCapacity(std.mem.lastIndexOfScalar(u8, path.items, '/') orelse 0);
+                } else if (!std.mem.eql(u8, component, ".")) {
+                    if (path.items.len != 0) path.appendAssumeCapacity('/');
+                    path.appendSliceAssumeCapacity(component);
+                    require_dir = components.index < sub_path.len; // Includes a trailing slash.
+                }
+                const logical_path = if (path.items.len == 0) "." else path.items;
+                try checkRealPathEntry(backend, logical_path, require_dir);
+                component = components.next() orelse break;
+            }
+            if (backend.directoryHandleRemoved(start_dir)) return error.FileNotFound;
+            return writeRealPath(path.items, buffer);
+        }
+
+        fn checkRealPathEntry(backend: *Backend, path: []const u8, require_dir: bool) Io.Dir.RealPathFileError!void {
+            backend.acquireFilePathLease(path) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                error.OutOfMemory => return error.SystemResources,
+                error.ProcessKilled => return error.AccessDenied,
+            };
+            defer backend.releaseFilePathLease(path);
+            const is_directory = backend.directoryExists(path) catch |err| switch (err) {
+                error.NotDir => false,
+                else => return mapRealPathDiskError(err),
+            };
+            if (is_directory) return;
+            _ = backend.disk.stat(.{ .path = path }) catch |err| return mapRealPathDiskError(err);
+            if (require_dir) return error.NotDir;
+        }
+
+        fn mapRealPathDiskError(err: disk_module.DiskError) Io.Dir.RealPathFileError {
+            return switch (err) {
+                error.FileNotFound, error.InvalidPath => error.FileNotFound,
+                error.NotDir => error.NotDir,
+                error.Canceled => error.Canceled,
+                error.OutOfMemory => error.SystemResources,
+                else => error.InputOutput,
+            };
+        }
+
+        pub fn simFileRealPath(userdata: ?*anyopaque, file: Io.File, buffer: []u8) Io.File.RealPathError!usize {
+            const backend = backendFromUserdata(userdata);
+            if (!backend.processIsAlive()) return error.AccessDenied;
+            // Unlink and rename-over retire the handle along with the old name.
+            const state = backend.file(file.handle) orelse return error.FileNotFound;
+            if (state.closed) return error.AccessDenied;
+            const path = switch (state.target) {
+                .file => path: {
+                    const meta = backend.fileMeta(state);
+                    if (meta.deleted) return error.FileNotFound;
+                    break :path backend.currentFilePath(meta);
+                },
+                .directory => |directory| path: {
+                    if (backend.fileDirectoryRemoved(state)) return error.FileNotFound;
+                    break :path directory.path;
+                },
+            };
+            return writeRealPath(path, buffer);
         }
 
         // Ownership is not modeled and `stat` reports none; an unprivileged

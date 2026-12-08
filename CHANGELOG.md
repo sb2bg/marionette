@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- `Dir.realPath`, `Dir.realPathFile`, and `File.realPath` now work in
+  simulation. They return absolute paths under the logical root `/`, which is
+  the current directory, and follow a file across `rename`. A missing or
+  removed path reports `FileNotFound`. A buffer that is too short reports
+  `NameTooLong`. They previously reported `OperationUnsupported`.
+
 ## v0.9.0 - 2026-11-12
 
 The honest network. Faults no longer turn into invented errors, and endpoints
