@@ -1,12 +1,15 @@
 //! Production adapter for Marionette's disk capability.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const model = @import("model.zig");
 
 const Disk = model.Disk;
 const DiskError = model.DiskError;
 const validateByteRange = model.validateByteRange;
 const validateLogicalPath = model.validateLogicalPath;
+// WASI libc provides mode_t for source compatibility, but WASI has no chmod.
+const supports_set_mode = builtin.os.tag != .wasi and @hasDecl(std.Io.File.Permissions, "fromMode");
 
 /// Production adapter from a real root directory into Marionette's app-facing
 /// `Disk` capability.
@@ -247,6 +250,7 @@ pub const RealDisk = struct {
 
     fn setMode(self: *Self, options: Disk.SetMode) DiskError!void {
         try validateLogicalPath(options.path, .directory);
+        if (!supports_set_mode) return error.OperationUnsupported;
         const permissions: std.Io.File.Permissions = .fromMode(@intCast(options.mode));
         if (std.mem.eql(u8, options.path, ".")) {
             self.root.setFilePermissions(self.io, ".", permissions, .{}) catch |err| return mapSetModeError(err);
@@ -825,6 +829,8 @@ test "disk: real disk sets host file and directory times" {
 }
 
 test "disk: real disk sets host file modes" {
+    if (!supports_set_mode) return error.SkipZigTest;
+
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 

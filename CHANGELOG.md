@@ -45,7 +45,7 @@ decisions and operations. The final API freeze follows 0.11.
   `empty_wakes` instead of listing them.
 - **Strict capability mode.** `SimulateOptions.strict_capabilities` fails a
   run as the new `unsupported_operation` kind when code touches an operation
-  the simulator does not model (symbolic and hard links, real paths,
+  the simulator does not model (symbolic and hard links,
   ownership, memory maps, datagram and Unix-domain sockets), even if the
   application handles its error. Without it the operation fails as a host
   without the feature would and records `io.unmodeled`.
@@ -116,6 +116,18 @@ decisions and operations. The final API freeze follows 0.11.
   hand-compared traces; the runner's exact second execution proves replay, and
   failures leave capsules. The Ochi harness is unchanged until it builds on
   Zig 0.17 again.
+
+- `Dir.realPath`, `Dir.realPathFile`, and `File.realPath` now work in
+  simulation. They return absolute paths under the logical root `/`, which is
+  the current directory, and follow a file across `rename`. A missing or
+  removed path reports `FileNotFound`. A buffer that is too short reports
+  `NameTooLong`. They previously reported `OperationUnsupported`.
+
+- **The simulator compiles for WASI.** On `wasm32-wasi`, simulations run
+  without fibers, as on other targets without fiber support. When Zig uses
+  zero-sized permissions, simulated permission setters are no-ops and stat
+  reports the defaults. `RealDisk.setMode` returns `OperationUnsupported` on
+  WASI. CI runs a WASI smoke test both with and without libc.
 
 ## v0.9.0 - 2026-11-12
 

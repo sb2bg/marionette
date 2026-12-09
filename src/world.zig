@@ -393,7 +393,7 @@ pub const World = struct {
         step_budget: ?u64 = null,
         /// Fail the run as `unsupported_operation` when application code
         /// touches an operation the simulator does not model (symbolic and
-        /// hard links, real paths, ownership, memory maps, datagram and
+        /// hard links, ownership, memory maps, datagram and
         /// Unix-domain sockets), even if the application handles the error it
         /// returns. Off, the operation still fails as a host without the
         /// feature would and records `io.unmodeled`, so intentional

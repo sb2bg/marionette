@@ -9,6 +9,7 @@ const network_module = @import("../network/root.zig");
 const world_module = @import("../world.zig");
 const World = world_module.World;
 const Io = std.Io;
+const posix_modes = @hasDecl(std.Io.File.Permissions, "fromMode");
 
 fn testIo(world: *World) Backend {
     return .init(std.testing.allocator, world, disk_module.Disk.unavailable(), 4096);
@@ -4437,6 +4438,7 @@ test "io: file lengths re-derive from disk truth after a crash" {
 }
 
 test "io: first stat of a discovered file reports the disk's timestamps and permissions" {
+    if (!posix_modes) return error.SkipZigTest;
     var world = try World.init(std.testing.allocator, .{ .seed = 1234 });
     defer world.deinit();
     const sim = try world.simulate(.{ .disk = .{ .sector_size = 4 } });
@@ -4455,6 +4457,7 @@ test "io: first stat of a discovered file reports the disk's timestamps and perm
 }
 
 test "io: crash rediscovery reports the surviving file, not the rolled-back replacement" {
+    if (!posix_modes) return error.SkipZigTest;
     var world = try World.init(std.testing.allocator, .{ .seed = 1234 });
     defer world.deinit();
     const sim = try world.simulate(.{ .disk = .{ .sector_size = 4 } });
@@ -6779,8 +6782,6 @@ test "io: unsupported file and socket operations fail with honest errors" {
     try std.testing.expectError(error.FileNotFound, cwd.readLink(io, "missing", &buffer));
     try std.testing.expectError(error.OperationUnsupported, cwd.hardLink("plain", cwd, "hard", io, .{}));
     try std.testing.expectError(error.OperationUnsupported, file.hardLink(io, cwd, "hard", .{}));
-    try std.testing.expectError(error.OperationUnsupported, file.realPath(io, &buffer));
-    try std.testing.expectError(error.OperationUnsupported, cwd.realPathFile(io, "plain", &buffer));
 
     // Only TCP streams are modeled.
     const udp = Io.net.IpAddress.parseIp4("127.0.0.1", 4800) catch unreachable;
@@ -6790,7 +6791,124 @@ test "io: unsupported file and socket operations fail with honest errors" {
     try std.testing.expectError(error.AddressFamilyUnsupported, unix.connect(io));
 }
 
+test "io: realPath returns the absolute path of files and directories under the logical root" {
+    var world = try World.init(std.testing.allocator, .{ .seed = 0x4EA1, .tick_ns = 10 });
+    defer world.deinit();
+    const sim = try world.simulate(.{});
+    const io = sim.env.io();
+    const cwd = Io.Dir.cwd();
+    var buffer: [64]u8 = undefined;
+
+    try cwd.createDirPath(io, "a/b");
+    const dir = try cwd.openDir(io, "a/b", .{});
+    defer dir.close(io);
+    const file = try dir.createFile(io, "c", .{});
+    defer file.close(io);
+
+    try std.testing.expectEqualStrings("/", buffer[0..try cwd.realPath(io, &buffer)]);
+    try std.testing.expectEqualStrings("/a/b", buffer[0..try dir.realPath(io, &buffer)]);
+    try std.testing.expectEqualStrings("/a/b/c", buffer[0..try file.realPath(io, &buffer)]);
+    try std.testing.expectEqualStrings("/a/b/c", buffer[0..try cwd.realPathFile(io, "a/b/c", &buffer)]);
+    try std.testing.expectEqualStrings("/a/b/c", buffer[0..try dir.realPathFile(io, "c", &buffer)]);
+    try std.testing.expectEqualStrings("/a", buffer[0..try dir.realPathFile(io, "/a", &buffer)]);
+    try std.testing.expectEqualStrings("/a/b", buffer[0..try dir.realPathFile(io, ".", &buffer)]);
+
+    try cwd.rename("a/b/c", cwd, "a/d", io);
+    try std.testing.expectEqualStrings("/a/d", buffer[0..try file.realPath(io, &buffer)]);
+
+    try std.testing.expectError(error.FileNotFound, cwd.realPathFile(io, "a/missing", &buffer));
+    var short: [3]u8 = undefined;
+    try std.testing.expectError(error.NameTooLong, dir.realPath(io, &short));
+}
+
+test "io: realPathFile walks each component before applying dot-dot" {
+    var world = try World.init(std.testing.allocator, .{ .seed = 1 });
+    defer world.deinit();
+    const sim = try world.simulate(.{});
+    const io = sim.env.io();
+    const cwd = Io.Dir.cwd();
+    try cwd.createDirPath(io, "a/b");
+    const dir = try cwd.openDir(io, "a", .{});
+    defer dir.close(io);
+    (try dir.createFile(io, "file", .{})).close(io);
+    var buf: [32]u8 = undefined;
+
+    for ([_][]const u8{ "./file", "b//../file", "/../../a/./file" }) |path| {
+        try std.testing.expectEqualStrings("/a/file", buf[0..try dir.realPathFile(io, path, &buf)]);
+    }
+    try std.testing.expectEqualStrings("/a/b", buf[0..try dir.realPathFile(io, "b///", &buf)]);
+    try std.testing.expectEqualStrings("/", buf[0..try dir.realPathFile(io, "//", &buf)]);
+    try std.testing.expectEqualStrings("/", buf[0..try dir.realPathFile(io, "../../..", &buf)]);
+    try std.testing.expectEqualStrings("/a", buf[0..try dir.realPathFile(io, "b/..", buf[0..2])]);
+    try std.testing.expectError(error.FileNotFound, dir.realPathFile(io, "", &buf));
+    try std.testing.expectError(error.FileNotFound, dir.realPathFile(io, "missing/../file", &buf));
+    for ([_][]const u8{ "file/child", "file/../file", "file/.", "file/" }) |path| {
+        try std.testing.expectError(error.NotDir, dir.realPathFile(io, path, &buf));
+    }
+
+    const removed = try dir.openDir(io, "b", .{});
+    defer removed.close(io);
+    try dir.deleteDir(io, "b");
+    try std.testing.expectError(error.FileNotFound, removed.realPathFile(io, "", &buf));
+    try std.testing.expectError(error.FileNotFound, removed.realPathFile(io, "..", &buf));
+    try std.testing.expectEqualStrings("/a/file", buf[0..try removed.realPathFile(io, "/a/file", &buf)]);
+}
+
+test "io: realPath on unlinked and replaced file handles reports FileNotFound" {
+    var world = try World.init(std.testing.allocator, .{ .seed = 1 });
+    defer world.deinit();
+    const sim = try world.simulate(.{});
+    const io = sim.env.io();
+    const cwd = Io.Dir.cwd();
+    const source = try cwd.createFile(io, "source", .{});
+    defer source.close(io);
+    const dest = try cwd.createFile(io, "dest", .{});
+    defer dest.close(io);
+    var buf: [16]u8 = undefined;
+
+    try cwd.rename("source", cwd, "dest", io);
+    try std.testing.expectError(error.FileNotFound, dest.realPath(io, &buf));
+    try std.testing.expectEqualStrings("/dest", buf[0..try source.realPath(io, &buf)]);
+    try cwd.deleteFile(io, "dest");
+    (try cwd.createFile(io, "dest", .{})).close(io);
+    try std.testing.expectError(error.FileNotFound, source.realPath(io, &buf));
+}
+
+test "io: realPathFile preserves directory and file lookup failures" {
+    // Budget zero crashes the directory lookup. Budget one lets it miss the
+    // regular file, then crashes the file lookup itself.
+    for (0..2) |budget| {
+        var world = try World.init(std.testing.allocator, .{ .seed = 1 });
+        defer world.deinit();
+        const sim = try world.simulate(.{});
+        const io = sim.env.io();
+        const cwd = Io.Dir.cwd();
+        try sim.env.disk.write(.{ .path = "file", .offset = 0, .bytes = "" });
+        try sim.control.disk.crashAfterOps(budget);
+        var buf: [16]u8 = undefined;
+        try std.testing.expectError(error.InputOutput, cwd.realPathFile(io, "file", &buf));
+    }
+}
+
+test "io: realPathFile preserves an allocation failure from the disk" {
+    const Failure = struct {
+        fn statDir(_: *anyopaque, _: disk_module.Disk.StatDir) disk_module.DiskError!disk_module.Disk.StatDirResult {
+            return error.OutOfMemory;
+        }
+    };
+    var world = try World.init(std.testing.allocator, .{ .seed = 1 });
+    defer world.deinit();
+    var backend = testIo(&world);
+    defer backend.deinit();
+    var vtable = backend.disk.vtable.*;
+    vtable.stat_dir = Failure.statDir;
+    backend.disk.vtable = &vtable;
+    var buf: [16]u8 = undefined;
+    try std.testing.expectError(error.SystemResources, Io.Dir.cwd().realPathFile(backend.io(), ".", &buf));
+}
+
 test "io: file and directory permissions can be set and survive sync and crash" {
+    if (!posix_modes) return error.SkipZigTest;
     var world = try World.init(std.testing.allocator, .{ .seed = 0x9E2, .tick_ns = 10 });
     defer world.deinit();
     const sim = try world.simulate(.{});
@@ -6824,6 +6942,7 @@ test "io: file and directory permissions can be set and survive sync and crash" 
 }
 
 test "io: createDirPath applies permissions to every directory it creates" {
+    if (!posix_modes) return error.SkipZigTest;
     var world = try World.init(std.testing.allocator, .{ .seed = 0x9E3, .tick_ns = 10 });
     defer world.deinit();
     const sim = try world.simulate(.{});
@@ -6856,6 +6975,7 @@ test "io: times set on an empty unsynced file stick" {
 }
 
 test "io: a handle to a removed directory does not reach its replacement" {
+    if (!posix_modes) return error.SkipZigTest;
     var world = try World.init(std.testing.allocator, .{ .seed = 0xD1, .tick_ns = 10 });
     defer world.deinit();
     const sim = try world.simulate(.{});
