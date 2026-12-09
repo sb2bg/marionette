@@ -178,7 +178,10 @@ pub const ProcessSupervisor = struct {
         for (self.lifecycles, 0..) |maybe_lifecycle, index| {
             const lifecycle = maybe_lifecycle orelse continue;
             if (!lifecycle.cleanup_at_run_end or self.states[index] == .killed) continue;
-            self.killProcess(@intCast(index)) catch |err| switch (err) {
+            // Teardown, not a fault: `run_end` keeps it out of fault coverage.
+            const node: network_module.NodeId = @intCast(index);
+            self.io_runtime.kill(node) catch unreachable;
+            self.noteKilled(node, "run_end") catch |err| switch (err) {
                 error.InvalidNode => unreachable,
                 else => |failure| return failure,
             };

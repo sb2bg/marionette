@@ -132,6 +132,10 @@ decisions and operations. The final API freeze follows 0.11.
   hand-compared traces; the runner's exact second execution proves replay, and
   failures leave capsules. The Ochi harness is unchanged until it builds on
   Zig 0.17 again.
+- The runner's teardown of managed processes after the scenario records
+  `process.kill reason=run_end` instead of `reason=manual`, and fault
+  coverage no longer counts it as a process fault. The `0.10.0` fixtures
+  classify the change.
 
 - `Dir.realPath`, `Dir.realPathFile`, and `File.realPath` now work in
   simulation. They return absolute paths under the logical root `/`, which is

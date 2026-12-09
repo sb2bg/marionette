@@ -72,5 +72,5 @@ event=69 network.lossiness drop_rate=0/1
 event=70 network.clog_faults path_clog_rate=0/1 path_clog_duration_ns=0
 event=71 network.partition_dynamics partition_rate=0/1 unpartition_rate=0/1 partition_stability_min_ns=0 unpartition_stability_min_ns=0
 event=72 network.liveness_restore core_count=2 restored_links=0 cleared_clogs=0 revived_nodes=0
-event=73 process.kill node=0 reason=manual
-event=74 process.kill node=1 reason=manual
+event=73 process.kill node=0 reason=run_end
+event=74 process.kill node=1 reason=run_end

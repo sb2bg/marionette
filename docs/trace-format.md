@@ -164,7 +164,11 @@ Rules:
   framed bytes and `io.net.delivery_error` when a delivery-time topology fault
   is translated into a stream error.
 - Logical process lifecycle records use `process.kill node=<u64> reason=<literal>`
-  and `process.restart node=<u64>`.
+  and `process.restart node=<u64>`. Reasons are `manual` (the harness killed
+  it), `restart` (the kill before a harness restart), `auto_crash` (process
+  dynamics), `disk_crash` (part of a machine crash), and `run_end` (the
+  runner's teardown of managed processes after the scenario). Fault coverage
+  does not count `disk_crash` or `run_end`.
 - Simulated disks begin with
   `disk.model contract=portable_v2 version=4 sector_size=<u64> torn_write=sector_prefix reorder=crash_global_reverse lifecycle=identity_pending`.
   A disk crash publishes all fault choices, per-metadata then per-data

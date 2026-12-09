@@ -4,7 +4,7 @@
 //! `portable_v2` revision 2. `fixtures/0.8.3-revision3` preserves those
 //! scenarios under the corrected crash ordering. `fixtures/0.10.0` uses
 //! disk revision 4 and trace format version 5, whose decision events name
-//! their choice site. Each change between consecutive sets is classified below.
+//! their choice site and whose run-end teardown kills say `reason=run_end`. Each change between consecutive sets is classified below.
 const std = @import("std");
 const mar = @import("marionette");
 const examples = @import("examples");
@@ -176,8 +176,9 @@ test "0.8.3 compatibility: a portable_v1 capsule is rejected, not reinterpreted"
     );
 }
 
-/// These scenarios do not inject read faults. Reversing the model identity
-/// and trace-format changes must reproduce the released bytes exactly.
+/// These scenarios do not inject read faults. Reversing the model identity,
+/// trace-format, and teardown-kill reason changes must reproduce the released
+/// bytes exactly.
 fn expectClassified010Changes(comptime file: []const u8) !void {
     const allocator = std.testing.allocator;
     const old = @embedFile("fixtures/0.8.3-revision3/" ++ file);
@@ -186,7 +187,10 @@ fn expectClassified010Changes(comptime file: []const u8) !void {
     defer allocator.free(model);
     const compact = try std.mem.replaceOwned(u8, allocator, model, "\"disk_version\":4", "\"disk_version\":3");
     defer allocator.free(compact);
-    const new = try std.mem.replaceOwned(u8, allocator, compact, "\"disk_version\": 4", "\"disk_version\": 3");
+    const pretty = try std.mem.replaceOwned(u8, allocator, compact, "\"disk_version\": 4", "\"disk_version\": 3");
+    defer allocator.free(pretty);
+    // The runner's teardown kills were recorded as manual kills.
+    const new = try std.mem.replaceOwned(u8, allocator, pretty, "reason=run_end", "reason=manual");
     defer allocator.free(new);
     var stripped: std.ArrayList(u8) = .empty;
     defer stripped.deinit(allocator);
@@ -219,7 +223,7 @@ fn expectClassified010Changes(comptime file: []const u8) !void {
     if (std.mem.indexOf(u8, old, "world.random_") != null) try std.testing.expect(sites > 0);
 }
 
-test "0.10 compatibility: fixtures change only the trace layout and disk revision" {
+test "0.10 compatibility: fixtures change only the trace layout, disk revision, and teardown kills" {
     inline for (.{ "process", "reduced" }) |name| {
         inline for (.{ "-trace.txt", "-replay.json", "-manifest.json" }) |suffix| {
             try expectClassified010Changes(name ++ suffix);
