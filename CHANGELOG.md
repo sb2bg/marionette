@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.10.0 - Unreleased
+## v0.10.0 - 2026-12-09
 
 Harness and diagnostics: the common workflow, settled with the pinned
 validations as its acceptance test, and failures that explain their
