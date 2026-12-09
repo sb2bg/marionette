@@ -1,0 +1,331 @@
+//! Simulated child processes.
+//!
+//! A program is a Zig function registered by name. `std.process.spawn` looks
+//! up `argv[0]`, or its basename, and runs the program as a task on the
+//! spawning node. Its stdio are simulated pipes. A signal ends the program by
+//! canceling its task, so a program must return once an `Io` call fails with
+//! `error.Canceled`.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const Io = std.Io;
+
+const pipe_module = @import("pipe.zig");
+
+/// Whether the host's `std.process.Child` can describe a simulated child.
+pub const supported = switch (builtin.os.tag) {
+    .windows, .wasi => false,
+    else => true,
+};
+
+const Pid = if (supported) std.process.Child.Id else i32;
+const Sig = @FieldType(std.process.Child.Term, "signal");
+
+pub const Program = struct {
+    /// The name that `argv[0]`, or its basename, must match.
+    name: []const u8,
+    /// Runs the program and returns its exit code.
+    main: *const fn (context: *Context) u8,
+    /// Whether `Signal.term` ends the program. Other signals always do.
+    ends_on_term: bool = true,
+
+    pub const Context = struct {
+        io: Io,
+        pid: Pid,
+        argv: []const []const u8,
+        /// Null when the child runs in the spawning process's directory.
+        cwd: ?[]const u8,
+        /// The environment map passed to spawn, or null when spawn received
+        /// none.
+        environ: ?*const std.process.Environ.Map,
+        /// The program may close these. Marionette closes the rest when the
+        /// program ends.
+        stdin: Io.File,
+        stdout: Io.File,
+        stderr: Io.File,
+    };
+};
+
+pub const Signal = enum {
+    hup,
+    int,
+    term,
+    kill,
+
+    pub fn sig(self: Signal) Sig {
+        return switch (self) {
+            .hup => .HUP,
+            .int => .INT,
+            .term => .TERM,
+            .kill => .KILL,
+        };
+    }
+};
+
+pub const SignalTarget = union(enum) {
+    process: Pid,
+    group: Pid,
+};
+
+pub const Child = struct {
+    arena: std.heap.ArenaAllocator,
+    program: *const Program,
+    pid: Pid,
+    pgid: Pid,
+    context: Program.Context,
+    future: Io.Future(u8),
+    task_id: u64,
+    signal: ?Signal = null,
+    exited: bool = false,
+
+    fn deinit(self: *Child, allocator: std.mem.Allocator) void {
+        self.arena.deinit();
+        allocator.destroy(self);
+    }
+};
+
+/// The process group of tasks that are not simulated children.
+const root_group: Pid = 1;
+
+pub fn Ops(comptime Backend: type) type {
+    return struct {
+        const pipe_ops = pipe_module.Ops(Backend);
+
+        fn backendFromUserdata(userdata: ?*anyopaque) *Backend {
+            return @ptrCast(@alignCast(userdata.?));
+        }
+
+        fn findProgram(backend: *Backend, argv0: []const u8) ?*const Program {
+            const base = std.fs.path.basename(argv0);
+            for (backend.programs) |*program| {
+                if (std.mem.eql(u8, program.name, argv0)) return program;
+            }
+            for (backend.programs) |*program| {
+                if (std.mem.eql(u8, program.name, base)) return program;
+            }
+            return null;
+        }
+
+        fn findChild(backend: *Backend, pid: Pid) ?usize {
+            for (backend.children.items, 0..) |child, index| {
+                if (child.pid == pid) return index;
+            }
+            return null;
+        }
+
+        /// Whether a child with `pid` has not been waited for yet.
+        pub fn isUnreaped(backend: *Backend, pid: i64) bool {
+            return findChild(backend, @intCast(pid)) != null;
+        }
+
+        /// The process group of the calling task: its program's group, or
+        /// the root group outside of a program.
+        fn callerGroup(backend: *Backend) Pid {
+            const runtime = backend.task_runtime orelse return root_group;
+            const task_id = runtime.currentTaskId() orelse return root_group;
+            for (backend.children.items) |child| {
+                if (child.task_id == task_id and child.signal == null) return child.pgid;
+            }
+            return root_group;
+        }
+
+        const Stdio = struct {
+            parent: ?Io.File = null,
+            child: Io.File,
+        };
+
+        fn makeStdio(
+            backend: *Backend,
+            owner: pipe_module.Owner,
+            side: pipe_module.Side,
+            stdio: std.process.SpawnOptions.StdIo,
+        ) std.process.SpawnError!Stdio {
+            const child_reads = side == .read;
+            switch (stdio) {
+                .pipe => {
+                    const ends = pipe_ops.create(backend, owner, .reader, true, true) catch return error.SystemResources;
+                    return if (child_reads)
+                        .{ .parent = ends.write.?, .child = ends.read.? }
+                    else
+                        .{ .parent = ends.read.?, .child = ends.write.? };
+                },
+                .ignore, .inherit, .close => {
+                    if (child_reads) {
+                        const ends = pipe_ops.create(backend, owner, .reader, true, false) catch return error.SystemResources;
+                        return .{ .child = ends.read.? };
+                    }
+                    const sink: pipe_module.Sink = if (stdio == .inherit) .inherited else .discard;
+                    const ends = pipe_ops.create(backend, owner, sink, false, true) catch return error.SystemResources;
+                    return .{ .child = ends.write.? };
+                },
+                .file => return error.OperationUnsupported,
+            }
+        }
+
+        fn closeFiles(backend: *Backend, files: []const ?Io.File) void {
+            for (files) |file| if (file) |pipe_end| pipe_ops.closeHandle(backend, pipe_end.handle);
+        }
+
+        pub fn spawn(userdata: ?*anyopaque, options: std.process.SpawnOptions) std.process.SpawnError!std.process.Child {
+            const backend = backendFromUserdata(userdata);
+            if (!backend.processIsAlive()) return error.OperationUnsupported;
+            if (options.argv.len == 0) return error.InvalidExe;
+            if (options.exe == .file or options.start_suspended or
+                options.inherit_files.len > 0 or options.inherit_dirs.len > 0)
+                return error.OperationUnsupported;
+            const name = switch (options.exe) {
+                .explicit => |explicit| explicit.path,
+                .detect, .search, .path, .file => options.argv[0],
+            };
+            const program = findProgram(backend, name) orelse return error.FileNotFound;
+            const pid = backend.next_pid;
+            const pgid = if (options.pgid) |requested| if (requested == 0) pid else requested else callerGroup(backend);
+
+            const child = backend.allocator.create(Child) catch return error.SystemResources;
+            child.* = .{
+                .arena = .init(backend.allocator),
+                .program = program,
+                .pid = pid,
+                .pgid = pgid,
+                .context = undefined,
+                .future = undefined,
+                .task_id = undefined,
+            };
+            errdefer child.deinit(backend.allocator);
+            const arena = child.arena.allocator();
+            const argv = arena.alloc([]const u8, options.argv.len) catch return error.SystemResources;
+            for (argv, options.argv) |*copy, arg| copy.* = arena.dupe(u8, arg) catch return error.SystemResources;
+            const cwd: ?[]const u8 = switch (options.cwd) {
+                .inherit => null,
+                .path => |path| arena.dupe(u8, path) catch return error.SystemResources,
+                .dir => |dir| arena.dupe(u8, backend.directoryPath(dir) orelse return error.NotDir) catch
+                    return error.SystemResources,
+            };
+            const environ: ?*const std.process.Environ.Map = if (options.environ_map) |map| environ: {
+                const copy = arena.create(std.process.Environ.Map) catch return error.SystemResources;
+                copy.* = map.clone(arena) catch return error.SystemResources;
+                break :environ copy;
+            } else null;
+
+            const owner: pipe_module.Owner = .{ .pid = pid, .program = program.name };
+            const stdin = try makeStdio(backend, owner, .read, options.stdin);
+            errdefer closeFiles(backend, &.{ stdin.parent, stdin.child });
+            const stdout = try makeStdio(backend, owner, .write, options.stdout);
+            errdefer closeFiles(backend, &.{ stdout.parent, stdout.child });
+            const stderr = try makeStdio(backend, owner, .write, options.stderr);
+            errdefer closeFiles(backend, &.{ stderr.parent, stderr.child });
+
+            child.context = .{
+                .io = backend.io(),
+                .pid = pid,
+                .argv = argv,
+                .cwd = cwd,
+                .environ = environ,
+                .stdin = stdin.child,
+                .stdout = stdout.child,
+                .stderr = stderr.child,
+            };
+            backend.children.ensureUnusedCapacity(backend.allocator, 1) catch return error.SystemResources;
+            child.future = backend.io().concurrent(run, .{ backend, child }) catch return error.SystemResources;
+            child.task_id = backend.futureTaskId(child.future.any_future.?);
+            backend.children.appendAssumeCapacity(child);
+            backend.next_pid += 1;
+            backend.world.record("io.process.spawn pid={} pgid={} program={s}", .{ pid, pgid, program.name }) catch {};
+            return .{
+                .id = pid,
+                .thread_handle = {},
+                .stdin = stdin.parent,
+                .stdout = stdout.parent,
+                .stderr = stderr.parent,
+                .request_resource_usage_statistics = false,
+            };
+        }
+
+        fn run(backend: *Backend, child: *Child) u8 {
+            const code = child.program.main(&child.context);
+            child.exited = true;
+            closeChildStdio(backend, child);
+            return code;
+        }
+
+        fn closeChildStdio(backend: *Backend, child: *Child) void {
+            closeFiles(backend, &.{ child.context.stdin, child.context.stdout, child.context.stderr });
+        }
+
+        fn deliver(backend: *Backend, child: *Child, which: Signal) void {
+            if (child.exited or child.signal != null) return;
+            if (which == .term and !child.program.ends_on_term) return;
+            child.signal = which;
+            closeChildStdio(backend, child);
+            backend.requestFutureCancel(child.future.any_future.?);
+        }
+
+        /// Sends `signal` to the child with the target's process ID, or to
+        /// each child in the target's group. Returns the number of children
+        /// that the target matched.
+        pub fn signal(backend: *Backend, target: SignalTarget, which: Signal) usize {
+            var matched: usize = 0;
+            for (backend.children.items) |child| {
+                const hit = switch (target) {
+                    .process => |pid| child.pid == pid,
+                    .group => |pgid| child.pgid == pgid,
+                };
+                if (!hit) continue;
+                matched += 1;
+                deliver(backend, child, which);
+            }
+            return matched;
+        }
+
+        fn reap(backend: *Backend, index: usize, std_child: *std.process.Child) std.process.Child.Term {
+            const child = backend.children.orderedRemove(index);
+            const code = child.future.await(backend.io());
+            const term: std.process.Child.Term = if (child.signal) |sig|
+                .{ .signal = sig.sig() }
+            else
+                .{ .exited = code };
+            backend.world.record("io.process.exit pid={} term={s}", .{ child.pid, @tagName(term) }) catch {};
+            child.deinit(backend.allocator);
+            release(backend, std_child);
+            return term;
+        }
+
+        /// Closes the parent's stdio and clears the child's ID, as std does
+        /// once a child has been waited for.
+        fn release(backend: *Backend, std_child: *std.process.Child) void {
+            closeFiles(backend, &.{ std_child.stdin, std_child.stdout, std_child.stderr });
+            std_child.stdin = null;
+            std_child.stdout = null;
+            std_child.stderr = null;
+            std_child.id = null;
+        }
+
+        /// Reports `.unknown` for a child that a node kill discarded.
+        pub fn wait(userdata: ?*anyopaque, std_child: *std.process.Child) std.process.Child.WaitError!std.process.Child.Term {
+            const backend = backendFromUserdata(userdata);
+            const pid = std_child.id.?;
+            if (findChild(backend, pid)) |index| {
+                try backend.waitFutureDone(backend.children.items[index].future.any_future.?, true);
+                if (findChild(backend, pid)) |done| return reap(backend, done, std_child);
+            }
+            release(backend, std_child);
+            return .{ .unknown = 0 };
+        }
+
+        /// Sends `Signal.term` and waits for the child to end, as `std.process.Child.kill` does.
+        pub fn kill(userdata: ?*anyopaque, std_child: *std.process.Child) void {
+            const backend = backendFromUserdata(userdata);
+            const pid = std_child.id.?;
+            const index = findChild(backend, pid) orelse return release(backend, std_child);
+            deliver(backend, backend.children.items[index], .term);
+            backend.waitFutureDone(backend.children.items[index].future.any_future.?, false) catch unreachable;
+            _ = reap(backend, findChild(backend, pid).?, std_child);
+        }
+
+        /// Frees every child after its node's tasks were killed.
+        pub fn discardChildren(backend: *Backend) void {
+            for (backend.children.items) |child| child.deinit(backend.allocator);
+            backend.children.clearRetainingCapacity();
+        }
+    };
+}

@@ -64,3 +64,7 @@ test {
     _ = @import("diagnostics_010.zig");
     _ = @import("release_review_010.zig");
 }
+
+test {
+    if (@import("marionette").process.supported) _ = @import("processes.zig");
+}

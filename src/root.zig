@@ -540,6 +540,14 @@ pub const process = struct {
     pub const DynamicsOptions = env_module.ProcessDynamicsOptions;
     pub const Lifecycle = @import("world.zig").ProcessLifecycle;
     pub const Managed = @import("world.zig").ManagedProcess;
+    /// A Zig function that `std.process.spawn` runs as a simulated child.
+    pub const Program = io_module.Program;
+    /// A signal that `Sim.signal` sends to simulated children.
+    pub const Signal = io_module.Signal;
+    /// The simulated children that `Sim.signal` selects.
+    pub const SignalTarget = io_module.SignalTarget;
+    /// Whether simulated child processes are available on this host.
+    pub const supported = io_module.process_supported;
 };
 
 /// Allocation faults.

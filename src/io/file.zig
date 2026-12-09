@@ -9,6 +9,8 @@ const posix_modes = @hasDecl(Io.File.Permissions, "fromMode");
 
 pub fn Ops(comptime Backend: type) type {
     return struct {
+        const pipe_ops = @import("pipe.zig").Ops(Backend);
+
         fn backendFromUserdata(userdata: ?*anyopaque) *Backend {
             return @ptrCast(@alignCast(userdata.?));
         }
@@ -685,6 +687,17 @@ pub fn Ops(comptime Backend: type) type {
 
         pub fn simFileStat(userdata: ?*anyopaque, file: Io.File) Io.File.StatError!Io.File.Stat {
             const backend = backendFromUserdata(userdata);
+            if (backend.pipeEnd(file.handle) != null) return .{
+                .inode = @intCast(file.handle),
+                .nlink = 1,
+                .size = 0,
+                .permissions = .default_file,
+                .kind = .named_pipe,
+                .atime = null,
+                .mtime = .zero,
+                .ctime = .zero,
+                .block_size = 1,
+            };
             const state = backend.file(file.handle) orelse return error.AccessDenied;
             if (state.closed) return error.AccessDenied;
             return switch (state.target) {
@@ -719,6 +732,7 @@ pub fn Ops(comptime Backend: type) type {
 
         pub fn simFileLength(userdata: ?*anyopaque, file: Io.File) Io.File.LengthError!u64 {
             const backend = backendFromUserdata(userdata);
+            if (backend.pipeEnd(file.handle) != null) return error.Streaming;
             const state = backend.file(file.handle) orelse return error.AccessDenied;
             if (state.closed) return error.AccessDenied;
             return switch (state.target) {
@@ -730,7 +744,11 @@ pub fn Ops(comptime Backend: type) type {
         pub fn simFileClose(userdata: ?*anyopaque, files: []const Io.File) void {
             const backend = backendFromUserdata(userdata);
             for (files) |file| {
-                backend.retireFileHandle(file.handle);
+                if (backend.pipeEnd(file.handle) != null) {
+                    pipe_ops.closeHandle(backend, file.handle);
+                } else {
+                    backend.retireFileHandle(file.handle);
+                }
             }
         }
 
@@ -741,6 +759,7 @@ pub fn Ops(comptime Backend: type) type {
             offset: u64,
         ) Io.File.ReadPositionalError!usize {
             const backend = backendFromUserdata(userdata);
+            if (backend.pipeEnd(file.handle) != null) return error.Unseekable;
             const state = backend.file(file.handle) orelse return error.NotOpenForReading;
             if (state.closed or !state.read) return error.NotOpenForReading;
             if (Backend.fileDirectoryPath(state) != null) return error.IsDir;
@@ -779,6 +798,7 @@ pub fn Ops(comptime Backend: type) type {
             offset: u64,
         ) Io.File.WritePositionalError!usize {
             const backend = backendFromUserdata(userdata);
+            if (backend.pipeEnd(file.handle) != null) return error.Unseekable;
             const state = backend.file(file.handle) orelse return error.NotOpenForWriting;
             if (state.closed or !state.write) return error.NotOpenForWriting;
             if (Backend.fileDirectoryPath(state) != null) return error.NotOpenForWriting;
@@ -824,6 +844,7 @@ pub fn Ops(comptime Backend: type) type {
             data: []const []u8,
         ) (Io.Operation.FileReadStreaming.Error || Io.Cancelable)!usize {
             const backend = backendFromUserdata(userdata);
+            if (backend.pipeEnd(file.handle) != null) return pipe_ops.read(backend, file.handle, data);
             const state = backend.file(file.handle) orelse return error.NotOpenForReading;
             if (state.closed or !state.read) return error.NotOpenForReading;
             if (Backend.fileDirectoryPath(state) != null) return error.IsDir;
@@ -868,6 +889,7 @@ pub fn Ops(comptime Backend: type) type {
             splat: usize,
         ) (Io.Operation.FileWriteStreaming.Error || Io.Cancelable)!usize {
             const backend = backendFromUserdata(userdata);
+            if (backend.pipeEnd(file.handle) != null) return pipe_ops.write(backend, file.handle, header, data, splat);
             const state = backend.file(file.handle) orelse return error.NotOpenForWriting;
             if (state.closed or !state.write) return error.NotOpenForWriting;
             if (Backend.fileDirectoryPath(state) != null) return error.NotOpenForWriting;
@@ -910,6 +932,7 @@ pub fn Ops(comptime Backend: type) type {
 
         pub fn simFileSeekBy(userdata: ?*anyopaque, file: Io.File, relative_offset: i64) Io.File.SeekError!void {
             const backend = backendFromUserdata(userdata);
+            if (backend.pipeEnd(file.handle) != null) return error.Unseekable;
             const state = backend.file(file.handle) orelse return error.AccessDenied;
             if (state.closed) return error.AccessDenied;
             if (Backend.fileDirectoryPath(state) != null) return error.Unseekable;
@@ -944,6 +967,7 @@ pub fn Ops(comptime Backend: type) type {
 
         pub fn simFileSeekTo(userdata: ?*anyopaque, file: Io.File, absolute_offset: u64) Io.File.SeekError!void {
             const backend = backendFromUserdata(userdata);
+            if (backend.pipeEnd(file.handle) != null) return error.Unseekable;
             const state = backend.file(file.handle) orelse return error.AccessDenied;
             if (state.closed) return error.AccessDenied;
             if (Backend.fileDirectoryPath(state) != null) return error.Unseekable;

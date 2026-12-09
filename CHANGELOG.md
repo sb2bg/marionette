@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Simulated child processes.** `std.process.spawn`, `Child.wait`, and
+  `Child.kill` run Zig functions registered with `Sim.installPrograms` as
+  child processes, with simulated pipes for stdio. `Sim.signal` signals a
+  child or a process group. See [Child Processes](docs/api.md#child-processes).
+
 ## v0.10.0 - 2026-12-09
 
 Harness and diagnostics: the common workflow, settled with the pinned

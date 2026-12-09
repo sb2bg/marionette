@@ -474,6 +474,31 @@ pub const World = struct {
             try self.processSupervisor().finishManagedProcesses();
         }
 
+        /// Makes `programs` available to `std.process.spawn` on every node.
+        /// `programs` must outlive the simulation.
+        pub fn installPrograms(self: Simulation, programs: []const io_module.Program) void {
+            for (self.ioRuntime().backends) |*backend| backend.programs = programs;
+        }
+
+        /// Sends `signal` to the simulated children on `node` that `target`
+        /// selects. Fails with `error.ProcessNotFound` when it selects none.
+        pub fn signal(
+            self: Simulation,
+            node: network_module.NodeId,
+            target: io_module.SignalTarget,
+            which: io_module.Signal,
+        ) error{ InvalidNode, ProcessNotFound }!void {
+            const backend = try self.ioRuntime().backendForNode(node);
+            if (backend.signalChildren(target, which) == 0) return error.ProcessNotFound;
+        }
+
+        /// The bytes that simulated children on `node` wrote to inherited
+        /// stdout and stderr.
+        pub fn inheritedOutput(self: Simulation, node: network_module.NodeId) error{InvalidNode}![]const u8 {
+            const backend = try self.ioRuntime().backendForNode(node);
+            return backend.inherited_output.items;
+        }
+
         /// Register lifecycle callbacks for one logical process.
         pub fn registerProcess(self: Simulation, node: network_module.NodeId, lifecycle: ProcessLifecycle) !void {
             try self.processSupervisor().registerProcess(node, lifecycle);
