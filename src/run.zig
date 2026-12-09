@@ -812,9 +812,13 @@ fn runOnceWithSimCase(
         .crash_profile = crashProfileFromOptions(options),
         .app = invokeHarness(sim, init_app, .{sim}) catch |err| {
             try finishManagedProcesses(sim);
+            // The same precedence as a failed scenario: an unmodeled operation
+            // under strict capabilities wins over the error it caused.
+            if (world.unsupported_operation) |operation| return try unsupportedFailure(allocator, options, &world, operation);
             // An initializer that ran out of steps reports the budget, not
             // the error its interrupted wait surfaced.
             if (sim.control.tasks.failure()) |failure| return try schedulerFailureFromWorld(allocator, options, &world, failure);
+            if (world.recordingFailure()) |recording| return try failureFromWorld(allocator, options, .recording_failed, &world, recording, null);
             return try failureFromWorld(
                 allocator,
                 options,

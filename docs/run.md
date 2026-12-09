@@ -254,8 +254,8 @@ naming a `TraceFocus`: `node:<id>` (`node=`, `from=`, `to=`, `owner=`),
 Set `SimulateOptions.strict_capabilities = true` to fail a run as
 `unsupported_operation` when application code touches an operation the
 simulator does not model, even if the application handles the error, so a
-passing run cannot silently depend on an unmodeled fallback. `error_name`
-names the operation. Without it the operation fails as a host without the
+passing run cannot silently depend on an unmodeled fallback. This includes
+the initializer and an error it returns. `error_name` names the operation. Without it the operation fails as a host without the
 feature would and the trace records `io.unmodeled`, which keeps intentional
 feature-absence tests possible. A passed or failed
 report owns the first execution's decision tape; a replay divergence also owns

@@ -60,8 +60,9 @@ decisions and operations. The final API freeze follows 0.11.
 - **Strict capability mode.** `SimulateOptions.strict_capabilities` fails a
   run as the new `unsupported_operation` kind when code touches an operation
   the simulator does not model (symbolic and hard links,
-  ownership, memory maps, datagram and Unix-domain sockets), even if the
-  application handles its error. Without it the operation fails as a host
+  ownership, memory maps, datagram and Unix-domain sockets, including a
+  datagram `connect`), even if the application handles its error, and even
+  when the initializer returns the error the operation caused. Without it the operation fails as a host
   without the feature would and records `io.unmodeled`.
 - **Breaking:** `Endpoint.receive`, deprecated in 0.9, is removed; use `poll`
   or `awaitDelivery`.

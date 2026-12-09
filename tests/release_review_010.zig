@@ -1,5 +1,5 @@
-//! 0.10 release review: concurrent file writes that must not lose data,
-//! replay exit codes, and cleanup kills kept out of fault coverage.
+//! 0.10 release review regressions: concurrent file writes that must not
+//! lose data, and strict capability gaps.
 const std = @import("std");
 const mar = @import("marionette");
 const Io = std.Io;
@@ -79,4 +79,51 @@ test "release review: a seek waits for a streaming write in progress" {
     try std.testing.expectEqual(@as(u64, 4), try file.length(io));
     _ = try file.readPositionalAll(io, &bytes, 0);
     try std.testing.expectEqualSlices(u8, "ZAAA", &bytes);
+}
+
+const DatagramConnect = struct {
+    fn init(_: mar.Sim) @This() {
+        return .{};
+    }
+
+    fn scenario(case: *mar.SimCase(@This())) !void {
+        const io = case.env().io();
+        const address = Io.net.IpAddress.parseIp4("127.0.0.1", 9000) catch unreachable;
+        // Code that tries a connected UDP socket and falls back.
+        if (address.connect(io, .{ .mode = .dgram })) |stream| stream.close(io) else |_| {}
+    }
+};
+
+test "release review: strict capabilities catch a datagram connect" {
+    var report = try mar.runSimCase(.{
+        .allocator = std.testing.allocator,
+        .simulate = mar.World.SimulateOptions{ .strict_capabilities = true },
+        .init = DatagramConnect.init,
+        .scenario = DatagramConnect.scenario,
+    });
+    defer report.deinit();
+    try std.testing.expectEqual(mar.RunFailureKind.unsupported_operation, report.failed.kind);
+    try std.testing.expectEqualStrings("net_connect_datagram", report.failed.error_name.?);
+}
+
+const UnmodeledInit = struct {
+    fn init(sim: mar.Sim) !@This() {
+        // The initializer returns the error the unmodeled operation caused.
+        try Io.Dir.cwd().symLink(sim.env.io(), "target", "link", .{});
+        return .{};
+    }
+
+    fn scenario(_: *mar.SimCase(@This())) !void {}
+};
+
+test "release review: strict capabilities catch an initializer that fails on an unmodeled operation" {
+    var report = try mar.runSimCase(.{
+        .allocator = std.testing.allocator,
+        .simulate = mar.World.SimulateOptions{ .strict_capabilities = true },
+        .init = UnmodeledInit.init,
+        .scenario = UnmodeledInit.scenario,
+    });
+    defer report.deinit();
+    try std.testing.expectEqual(mar.RunFailureKind.unsupported_operation, report.failed.kind);
+    try std.testing.expectEqualStrings("sym_link", report.failed.error_name.?);
 }
