@@ -99,7 +99,10 @@ consumer's Git revision. A small executable around `mar.cli.run(H, ...)` gives
 `rerun <seed>`, `replay <capsule.json>`, and `reduce <capsule.json>` commands.
 `rerun` uses the harness's own simulation options; a harness with an `Input`
 type also takes `--input <json>`, the run's `harness.input` attribute.
-`replay` and `reduce` read the input from the capsule.
+`replay` and `reduce` read the input from the capsule. `rerun` exits 1 when
+the run fails. `replay` exits 0 when the capsule's recorded result reproduces,
+including a recorded failure, and 1 when it does not: a run that now passes,
+fails differently, or diverges. Usage and input errors exit 2.
 
 The runner owns world and application cleanup. If the app type defines
 `deinit`, it runs before each world is destroyed and remains part of replay

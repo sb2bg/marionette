@@ -296,6 +296,37 @@ test "harness: the cli reruns, replays, and reduces without code changes" {
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "marionette.reduce attempts=") != null);
 }
 
+// The same scenario without its check: a capsule of a check failure replays
+// as a pass, so it no longer reproduces.
+const UncheckedCounter = mar.Harness(.{
+    .init = Counter.init,
+    .scenario = Counter.scenario,
+    .name = "counter",
+});
+
+test "harness: cli replay fails when the capsule's result does not reproduce" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var seed: u64 = 0;
+    var report = while (true) : (seed += 1) {
+        var candidate = try CounterHarness.run(std.testing.allocator, .{ .seed = seed });
+        if (candidate == .failed) break candidate;
+        candidate.deinit();
+    };
+    defer report.deinit();
+    const identity = mar.repro.identity(repro_options, "counter");
+    const bytes = try mar.ReplayCapsule.encode(std.testing.allocator, &report, identity);
+    defer std.testing.allocator.free(bytes);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "replay.json", .data = bytes });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "replay.json", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    try std.testing.expectEqual(@as(u8, 1), try mar.cli.run(UncheckedCounter, std.testing.allocator, std.testing.io, &.{ "replay", path }, identity, &output.writer));
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "first_run_failed") != null);
+}
+
 const CapturedCounter = mar.Harness(.{
     .init = Counter.init,
     .scenario = Counter.scenario,

@@ -121,11 +121,7 @@ pub fn run(
         };
         defer report.deinit();
         try writeReport(out, &report, trace, history);
-        const diverged = switch (report) {
-            .passed => false,
-            .failed => |failure| failure.kind == .replay_diverged or failure.replay_divergence != null,
-        };
-        return if (diverged) 1 else 0;
+        return if (reproduced(&report)) 0 else 1;
     }
     if (std.mem.eql(u8, command, "reduce")) {
         var reduced = H.reduceCapsule(allocator, &capsule, identity, .{ .max_attempts = attempts }) catch |err| {
@@ -142,6 +138,19 @@ pub fn run(
         return 0;
     }
     return usage(out);
+}
+
+/// Whether a replay produced the capsule's recorded result. A recorded
+/// failure that replays the same way reproduces; a run that now passes,
+/// fails differently, or diverges does not.
+fn reproduced(report: *const run_types.RunReport) bool {
+    return switch (report.*) {
+        .passed => true,
+        .failed => |failure| failure.replay_divergence == null and switch (failure.kind) {
+            .replay_diverged, .determinism_mismatch, .first_run_failed, .second_run_failed => false,
+            else => true,
+        },
+    };
 }
 
 fn writeReport(out: *std.Io.Writer, report: *const run_types.RunReport, trace: bool, history: ?diagnosis.Focus) !void {

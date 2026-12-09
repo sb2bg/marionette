@@ -116,6 +116,8 @@ decisions and operations. The final API freeze follows 0.11.
   gives a downstream harness executable `rerun`, `replay`, and `reduce`
   commands over a seed or a retained capsule; `rerun --input <json>` supplies
   a typed harness input, which `replay` and `reduce` read from the capsule.
+  `replay` exits 0 only when the capsule's recorded result reproduces and 1
+  when the run now passes, fails differently, or diverges.
 - **Precise errors.** Network control returns `ControlError` instead of
   `anyerror`.
 - **Toward the stabilization gates.** The [stability ledger](docs/stability.md)
