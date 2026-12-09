@@ -12,6 +12,14 @@ decisions and operations. The final API freeze follows 0.11.
   faults into its internal sector fill. This could fail the write or persist
   a transient read glitch in otherwise untouched bytes. Replay and reduction
   reject capsules recorded with earlier disk revisions.
+- **Concurrent file writes no longer lose data.** Two tasks writing different
+  bytes of one sector could each read the old sector across disk latency and
+  write it back, so one write vanished with no fault injected. Two streaming
+  writes on one handle could start from the same position and overwrite each
+  other. Writes and length changes to a file now run one at a time, as under a
+  kernel's per-inode write lock, and streaming reads, writes, and seeks on a
+  handle run one at a time, as under its file position lock. Reads are not
+  blocked by writes, and uncontended operations trace exactly as before.
 - **A complete replicated-service example.** `examples/replicated_service.zig`
   replicates writes from a primary to two backups over `std.Io.net`, keeps
   durable logs, cuts power, restarts every replica as a managed process, and

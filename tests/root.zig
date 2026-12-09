@@ -62,4 +62,5 @@ test {
 
 test {
     _ = @import("diagnostics_010.zig");
+    _ = @import("release_review_010.zig");
 }

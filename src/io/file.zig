@@ -791,6 +791,16 @@ pub fn Ops(comptime Backend: type) type {
                 error.Canceled => return error.Canceled,
             };
             defer lease.deinit();
+            // A partial-sector write reads, merges, and writes back its
+            // sector across disk latency; a second writer in that window
+            // would lose its bytes.
+            backend.lockFileWriter(lease.path) catch |err| switch (err) {
+                error.OutOfMemory => return error.SystemResources,
+                error.ProcessKilled => return error.NotOpenForWriting,
+                error.Canceled => return error.Canceled,
+            };
+            defer backend.unlockFileWriter(lease.path);
+            if (meta.deleted) return error.NotOpenForWriting;
             var cursor = offset;
             var total: usize = 0;
 
@@ -819,7 +829,17 @@ pub fn Ops(comptime Backend: type) type {
             if (Backend.fileDirectoryPath(state) != null) return error.IsDir;
             if (backend.fileMeta(state).deleted) return error.NotOpenForReading;
 
-            const cursor = state.cursor;
+            const open_id = state.open_id;
+            backend.lockFilePosition(open_id) catch |err| switch (err) {
+                error.OutOfMemory => return error.SystemResources,
+                error.ProcessKilled => return error.NotOpenForReading,
+                error.Canceled => return error.Canceled,
+            };
+            defer backend.unlockFilePosition(open_id);
+            // The handle may have been closed while this waited its turn.
+            const locked_state = backend.file(file.handle) orelse return error.NotOpenForReading;
+            if (locked_state.closed) return error.NotOpenForReading;
+            const cursor = locked_state.cursor;
             const read_len = simFileReadPositional(userdata, file, data, cursor) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
                 error.NotOpenForReading => return error.NotOpenForReading,
@@ -853,7 +873,17 @@ pub fn Ops(comptime Backend: type) type {
             if (Backend.fileDirectoryPath(state) != null) return error.NotOpenForWriting;
             if (backend.fileMeta(state).deleted) return error.NotOpenForWriting;
 
-            const cursor = state.cursor;
+            const open_id = state.open_id;
+            backend.lockFilePosition(open_id) catch |err| switch (err) {
+                error.OutOfMemory => return error.SystemResources,
+                error.ProcessKilled => return error.NotOpenForWriting,
+                error.Canceled => return error.Canceled,
+            };
+            defer backend.unlockFilePosition(open_id);
+            // The handle may have been closed while this waited its turn.
+            const locked_state = backend.file(file.handle) orelse return error.NotOpenForWriting;
+            if (locked_state.closed) return error.NotOpenForWriting;
+            const cursor = locked_state.cursor;
             const write_len = simFileWritePositional(userdata, file, header, data, splat, cursor) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
                 error.NotOpenForWriting => return error.NotOpenForWriting,
@@ -884,7 +914,21 @@ pub fn Ops(comptime Backend: type) type {
             if (state.closed) return error.AccessDenied;
             if (Backend.fileDirectoryPath(state) != null) return error.Unseekable;
             if (backend.fileMeta(state).deleted) return error.AccessDenied;
+            // A seek waits for a streaming operation in progress, so it
+            // applies after that operation's position update.
+            const open_id = state.open_id;
+            backend.lockFilePosition(open_id) catch |err| switch (err) {
+                error.OutOfMemory => return error.Unexpected,
+                error.ProcessKilled => return error.AccessDenied,
+                error.Canceled => return error.Canceled,
+            };
+            defer backend.unlockFilePosition(open_id);
+            const locked = backend.file(file.handle) orelse return error.AccessDenied;
+            if (locked.closed) return error.AccessDenied;
+            try seekBy(locked, relative_offset);
+        }
 
+        fn seekBy(state: *Backend.FileState, relative_offset: i64) error{Unseekable}!void {
             if (relative_offset < 0) {
                 if (relative_offset == std.math.minInt(i64)) return error.Unseekable;
                 const distance: u64 = @intCast(-relative_offset);
@@ -904,7 +948,16 @@ pub fn Ops(comptime Backend: type) type {
             if (state.closed) return error.AccessDenied;
             if (Backend.fileDirectoryPath(state) != null) return error.Unseekable;
             if (backend.fileMeta(state).deleted) return error.AccessDenied;
-            state.cursor = absolute_offset;
+            const open_id = state.open_id;
+            backend.lockFilePosition(open_id) catch |err| switch (err) {
+                error.OutOfMemory => return error.Unexpected,
+                error.ProcessKilled => return error.AccessDenied,
+                error.Canceled => return error.Canceled,
+            };
+            defer backend.unlockFilePosition(open_id);
+            const locked = backend.file(file.handle) orelse return error.AccessDenied;
+            if (locked.closed) return error.AccessDenied;
+            locked.cursor = absolute_offset;
         }
 
         // Operations the model does not provide. Each reports what a host
@@ -1199,6 +1252,13 @@ pub fn Ops(comptime Backend: type) type {
                 error.Canceled => return error.Canceled,
             };
             defer lease.deinit();
+            backend.lockFileWriter(lease.path) catch |err| switch (err) {
+                error.OutOfMemory => return backend.faultEffect("set_length", error.OutOfMemory, errors.mapDiskSetLengthError(error.OutOfMemory)),
+                error.ProcessKilled => return error.AccessDenied,
+                error.Canceled => return error.Canceled,
+            };
+            defer backend.unlockFileWriter(lease.path);
+            if (meta.deleted) return error.AccessDenied;
             const old_len = meta.len;
             backend.disk.setLength(.{ .path = lease.path, .len = new_length }) catch |err| switch (err) {
                 error.FileNotFound => {

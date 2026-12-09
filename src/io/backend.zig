@@ -265,6 +265,8 @@ const PathGate = struct {
     allocator: std.mem.Allocator,
     states: std.ArrayList(*State) = .empty,
     next_key: usize = 1,
+    /// Names each open file description's position lock.
+    next_open_id: u64 = 0,
 
     const key_base = @as(usize, 1) << (@bitSizeOf(usize) - 5);
 
@@ -291,6 +293,9 @@ const PathGate = struct {
         key: usize,
         active: std.ArrayList(Owner) = .empty,
         reservation: ?Owner = null,
+        /// A mutex beside the lease set: one data writer per path, or one
+        /// position user per open file description. Leases do not wait on it.
+        exclusive: ?Owner = null,
         waiters: std.ArrayList(*Waiter) = .empty,
 
         fn deinit(state: *State, allocator: std.mem.Allocator) void {
@@ -396,6 +401,28 @@ const PathGate = struct {
         unreachable;
     }
 
+    fn lockExclusive(gate: *PathGate, backend: *anyopaque, runtime: ?TaskRuntime, name: []const u8) Error!void {
+        const lock_owner = owner(backend, runtime);
+        while (true) {
+            const state = try gate.getOrCreate(name);
+            errdefer gate.removeIfEmpty(state);
+            if (state.exclusive == null) {
+                state.exclusive = lock_owner;
+                return;
+            }
+            try gate.wait(backend, runtime, state);
+        }
+    }
+
+    fn unlockExclusive(gate: *PathGate, runtime: ?TaskRuntime, name: []const u8) void {
+        const state = gate.find(name) orelse unreachable;
+        state.exclusive = null;
+        // Every waiter registers before it blocks. Waking none would record
+        // an empty wake, so an uncontended lock leaves no trace.
+        if (state.waiters.items.len != 0) gate.wake(runtime, state);
+        gate.removeIfEmpty(state);
+    }
+
     fn reserve(gate: *PathGate, backend: *anyopaque, runtime: ?TaskRuntime, first_path: []const u8, second_path: ?[]const u8) Error!void {
         const reservation_owner = owner(backend, runtime);
         var reserved = false;
@@ -463,7 +490,7 @@ const PathGate = struct {
     }
 
     fn removeIfEmpty(gate: *PathGate, state: *State) void {
-        if (state.active.items.len != 0 or state.reservation != null or state.waiters.items.len != 0) return;
+        if (state.active.items.len != 0 or state.reservation != null or state.exclusive != null or state.waiters.items.len != 0) return;
         for (gate.states.items, 0..) |candidate, index| {
             if (candidate != state) continue;
             _ = gate.states.swapRemove(index);
@@ -495,6 +522,12 @@ const PathGate = struct {
                     changed = true;
                 }
             }
+            if (state.exclusive) |exclusive_owner| {
+                if (exclusive_owner.backend == backend and exclusive_owner.task_id != null and !task_control.taskActive(exclusive_owner.task_id.?)) {
+                    state.exclusive = null;
+                    changed = true;
+                }
+            }
             var waiter_index: usize = 0;
             while (waiter_index < state.waiters.items.len) {
                 const waiter = state.waiters.items[waiter_index];
@@ -513,7 +546,7 @@ const PathGate = struct {
                 changed = true;
             }
             if (changed) gate.wake(runtime, state);
-            if (state.active.items.len == 0 and state.reservation == null and state.waiters.items.len == 0) {
+            if (state.active.items.len == 0 and state.reservation == null and state.exclusive == null and state.waiters.items.len == 0) {
                 _ = gate.states.swapRemove(state_index);
                 state.deinit(gate.allocator);
             } else {
@@ -696,6 +729,8 @@ pub const Backend = struct {
         lock: Io.File.Lock = .none,
         cursor: u64 = 0,
         closed: bool = false,
+        /// Names this open file description's position lock.
+        open_id: u64 = 0,
 
         pub const Target = union(enum) {
             file: usize,
@@ -1806,6 +1841,7 @@ pub const Backend = struct {
             .read = read,
             .write = write,
             .lock = lock,
+            .open_id = self.nextOpenId(),
         };
 
         const handle = try self.createHandle(.{ .file = file_state });
@@ -1884,6 +1920,54 @@ pub const Backend = struct {
         self.pathGate().release(self, self.task_runtime, path);
     }
 
+    /// Serializes data writes and length changes to one file, as a kernel's
+    /// per-inode write lock does. Reads take only the path lease.
+    pub fn lockFileWriter(self: *Backend, path: []const u8) (std.mem.Allocator.Error || error{ ProcessKilled, Canceled })!void {
+        if (!self.process_alive) return error.ProcessKilled;
+        try self.pathGate().lockExclusive(self, self.task_runtime, path);
+    }
+
+    pub fn unlockFileWriter(self: *Backend, path: []const u8) void {
+        self.pathGate().unlockExclusive(self.task_runtime, path);
+    }
+
+    /// The name of an open file description's position lock. NUL cannot
+    /// occur in a logical path, so it never names a file.
+    pub const PositionLockName = struct {
+        buffer: [32]u8 = undefined,
+        len: usize = 0,
+
+        pub fn slice(self: *const PositionLockName) []const u8 {
+            return self.buffer[0..self.len];
+        }
+    };
+
+    fn positionLockName(open_id: u64) PositionLockName {
+        var name: PositionLockName = .{};
+        name.len = (std.fmt.bufPrint(&name.buffer, "\x00position:{d}", .{open_id}) catch unreachable).len;
+        return name;
+    }
+
+    /// Serializes streaming reads, writes, and seeks on one open file
+    /// description, as a kernel's file position lock does, so each one
+    /// starts from the position the previous one left.
+    pub fn lockFilePosition(self: *Backend, open_id: u64) (std.mem.Allocator.Error || error{ ProcessKilled, Canceled })!void {
+        if (!self.process_alive) return error.ProcessKilled;
+        const name = positionLockName(open_id);
+        try self.pathGate().lockExclusive(self, self.task_runtime, name.slice());
+    }
+
+    pub fn unlockFilePosition(self: *Backend, open_id: u64) void {
+        const name = positionLockName(open_id);
+        self.pathGate().unlockExclusive(self.task_runtime, name.slice());
+    }
+
+    fn nextOpenId(self: *Backend) u64 {
+        const gate = self.pathGate();
+        gate.next_open_id += 1;
+        return gate.next_open_id;
+    }
+
     pub fn reserveFileMutationPaths(self: *Backend, first_path: []const u8, second_path: ?[]const u8) (std.mem.Allocator.Error || error{ ProcessKilled, Canceled })!void {
         if (!self.process_alive) return error.ProcessKilled;
         try self.pathGate().reserve(self, self.task_runtime, first_path, second_path);
@@ -1937,6 +2021,7 @@ pub const Backend = struct {
             .target = .{ .directory = .{ .path = owned_path, .inode = inode } },
             .read = true,
             .write = false,
+            .open_id = self.nextOpenId(),
         };
 
         const handle = try self.createHandle(.{ .file = file_state });

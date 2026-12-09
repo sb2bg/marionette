@@ -286,6 +286,14 @@ Simulated `std.Io` supports:
 - `realPath` and `realPathFile`, which return absolute paths under the logical
   root `/`. The current directory is the root.
 
+Concurrent operations serialize the way a POSIX kernel does. Writes and length
+changes to one file run one at a time, as under a per-inode write lock, so a
+partial-sector write's read, merge, and write-back never interleaves with
+another write; reads do not wait for them. Streaming reads, streaming writes,
+and seeks on one open handle run one at a time, as under the file position
+lock, so each starts from the position the previous one left. An uncontended
+operation never waits and records nothing extra.
+
 Operations the model does not provide fail as a host without the feature
 would, never with a misleading `FileNotFound`:
 
