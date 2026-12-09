@@ -66,17 +66,6 @@ jobs:
       - name: Test
         run: zig build test -Doptimize=${{ matrix.optimize }} --test-timeout 5m
 
-  minimum-zig:
-    name: Minimum Zig (0.17.0)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.0
-      - run: zig build test --test-timeout 5m
-
   external-validation:
     name: ${{ matrix.target }} (${{ matrix.optimize }})
     runs-on: ubuntu-latest

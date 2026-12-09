@@ -6,8 +6,7 @@ Harness and diagnostics: the common workflow, settled with the pinned
 validations as its acceptance test, and failures that explain their
 decisions and operations. The final API freeze follows 0.11.
 
-- Development and CI use Zig 0.17.1. The minimum remains Zig 0.17.0,
-  which also runs the native debug suite in CI.
+- Development and CI use Zig 0.17.1. `minimum_zig_version` stays 0.17.0.
 - **Disk model revision 4.** A partial write used to inject application read
   faults into its internal sector fill. This could fail the write or persist
   a transient read glitch in otherwise untouched bytes. Replay and reduction
