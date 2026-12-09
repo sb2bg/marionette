@@ -814,7 +814,7 @@ pub const SimDisk = struct {
         const op_id = self.consumeOpId();
         const latency_ns = try self.advanceLatency();
 
-        if (try self.rollFault(op_id, options.path, "read_error", self.faults.read_error_rate)) {
+        if (!options.internal and try self.rollFault(op_id, options.path, "read_error", self.faults.read_error_rate)) {
             try self.recordRangeOp(
                 "disk.read",
                 op_id,
@@ -835,7 +835,7 @@ pub const SimDisk = struct {
         }
 
         const corrupt = self.rangeHasCorruption(options.path, options.offset, options.buffer.len) or
-            try self.rollFault(op_id, options.path, "corrupt_read", self.faults.corrupt_read_rate);
+            (!options.internal and try self.rollFault(op_id, options.path, "corrupt_read", self.faults.corrupt_read_rate));
         const status = if (corrupt) "corrupt" else "ok";
         if (corrupt and options.buffer.len > 0) {
             options.buffer[0] ^= 0xff;

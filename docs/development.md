@@ -1,6 +1,6 @@
 # Local Verification
 
-Use Zig 0.17.0 and run from a Git checkout:
+Use Zig 0.17.1 and run from a Git checkout:
 
 ```sh
 tools/verify.sh fmt    # formatting and whitespace only

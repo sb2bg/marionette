@@ -169,3 +169,36 @@ test "diagnostics: summaries count empty wakes without listing them" {
         try std.testing.expect(!std.mem.eql(u8, counter.name, "scheduler.wake_empty"));
     }
 }
+
+test "partial writes preserve untouched bytes across power loss under transient read faults" {
+    var world = try mar.World.init(std.testing.allocator, .{ .seed = 5, .tick_ns = 10 });
+    defer world.deinit();
+    const sim = try world.simulate(.{ .disk = .{ .sector_size = 16 } });
+    const io = sim.env.io();
+    const cwd = std.Io.Dir.cwd();
+    {
+        const file = try cwd.createFile(io, "journal", .{ .read = true });
+        defer file.close(io);
+        try file.writePositionalAll(io, "0123456789abcdef", 0);
+        try file.sync(io);
+        try sim.control.disk.setFaults(.{ .corrupt_read_rate = .always() });
+        try file.writePositionalAll(io, "WXYZ", 8);
+        var probe: [16]u8 = undefined;
+        _ = try file.readPositionalAll(io, &probe, 0);
+        try std.testing.expect(probe[0] != '0');
+        try sim.control.disk.setFaults(.{ .read_error_rate = .always() });
+        try file.writePositionalAll(io, "AB", 12);
+        try std.testing.expectError(error.InputOutput, file.readPositionalAll(io, &probe, 0));
+        try sim.control.disk.setFaults(.{});
+        try file.sync(io);
+    }
+    try sim.env.disk.syncDir(.{ .path = "." });
+    try sim.control.disk.crashWith(.lost_write);
+    try sim.control.disk.restart();
+    try sim.control.process.restart(0);
+    const reopened = try cwd.openFile(io, "journal", .{});
+    defer reopened.close(io);
+    var recovered: [16]u8 = undefined;
+    const len = try reopened.readPositionalAll(io, &recovered, 0);
+    try std.testing.expectEqualSlices(u8, "01234567WXYZABef", recovered[0..len]);
+}

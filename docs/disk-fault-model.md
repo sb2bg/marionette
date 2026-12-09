@@ -7,7 +7,7 @@ capability underneath that backend.
 
 ## Portable v2
 
-The current contract is `portable_v2`, model revision `3`. Its constants are
+The current contract is `portable_v2`, model revision `4`. Its constants are
 `mar.disk_semantic_contract` and `mar.disk_semantic_version`. Each simulated
 disk records a `disk.model` event containing the contract, version, sector
 size, tear model, reorder model, and lifecycle policy
@@ -52,7 +52,9 @@ claim. In particular, `rename` cannot stand in for a missing file sync.
 Revision 2 applied torn prefixes before pending length changes, which could
 erase a later write even without a reorder fault. Revision 3 preserves their
 issue order unless a reorder fault reverses the surviving operations.
-Revision-2 capsules replay only on their original pinned build.
+Revision 4 excludes the sector adapter’s internal read for a partial write
+from read-error and corrupt-read injection. Application reads still draw
+both faults. Earlier capsules replay on their original pinned builds.
 
 ### Crash outcomes
 

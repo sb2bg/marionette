@@ -6794,7 +6794,7 @@ test "io: unsupported file and socket operations fail with honest errors" {
 test "io: realPath returns the absolute path of files and directories under the logical root" {
     var world = try World.init(std.testing.allocator, .{ .seed = 0x4EA1, .tick_ns = 10 });
     defer world.deinit();
-    const sim = try world.simulate(.{});
+    const sim = try world.simulate(.{ .strict_capabilities = true });
     const io = sim.env.io();
     const cwd = Io.Dir.cwd();
     var buffer: [64]u8 = undefined;
@@ -6819,6 +6819,7 @@ test "io: realPath returns the absolute path of files and directories under the 
     try std.testing.expectError(error.FileNotFound, cwd.realPathFile(io, "a/missing", &buffer));
     var short: [3]u8 = undefined;
     try std.testing.expectError(error.NameTooLong, dir.realPath(io, &short));
+    try std.testing.expect(world.unsupported_operation == null);
 }
 
 test "io: realPathFile walks each component before applying dot-dot" {

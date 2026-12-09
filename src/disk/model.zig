@@ -24,9 +24,8 @@ pub const DiskSemanticContract = enum {
 };
 
 pub const disk_semantic_contract: DiskSemanticContract = .portable_v2;
-/// Model revision 3 preserves issue order between torn writes and length
-/// changes, and correlates tracked crash summaries with their requests.
-pub const disk_semantic_version: u32 = 3;
+/// Revision 4 excludes internal sector fills from transient read faults.
+pub const disk_semantic_version: u32 = 4;
 
 /// Errors shared by every disk implementation and control operation.
 pub const DiskError = error{
@@ -394,6 +393,9 @@ pub const DiskRead = struct {
     path: []const u8,
     offset: u64,
     buffer: []u8,
+    /// The sector adapter is filling a partial write. Media damage remains visible,
+    /// but this internal read does not draw application read faults.
+    internal: bool = false,
 };
 
 pub const DiskWrite = struct {

@@ -166,7 +166,7 @@ Rules:
 - Logical process lifecycle records use `process.kill node=<u64> reason=<literal>`
   and `process.restart node=<u64>`.
 - Simulated disks begin with
-  `disk.model contract=portable_v2 version=3 sector_size=<u64> torn_write=sector_prefix reorder=crash_global_reverse lifecycle=identity_pending`.
+  `disk.model contract=portable_v2 version=4 sector_size=<u64> torn_write=sector_prefix reorder=crash_global_reverse lifecycle=identity_pending`.
   A disk crash publishes all fault choices, per-metadata then per-data
   classifications (`disk.crash_metadata`, then `disk.crash_write` and
   `disk.crash_set_length`), its summary, and process-kill records

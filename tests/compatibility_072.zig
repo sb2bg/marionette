@@ -3,9 +3,8 @@
 //! historical evidence; `fixtures/0.8.3` is the same scenarios under
 //! `portable_v2` revision 2. `fixtures/0.8.3-revision3` preserves those
 //! scenarios under the corrected crash ordering. `fixtures/0.10.0` uses
-//! trace format version 5, whose decision events name their choice site.
-//! Every difference between
-//! consecutive sets is classified below.
+//! disk revision 4 and trace format version 5, whose decision events name
+//! their choice site. Each change between consecutive sets is classified below.
 const std = @import("std");
 const mar = @import("marionette");
 const examples = @import("examples");
@@ -177,13 +176,18 @@ test "0.8.3 compatibility: a portable_v1 capsule is rejected, not reinterpreted"
     );
 }
 
-/// 0.10 changes only the trace format: version 5 adds `site=<choice site>`
-/// as the first field of every `world.random_*` decision event. Removing that
-/// field and restoring the version 4 header must give the released 0.8.3 bytes.
-fn expectOnlySiteFields(comptime file: []const u8) !void {
+/// These scenarios do not inject read faults. Reversing the model identity
+/// and trace-format changes must reproduce the released bytes exactly.
+fn expectClassified010Changes(comptime file: []const u8) !void {
     const allocator = std.testing.allocator;
     const old = @embedFile("fixtures/0.8.3-revision3/" ++ file);
-    const new = @embedFile("fixtures/0.10.0/" ++ file);
+    const current = @embedFile("fixtures/0.10.0/" ++ file);
+    const model = try std.mem.replaceOwned(u8, allocator, current, "contract=portable_v2 version=4", "contract=portable_v2 version=3");
+    defer allocator.free(model);
+    const compact = try std.mem.replaceOwned(u8, allocator, model, "\"disk_version\":4", "\"disk_version\":3");
+    defer allocator.free(compact);
+    const new = try std.mem.replaceOwned(u8, allocator, compact, "\"disk_version\": 4", "\"disk_version\": 3");
+    defer allocator.free(new);
     var stripped: std.ArrayList(u8) = .empty;
     defer stripped.deinit(allocator);
     var sites: usize = 0;
@@ -215,10 +219,10 @@ fn expectOnlySiteFields(comptime file: []const u8) !void {
     if (std.mem.indexOf(u8, old, "world.random_") != null) try std.testing.expect(sites > 0);
 }
 
-test "0.10 compatibility: trace version 5 changes only decision site fields" {
+test "0.10 compatibility: fixtures change only the trace layout and disk revision" {
     inline for (.{ "process", "reduced" }) |name| {
         inline for (.{ "-trace.txt", "-replay.json", "-manifest.json" }) |suffix| {
-            try expectOnlySiteFields(name ++ suffix);
+            try expectClassified010Changes(name ++ suffix);
         }
     }
 }

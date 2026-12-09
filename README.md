@@ -122,7 +122,7 @@ including application random bytes, for a pinned build and workload.
 
 ## Install
 
-Marionette v0.10.0 requires Zig 0.17.x:
+Marionette v0.10.0 uses Zig 0.17.1 and supports 0.17.0 as its minimum:
 
 ```sh
 zig fetch --save https://github.com/sb2bg/marionette/archive/refs/tags/v0.10.0.tar.gz

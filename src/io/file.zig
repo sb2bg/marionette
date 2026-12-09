@@ -1482,6 +1482,7 @@ pub fn Ops(comptime Backend: type) type {
                         .path = path,
                         .offset = sector_start,
                         .buffer = sector,
+                        .internal = true,
                     });
                     @memcpy(sector[sector_offset..][0..copy_len], remaining[0..copy_len]);
                 }

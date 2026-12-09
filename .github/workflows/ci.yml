@@ -20,7 +20,7 @@ jobs:
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0
+          version: 0.17.1
 
       - name: Build
         run: zig build
@@ -37,7 +37,7 @@ jobs:
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0
+          version: 0.17.1
 
       - name: Check formatting
         run: tools/verify.sh fmt
@@ -61,10 +61,21 @@ jobs:
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0
+          version: 0.17.1
 
       - name: Test
         run: zig build test -Doptimize=${{ matrix.optimize }} --test-timeout 5m
+
+  minimum-zig:
+    name: Minimum Zig (0.17.0)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - run: zig build test --test-timeout 5m
 
   external-validation:
     name: ${{ matrix.target }} (${{ matrix.optimize }})
@@ -93,7 +104,7 @@ jobs:
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0
+          version: 0.17.1
 
       - name: Validate
         run: zig build ${{ matrix.target }} -Doptimize=${{ matrix.optimize }} --test-timeout 5m
@@ -125,7 +136,7 @@ jobs:
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0
+          version: 0.17.1
 
       - name: Test
         run: zig build test -Doptimize=${{ matrix.optimize }} --test-timeout 5m
@@ -142,7 +153,7 @@ jobs:
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0
+          version: 0.17.1
 
       - name: Compile disabled Win64 fiber path
         run: zig test src/fiber.zig -target x86_64-windows-gnu -Osafe -fno-emit-bin

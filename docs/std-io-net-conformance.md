@@ -1,7 +1,7 @@
 # `std.Io.net` Conformance
 
 This ledger classifies Marionette's simulated `std.Io.net` surface against Zig
-0.17.0. It is the source of truth for supported operations and options.
+0.17.x. It is the source of truth for supported operations and options.
 
 - **Exact:** portable observable behavior is intended to match host
   `std.Io.net`.
