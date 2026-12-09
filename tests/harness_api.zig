@@ -354,6 +354,54 @@ test "harness: capture returns the scenario's outcome with the report" {
     try std.testing.expect(std.mem.startsWith(u8, outcome.label, "value-"));
 }
 
+const RecordingCapture = mar.Harness(.{
+    .init = Counter.init,
+    .scenario = Counter.scenario,
+    .capture = captureRecording,
+    .name = "counter",
+});
+
+fn captureRecording(case: *mar.SimCase(Counter), allocator: std.mem.Allocator) !CounterOutcome {
+    case.control().record("counter.captured value={}", .{case.app.value});
+    if (case.app.value >= 6) return error.CaptureRejected;
+    return captureCounter(case, allocator);
+}
+
+test "harness: capture runs in every execution, replay included" {
+    var seed: u64 = 0;
+    var report = while (true) : (seed += 1) {
+        var candidate = try RecordingCapture.run(std.testing.allocator, .{ .seed = seed });
+        if (candidate == .failed) break candidate;
+        candidate.deinit();
+    };
+    defer report.deinit();
+    // `run` keeps no outcome but still runs capture, so its failure is the run's.
+    try std.testing.expectEqualStrings("CaptureRejected", report.failed.error_name.?);
+    try mar.expectTraceContains(report.failed.first_trace, "counter.captured value=");
+
+    const identity: mar.ReplayIdentity = .{ .build = "harness", .sut = "counter" };
+    const bytes = try mar.ReplayCapsule.encode(std.testing.allocator, &report, identity);
+    defer std.testing.allocator.free(bytes);
+    var capsule = try mar.ReplayCapsule.decode(std.testing.allocator, bytes);
+    defer capsule.deinit();
+    var replayed = try RecordingCapture.replay(std.testing.allocator, &capsule, identity);
+    defer replayed.deinit();
+    try std.testing.expectEqual(report.failed.kind, replayed.failed.kind);
+    try std.testing.expectEqualStrings("CaptureRejected", replayed.failed.error_name.?);
+
+    // A passing seed traces the same whether or not the caller keeps the outcome.
+    var passing_seed: u64 = 0;
+    while (true) : (passing_seed += 1) {
+        var plain = try RecordingCapture.run(std.testing.allocator, .{ .seed = passing_seed });
+        defer plain.deinit();
+        if (plain != .passed) continue;
+        var captured = try RecordingCapture.runCapture(std.testing.allocator, .{ .seed = passing_seed });
+        defer captured.deinit();
+        try std.testing.expectEqualStrings(plain.passed.trace, captured.report.passed.trace);
+        break;
+    }
+}
+
 const Sized = struct {
     const Input = struct { size: u32, label: []const u8 };
 
@@ -388,6 +436,15 @@ test "harness: typed inputs reach the run and replay from the capsule" {
     defer replayed.deinit();
     try std.testing.expectEqualStrings("TooLarge", replayed.failed.error_name.?);
     try std.testing.expectError(error.HarnessInputRequired, SizedHarness.run(std.testing.allocator, .{}));
+}
+
+test "harness: a caller cannot supply the harness.input attribute" {
+    // Replay decodes the first such attribute, so a caller's would shadow
+    // the recorded input.
+    try std.testing.expectError(error.ReservedRunAttribute, SizedHarness.run(std.testing.allocator, .{
+        .input = .{ .size = 3, .label = "real" },
+        .attributes = &.{mar.runAttribute("harness.input", @as([]const u8, "{\"size\":12,\"label\":\"fake\"}"))},
+    }));
 }
 
 test "harness: the cli reruns a seed with a typed input" {

@@ -71,10 +71,13 @@ Optional spec fields:
 - `capture: fn (*SimCase(App), std.mem.Allocator) !Outcome` extracts an
   outcome from the app state when the scenario returns. `H.runCapture` returns
   the report and the outcome; an outcome with `deinit` owns its allocations.
+  Capture runs in every execution, replay included, so its errors and
+  recordings are part of the run; other entry points discard the outcome.
 - `Input: type` makes the scenario parameterized. Pass `.input` in the run
   options and read it with `H.input()` from `init`, the scenario, checks, or
   `capture`. It is recorded as the `harness.input` run attribute, so replay and
-  capsule reduction decode the same input.
+  capsule reduction decode the same input. Supplying that attribute yourself
+  fails with `ReservedRunAttribute`.
 
 ### Failing From A Task
 

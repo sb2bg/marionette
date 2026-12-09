@@ -78,11 +78,13 @@ decisions and operations. The final API freeze follows 0.11.
   config entry points remain for now.
 - **Outcome assertions.** A harness `capture(case, allocator)` returns an
   outcome from the app state when the scenario returns; `runCapture` hands it
-  back with the report.
+  back with the report. Capture runs in every execution, replay included, so
+  a capture error or recording replays like the rest of the scenario.
 - **Typed inputs.** A harness `Input` type makes a scenario parameterized:
   `Options.input` supplies it, `H.input()` reads it, and it is recorded as the
   `harness.input` run attribute, so replay and capsule reduction decode the
-  same input.
+  same input. A caller-supplied `harness.input` attribute is rejected with
+  `ReservedRunAttribute`.
 - **Fail a run from a task.** `Control.failRun(err)` fails the run from any
   task or the scenario. The scheduler stops dispatching and records
   `run.task_failure`; the runner reports the new `task_failed` kind with the

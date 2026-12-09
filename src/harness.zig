@@ -57,10 +57,20 @@ pub fn Harness(comptime spec: anytype) type {
         fn scenario(case: *Case) anyerror!void {
             const Return = @typeInfo(@TypeOf(spec.scenario)).@"fn".return_type.?;
             if (comptime @typeInfo(Return) == .error_union) try spec.scenario(case) else spec.scenario(case);
-            const capture_allocator = allocator orelse return;
+            // Capture runs in every execution, replay included, so its errors
+            // and recordings belong to the run whether or not the caller
+            // keeps the outcome.
+            const outcome = try spec.capture(case, allocator orelse case.control().harnessAllocator());
+            if (allocator == null) return discard(outcome);
             // The runner executes twice; keep the latest outcome.
             release();
-            slot = try spec.capture(case, capture_allocator);
+            slot = outcome;
+        }
+
+        fn discard(outcome: Outcome) void {
+            var owned = outcome;
+            if (comptime outcome_has_deinit) owned.deinit();
+            _ = &owned;
         }
     };
     const scenario_fn = if (has_capture) Capturing.scenario else spec.scenario;
@@ -220,6 +230,11 @@ pub fn Harness(comptime spec: anytype) type {
 
             fn begin(allocator: std.mem.Allocator, options: Options) !InputScope {
                 const value = options.input orelse return error.HarnessInputRequired;
+                // Replay decodes the first `harness.input` attribute; a
+                // caller's own would shadow the real input.
+                for (options.attributes) |attribute| {
+                    if (std.mem.eql(u8, attribute.key, input_attribute)) return error.ReservedRunAttribute;
+                }
                 const json = std.json.Stringify.valueAlloc(allocator, value, .{}) catch return error.OutOfMemory;
                 errdefer allocator.free(json);
                 const attributes = try allocator.alloc(run_types.RunAttribute, options.attributes.len + 1);
