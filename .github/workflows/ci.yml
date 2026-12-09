@@ -150,6 +150,16 @@ jobs:
       - name: Compile for WASI
         run: zig test src/root.zig -target wasm32-wasi -Osafe -fno-emit-bin
 
+      - name: Run WASI smoke tests with and without libc
+        run: |
+          smoke() {
+            zig test -target wasm32-wasi -Osafe "$@" --dep marionette \
+              -Mroot=tests/wasi_smoke.zig -Mmarionette=src/root.zig \
+              --test-cmd node --test-cmd tests/run_wasi.mjs --test-cmd-bin
+          }
+          smoke
+          smoke -lc
+
       - name: Compile for SVE AArch64 Linux
         run: zig build check-sve
 

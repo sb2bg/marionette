@@ -9,9 +9,10 @@
   `NameTooLong`. They previously reported `OperationUnsupported`.
 
 - **The simulator compiles for WASI.** On `wasm32-wasi`, simulations run
-  without fibers, as on other targets without fiber support. Targets without
-  POSIX file modes report default permissions, and the tests that set modes
-  are skipped there. CI compiles the tests for `wasm32-wasi`.
+  without fibers, as on other targets without fiber support. When Zig uses
+  zero-sized permissions, simulated permission setters are no-ops and stat
+  reports the defaults. `RealDisk.setMode` returns `OperationUnsupported` on
+  WASI. CI runs a WASI smoke test both with and without libc.
 
 ## v0.9.0 - 2026-11-12
 
