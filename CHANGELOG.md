@@ -29,9 +29,10 @@ decisions and operations. The final API freeze follows 0.11.
 - **Breaking: escaped structured recording.** `record(fmt, args)` validates
   its literal format text at compile time (a literal event name, literal keys,
   and `key=value` fields) and writes `{s}` string arguments with trace
-  escaping, so no string value can break trace syntax. An empty string is
-  recorded as a lone `%` (`key=%`), in `record` and in structured text fields,
-  instead of failing the run; escaping never otherwise writes a lone `%`, and
+  escaping, so no string value can break trace syntax. A field whose value
+  formats to nothing, such as an empty string or `key={s}{s}` with two empty
+  strings, is recorded as a lone `%` (`key=%`), in `record` and in structured
+  text fields, instead of failing the run; escaping never otherwise writes a lone `%`, and
   literal format values may not contain one. A format that cannot form a valid
   payload is now a compile error.
 - **Descriptive time errors.** `World.runFor`, `World.tick`, and

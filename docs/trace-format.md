@@ -68,7 +68,8 @@ does not model. Version 4 capsules are rejected.
 event name and keys must be literal and valid, and every field must be
 `key=value`; literal values may not contain `%`, which is reserved for escapes.
 `{s}` string arguments are written with the escaping below, so no string value
-breaks the grammar: an empty string that is a whole value is written as `%`.
+breaks the grammar: a field whose value is only placeholders that all format
+to nothing, such as `key={s}{s}` with two empty strings, is written as `%`.
 Other values must format without spaces, `=`, or control bytes.
 
 Every later line is one event:
