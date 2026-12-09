@@ -9,7 +9,7 @@ const world_module = @import("world.zig");
 /// A focused history: every event that names this node, operation, path, or
 /// fault.
 pub const Focus = union(enum) {
-    /// `node=`, `from=`, `to=`, or `owner=` fields.
+    /// `node=`, `host=`, `from=`, `to=`, or `owner=` fields.
     node: u64,
     /// Disk operation ids (`op=`).
     op: u64,
@@ -41,7 +41,7 @@ pub const Focus = union(enum) {
             const key = field[0..equals];
             const value = field[equals + 1 ..];
             switch (self) {
-                .node => |node| if (isAny(key, &.{ "node", "from", "to", "owner" }) and uintEquals(value, node)) return true,
+                .node => |node| if (isAny(key, &.{ "node", "host", "from", "to", "owner" }) and uintEquals(value, node)) return true,
                 .op => |op| if (std.mem.eql(u8, key, "op") and uintEquals(value, op)) return true,
                 .path => |path| if (isAny(key, &.{ "path", "new_path" }) and escapedEquals(value, path)) return true,
                 .fault => |fault| if (isAny(key, &.{ "fault", "fault_event" }) and uintEquals(value, fault)) return true,
@@ -60,11 +60,19 @@ fn uintEquals(text: []const u8, value: u64) bool {
     return (std.fmt.parseInt(u64, text, 10) catch return false) == value;
 }
 
+/// Escaping is per byte, so compare one escaped byte at a time: a path of
+/// any length matches without a buffer limit.
 fn escapedEquals(escaped: []const u8, raw: []const u8) bool {
-    var buffer: [512]u8 = undefined;
-    var writer: std.Io.Writer = .fixed(&buffer);
-    world_module.writeEscapedTraceText(&writer, raw, false) catch return false;
-    return std.mem.eql(u8, escaped, writer.buffered());
+    var rest = escaped;
+    for (raw) |byte| {
+        var buffer: [3]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buffer);
+        world_module.writeEscapedTraceText(&writer, &.{byte}, false) catch return false;
+        const piece = writer.buffered();
+        if (!std.mem.startsWith(u8, rest, piece)) return false;
+        rest = rest[piece.len..];
+    }
+    return raw.len != 0 and rest.len == 0;
 }
 
 /// One trace line split into its event index and payload.
@@ -197,6 +205,23 @@ fn findEvent(trace: []const u8, index_text: []const u8) ?[]const u8 {
         if (index > wanted) return null;
     }
     return null;
+}
+
+test "diagnosis: node histories follow host fields and paths have no length limit" {
+    const long = comptime long: {
+        var text: []const u8 = "";
+        for (0..400) |_| text = text ++ "d/";
+        break :long text ++ "wal";
+    };
+    const trace = "marionette.trace format=text version=5\n" ++
+        "event=0 tcp.machine_crash host=4\n" ++
+        "event=1 disk.write op=0 path=" ++ long ++ " status=ok\n" ++
+        "event=2 disk.write op=1 path=" ++ long ++ "x status=ok\n";
+    var buffer: [4096]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    try std.testing.expectEqual(@as(u64, 1), try writeHistory(&writer, trace, try Focus.parse("node:4")));
+    writer = .fixed(&buffer);
+    try std.testing.expectEqual(@as(u64, 1), try writeHistory(&writer, trace, try Focus.parse("path:" ++ long)));
 }
 
 test "diagnosis: focused histories follow nodes, operations, paths, and faults" {
