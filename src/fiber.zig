@@ -15,8 +15,8 @@ const std_fiber = std.Io.fiber;
 /// a Windows trampoline has execution coverage.
 pub const supported = std_fiber.supported and
     !(builtin.os.tag == .windows and builtin.cpu.arch == .x86_64);
-pub const Context = std_fiber.Context;
-pub const Switch = std_fiber.Switch;
+pub const Context = if (std_fiber.supported) std_fiber.Context else extern struct {};
+pub const Switch = if (std_fiber.supported) std_fiber.Switch else extern struct { old: *Context, new: *Context };
 
 pub const default_stack_size = 64 * 1024;
 pub const stack_alignment = 16;
@@ -232,7 +232,7 @@ pub inline fn switchTo(current: *Context, next: *Context) void {
 }
 
 pub inline fn contextSwitch(message: *const Switch) *const Switch {
-    return correctedContextSwitch(message);
+    return if (supported) correctedContextSwitch(message) else unreachable;
 }
 
 /// Corrected `std.Io.fiber.contextSwitch`: the message register is not also a

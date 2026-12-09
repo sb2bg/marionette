@@ -47,6 +47,7 @@ pub const DiskError = error{
     Canceled,
     ReadError,
     WriteError,
+    OperationUnsupported,
 } || std.mem.Allocator.Error || @import("../world.zig").TraceError || @import("../world.zig").DecisionError;
 
 /// Scheduler hook used by `SimDisk` to suspend task-side operations until

@@ -5,6 +5,7 @@ const std = @import("std");
 const disk_module = @import("../disk/root.zig");
 const errors = @import("errors.zig");
 const Io = std.Io;
+const posix_modes = @hasDecl(Io.File.Permissions, "fromMode");
 
 pub fn Ops(comptime Backend: type) type {
     return struct {
@@ -110,15 +111,19 @@ pub fn Ops(comptime Backend: type) type {
             return std.mem.eql(u8, sub_path, ".") and backend.directoryHandleRemoved(dir);
         }
 
+        /// The simulated disk stores permissions as POSIX modes.
         fn modeOf(permissions: Io.File.Permissions) u32 {
+            if (!posix_modes) return 0o666;
             return @intCast(permissions.toMode());
         }
 
         fn permissionsOf(mode: ?u32, default: Io.File.Permissions) Io.File.Permissions {
+            if (!posix_modes) return default;
             return if (mode) |value| .fromMode(@intCast(value)) else default;
         }
 
         pub fn simFileSetPermissions(userdata: ?*anyopaque, file: Io.File, permissions: Io.File.Permissions) Io.File.SetPermissionsError!void {
+            if (@sizeOf(Io.File.Permissions) == 0) return;
             const backend = backendFromUserdata(userdata);
             const state = backend.file(file.handle) orelse return error.AccessDenied;
             if (state.closed) return error.AccessDenied;
@@ -138,6 +143,7 @@ pub fn Ops(comptime Backend: type) type {
         }
 
         pub fn simDirSetPermissions(userdata: ?*anyopaque, dir: Io.Dir, permissions: Io.Dir.Permissions) Io.Dir.SetPermissionsError!void {
+            if (@sizeOf(Io.Dir.Permissions) == 0) return;
             const backend = backendFromUserdata(userdata);
             if (namesRemovedDirectory(backend, dir, ".")) return;
             const path = resolvePath(backend, dir, ".", .directory) catch |err| switch (err) {
@@ -155,6 +161,7 @@ pub fn Ops(comptime Backend: type) type {
             permissions: Io.File.Permissions,
             _: Io.Dir.SetFilePermissionsOptions,
         ) Io.Dir.SetFilePermissionsError!void {
+            if (@sizeOf(Io.File.Permissions) == 0) return;
             const backend = backendFromUserdata(userdata);
             if (namesRemovedDirectory(backend, dir, sub_path)) return;
             const path = resolvePath(backend, dir, sub_path, .directory) catch |err| switch (err) {

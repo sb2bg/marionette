@@ -8,6 +8,12 @@
   removed path reports `FileNotFound`. A buffer that is too short reports
   `NameTooLong`. They previously reported `OperationUnsupported`.
 
+- **The simulator compiles for WASI.** On `wasm32-wasi`, simulations run
+  without fibers, as on other targets without fiber support. When Zig uses
+  zero-sized permissions, simulated permission setters are no-ops and stat
+  reports the defaults. `RealDisk.setMode` returns `OperationUnsupported` on
+  WASI. CI runs a WASI smoke test both with and without libc.
+
 ## v0.9.0 - 2026-11-12
 
 The honest network. Faults no longer turn into invented errors, and endpoints

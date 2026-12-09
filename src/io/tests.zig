@@ -9,6 +9,7 @@ const network_module = @import("../network/root.zig");
 const world_module = @import("../world.zig");
 const World = world_module.World;
 const Io = std.Io;
+const posix_modes = @hasDecl(std.Io.File.Permissions, "fromMode");
 
 fn testIo(world: *World) Backend {
     return .init(std.testing.allocator, world, disk_module.Disk.unavailable(), 4096);
@@ -4437,6 +4438,7 @@ test "io: file lengths re-derive from disk truth after a crash" {
 }
 
 test "io: first stat of a discovered file reports the disk's timestamps and permissions" {
+    if (!posix_modes) return error.SkipZigTest;
     var world = try World.init(std.testing.allocator, .{ .seed = 1234 });
     defer world.deinit();
     const sim = try world.simulate(.{ .disk = .{ .sector_size = 4 } });
@@ -4455,6 +4457,7 @@ test "io: first stat of a discovered file reports the disk's timestamps and perm
 }
 
 test "io: crash rediscovery reports the surviving file, not the rolled-back replacement" {
+    if (!posix_modes) return error.SkipZigTest;
     var world = try World.init(std.testing.allocator, .{ .seed = 1234 });
     defer world.deinit();
     const sim = try world.simulate(.{ .disk = .{ .sector_size = 4 } });
@@ -6905,6 +6908,7 @@ test "io: realPathFile preserves an allocation failure from the disk" {
 }
 
 test "io: file and directory permissions can be set and survive sync and crash" {
+    if (!posix_modes) return error.SkipZigTest;
     var world = try World.init(std.testing.allocator, .{ .seed = 0x9E2, .tick_ns = 10 });
     defer world.deinit();
     const sim = try world.simulate(.{});
@@ -6938,6 +6942,7 @@ test "io: file and directory permissions can be set and survive sync and crash" 
 }
 
 test "io: createDirPath applies permissions to every directory it creates" {
+    if (!posix_modes) return error.SkipZigTest;
     var world = try World.init(std.testing.allocator, .{ .seed = 0x9E3, .tick_ns = 10 });
     defer world.deinit();
     const sim = try world.simulate(.{});
@@ -6970,6 +6975,7 @@ test "io: times set on an empty unsynced file stick" {
 }
 
 test "io: a handle to a removed directory does not reach its replacement" {
+    if (!posix_modes) return error.SkipZigTest;
     var world = try World.init(std.testing.allocator, .{ .seed = 0xD1, .tick_ns = 10 });
     defer world.deinit();
     const sim = try world.simulate(.{});
