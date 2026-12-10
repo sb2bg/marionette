@@ -78,6 +78,9 @@ pub const Child = struct {
     context: Program.Context,
     future: Io.Future(u8),
     task_id: u64,
+    /// The logical directory relative paths resolve against in the child's
+    /// I/O: "." for the root. Allocated in `arena`.
+    cwd_path: []const u8,
     signal: ?Signal = null,
     exited: bool = false,
 
@@ -129,6 +132,17 @@ pub fn Ops(comptime Backend: type) type {
         /// Whether a child with `pid` has not been waited for yet.
         pub fn isUnreaped(backend: *Backend, pid: i64) bool {
             return findChild(backend, @intCast(pid)) != null;
+        }
+
+        /// The working directory of the calling task: its program's, or the
+        /// root outside of a program.
+        pub fn callerCwd(backend: *Backend) []const u8 {
+            const runtime = backend.task_runtime orelse return ".";
+            const task_id = runtime.currentTaskId() orelse return ".";
+            for (backend.resources.children.items) |child| {
+                if (child.task_id == task_id) return child.cwd_path;
+            }
+            return ".";
         }
 
         /// The process group of the calling task: its program's group, or
@@ -207,6 +221,7 @@ pub fn Ops(comptime Backend: type) type {
                 .context = undefined,
                 .future = undefined,
                 .task_id = undefined,
+                .cwd_path = undefined,
             };
             errdefer child.deinit(backend.allocator);
             const arena = child.arena.allocator();
@@ -217,6 +232,21 @@ pub fn Ops(comptime Backend: type) type {
                 .path => |path| arena.dupe(u8, path) catch return error.SystemResources,
                 .dir => |dir| arena.dupe(u8, backend.directoryPath(dir) orelse return error.NotDir) catch
                     return error.SystemResources,
+            };
+            // Relative to the spawner's own working directory, as chdir in
+            // the forked child resolves it.
+            child.cwd_path = switch (options.cwd) {
+                .inherit => arena.dupe(u8, callerCwd(backend)) catch return error.SystemResources,
+                .path => |path| resolved: {
+                    const resolved = backend.resolvePathAlloc(Io.Dir.cwd(), path, .directory) catch |err| return switch (err) {
+                        error.OutOfMemory => error.SystemResources,
+                        error.InvalidPath, error.DirectoryRemoved => error.FileNotFound,
+                        error.InvalidDirHandle => error.NotDir,
+                    };
+                    defer backend.allocator.free(resolved);
+                    break :resolved arena.dupe(u8, resolved) catch return error.SystemResources;
+                },
+                .dir => cwd.?,
             };
             const environ: ?*const std.process.Environ.Map = if (options.environ_map) |map| environ: {
                 const copy = arena.create(std.process.Environ.Map) catch return error.SystemResources;
@@ -348,12 +378,19 @@ pub fn Ops(comptime Backend: type) type {
             const index = findChild(backend, pid) orelse return release(backend, std_child);
             deliver(backend, backend.resources.children.items[index], .term);
             backend.waitFutureDone(backend.resources.children.items[index].future.any_future.?, false) catch unreachable;
-            _ = reap(backend, findChild(backend, pid).?, std_child);
+            // A node stop during the wait discards the child, as in `wait`.
+            const done = findChild(backend, pid) orelse return release(backend, std_child);
+            _ = reap(backend, done, std_child);
         }
 
-        /// Frees every child after its node's tasks were killed.
+        /// Frees every child as its node stops. No one can collect a
+        /// child's future after this, so the backend frees it once it is
+        /// done and no wait still reads it.
         pub fn discardChildren(backend: *Backend) void {
-            for (backend.resources.children.items) |child| child.deinit(backend.allocator);
+            for (backend.resources.children.items) |child| {
+                backend.orphanFuture(child.future.any_future.?);
+                child.deinit(backend.allocator);
+            }
             backend.resources.children.clearRetainingCapacity();
         }
     };

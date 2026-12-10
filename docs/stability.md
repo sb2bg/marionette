@@ -36,7 +36,7 @@ candidate.
 | `SimProfile` | Awaits workload evidence. |
 | `mar.testing.Seeds` | Becomes a candidate once Jig has moved to it, which counts toward independent usability. |
 | Unix-domain stream sockets | Jig is the pinned validation. Writes never block and a full backlog refuses; see [Unix-Domain Streams](std-io-net-conformance.md#unix-domain-streams). |
-| Simulated child processes: `sim.installPrograms`, `sim.signal`, `sim.inheritedOutput`, `mar.process.{Program,Signal,SignalTarget,supported}` | No `.file` stdio, no pipes in `Batch`, no Windows or WASI hosts; see [Child Processes](api.md#child-processes). |
+| Simulated child processes: `sim.installPrograms`, `sim.signal`, `sim.inheritedOutput`, `mar.process.{Program,Signal,SignalTarget,supported}` | No `.file` stdio, no Windows or WASI hosts; see [Child Processes](api.md#child-processes). |
 
 ## Deprecated
 

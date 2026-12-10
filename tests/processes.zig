@@ -40,6 +40,19 @@ fn show(context: *Context) u8 {
     return 0;
 }
 
+/// Sleeps two seconds without writing anything.
+fn slow(context: *Context) u8 {
+    context.io.sleep(.fromSeconds(2), .awake) catch return 0;
+    return 0;
+}
+
+/// Creates `marker` in its working directory.
+fn touch(context: *Context) u8 {
+    const file = std.Io.Dir.cwd().createFile(context.io, "marker", .{}) catch return 1;
+    file.close(context.io);
+    return 0;
+}
+
 fn hello(context: *Context) u8 {
     context.stdout.writeStreamingAll(context.io, "out ") catch return 1;
     context.stderr.writeStreamingAll(context.io, "err") catch return 1;
@@ -70,6 +83,8 @@ const programs = [_]mar.process.Program{
     .{ .name = "yes", .main = yes },
     .{ .name = "hello", .main = hello },
     .{ .name = "show", .main = show },
+    .{ .name = "slow", .main = slow },
+    .{ .name = "touch", .main = touch },
     .{ .name = "parent", .main = parent },
     .{ .name = "two words", .main = exitWith },
 };
@@ -134,6 +149,49 @@ test "a child receives its working directory and environment" {
     var bare = try std.process.spawn(io, .{ .argv = &.{"show"}, .stdout = .pipe });
     try std.testing.expectEqualStrings("- -", try readAll(io, bare.stdout.?, &buffer));
     _ = try bare.wait(io);
+    try sim.control.checkResources();
+}
+
+test "a child resolves relative paths against its working directory" {
+    var world = try mar.World.init(std.testing.allocator, .{ .seed = 17 });
+    defer world.deinit();
+    const sim = try simulate(&world);
+    const io = sim.env.io();
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, "work");
+
+    var child = try std.process.spawn(io, .{ .argv = &.{"touch"}, .cwd = .{ .path = "work" } });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try child.wait(io));
+    _ = try cwd.statFile(io, "work/marker", .{});
+    try std.testing.expectError(error.FileNotFound, cwd.statFile(io, "marker", .{}));
+
+    var inherited = try std.process.spawn(io, .{ .argv = &.{"touch"} });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try inherited.wait(io));
+    _ = try cwd.statFile(io, "marker", .{});
+    try sim.control.checkResources();
+}
+
+test "run collects both pipes and its timeout bounds a silent child" {
+    var world = try mar.World.init(std.testing.allocator, .{ .seed = 19 });
+    defer world.deinit();
+    const sim = try simulate(&world);
+    const io = sim.env.io();
+
+    const result = try std.process.run(std.testing.allocator, io, .{ .argv = &.{"hello"} });
+    defer std.testing.allocator.free(result.stdout);
+    defer std.testing.allocator.free(result.stderr);
+    try std.testing.expectEqualStrings("out ", result.stdout);
+    try std.testing.expectEqualStrings("err", result.stderr);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
+
+    // The batch used to treat pipe reads as ready and block in the first
+    // one, so the timeout went unchecked until the child exited.
+    const start = sim.control.now();
+    try std.testing.expectError(error.Timeout, std.process.run(std.testing.allocator, io, .{
+        .argv = &.{"slow"},
+        .timeout = .{ .duration = .{ .raw = .fromMilliseconds(1), .clock = .awake } },
+    }));
+    try std.testing.expect(sim.control.now() - start < std.time.ns_per_s);
     try sim.control.checkResources();
 }
 

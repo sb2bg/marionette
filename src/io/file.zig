@@ -233,7 +233,7 @@ pub fn Ops(comptime Backend: type) type {
             };
             const file_index = if (existing_index) |index| {
                 if (options.exclusive) return error.PathAlreadyExists;
-                if (backend.fileStore().files.items[index].socket) return error.NoDevice;
+                if (backend.isSocketFile(backend.fileStore().files.items[index])) return error.NoDevice;
                 backend.releaseFileMutationPaths(path, null);
                 path_reserved = false;
                 const file = backend.openFileHandle(
@@ -285,6 +285,7 @@ pub fn Ops(comptime Backend: type) type {
                 };
                 backend.fileStore().files.items[index].len = stat_result.size;
                 backend.fileStore().files.items[index].inode = stat_result.inode;
+                backend.clearSocketInode(stat_result.inode);
                 backend.releaseFileMutationPaths(path, null);
                 path_reserved = false;
                 break :b index;
@@ -329,7 +330,7 @@ pub fn Ops(comptime Backend: type) type {
             const file_index = (findOrDiscoverFileMeta(backend, path) catch |err| {
                 return backend.faultEffect("open", err, errors.mapDiskOpenError(err));
             }) orelse return error.FileNotFound;
-            if (backend.fileStore().files.items[file_index].socket) return error.NoDevice;
+            if (backend.isSocketFile(backend.fileStore().files.items[file_index])) return error.NoDevice;
             backend.releaseFilePathLease(path);
             path_leased = false;
             const file = backend.openFileHandle(
@@ -485,7 +486,7 @@ pub fn Ops(comptime Backend: type) type {
                 entries[output_count] = .{
                     .name = reader.buffer[name_offset..][0..name.len],
                     .kind = switch (candidate.kind) {
-                        .file => if (cached) |meta| (if (meta.socket) .unix_domain_socket else .file) else .file,
+                        .file => if (backend.fileStore().socket_inodes.contains(if (cached) |meta| meta.inode else candidate.inode)) .unix_domain_socket else .file,
                         .directory => .directory,
                     },
                     .inode = if (cached) |meta| meta.inode else candidate.inode,
@@ -732,7 +733,7 @@ pub fn Ops(comptime Backend: type) type {
                 .nlink = 1,
                 .size = meta.len,
                 .permissions = permissionsOf(meta.mode, .default_file),
-                .kind = if (meta.socket) .unix_domain_socket else .file,
+                .kind = if (backend.isSocketFile(meta)) .unix_domain_socket else .file,
                 .atime = meta.atime,
                 .mtime = meta.mtime,
                 .ctime = .zero,
@@ -1400,7 +1401,7 @@ pub fn Ops(comptime Backend: type) type {
             const meta = backend.fileStore().files.items[index];
             meta.len = stat_result.size;
             meta.inode = stat_result.inode;
-            meta.socket = true;
+            backend.markSocketInode(stat_result.inode) catch return error.SystemResources;
             return index;
         }
 

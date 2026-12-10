@@ -43,9 +43,11 @@ domain, shared only on request.
   `Child.kill` run Zig functions registered with `Sim.installPrograms` as
   child processes, with simulated pipes for stdio. `Sim.signal` signals a
   child or a process group. Joining a process group that does not exist
-  fails with `PermissionDenied`, as `setpgid` does. Spawn and reap record
-  `io.process.spawn` and `io.process.exit`, and a failure to record them
-  fails the run instead of dropping the event. See
+  fails with `PermissionDenied`, as `setpgid` does. A program resolves
+  relative paths against its working directory, and pipes wait for
+  readiness in a `Batch`, so `std.process.run` honors its timeout. Spawn and
+  reap record `io.process.spawn` and `io.process.exit`, and a failure to
+  record them fails the run instead of dropping the event. See
   [Child Processes](docs/api.md#child-processes).
 
 - **Unix stream sockets.** `UnixAddress.listen` and `connect` are modeled

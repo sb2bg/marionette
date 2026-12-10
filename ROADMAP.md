@@ -30,9 +30,9 @@ Work for the stabilization candidates, in order:
   closed-peer checks pass on them; the shim's closed-peer write waited out a
   60 s `FIN_WAIT_2` that a Unix socket does not have.
 - **Allocator guidance.** Documented in 0.11 ([Choosing An
-  Allocator](docs/api.md#choosing-an-allocator)). The measurements behind it
-  belong to the support-and-performance gate below, with Jig as a real-world
-  scaling workload.
+  Allocator](https://sb2bg.github.io/marionette/api/#choosing-an-allocator)).
+  The measurements behind it belong to the support-and-performance gate
+  below, with Jig as a real-world scaling workload.
 
 ### Target Architecture
 

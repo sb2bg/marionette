@@ -218,13 +218,18 @@ environment, and stdio, and returns the exit code. Spawn selects the program
 whose name equals `argv[0]` or its basename, and fails with `FileNotFound` when
 no program matches. With `exe = .explicit`, the explicit path takes the place
 of `argv[0]`. The program runs as a task on the spawning node, so a node
-kill also ends its children.
+kill also ends its children. `Io.Dir.cwd()` in the program's own task names
+its working directory: `cwd = .{ .path = ... }` resolves against the
+spawner's, and `.inherit` keeps it. Tasks the program starts resolve against
+the node's root.
 
 Stdio are simulated pipes:
 
 - `.pipe` connects the child to the parent. A read waits for bytes or for the
   write end to close. A write waits while the 64 KiB pipe is full, and fails
-  with `BrokenPipe` once the read end closes.
+  with `BrokenPipe` once the read end closes. In a `Batch`, such as the one
+  `std.process.run` reads both pipes with, each waits for readiness, so its
+  timeout holds.
 - `.ignore` and `.close` give the child an empty stdin and discard its output.
 - `.inherit` gives the child an empty stdin. Its stdout and stderr go to
   `sim.inheritedOutput(node)`.

@@ -51,6 +51,21 @@ pub const End = struct {
     waiters: usize = 0,
 };
 
+/// Whether a read on `end` completes without waiting: bytes are buffered,
+/// the write end has closed, or the read fails.
+pub fn readReady(end: *const End) bool {
+    if (end.closed or end.side != .read) return true;
+    return end.pipe.buffer.items.len > 0 or !end.pipe.write_open;
+}
+
+/// Whether a write on `end` completes without waiting: the pipe has room,
+/// its read end has closed, its bytes go nowhere, or the write fails.
+pub fn writeReady(end: *const End) bool {
+    if (end.closed or end.side != .write) return true;
+    if (end.pipe.sink != .reader) return true;
+    return !end.pipe.read_open or end.pipe.buffer.items.len < capacity;
+}
+
 /// Pipe ends share the handle space with sockets, so handle-keyed waits on
 /// them never collide with socket waits.
 pub fn waitKey(handle: Io.File.Handle) usize {
@@ -119,6 +134,8 @@ pub fn Ops(comptime Backend: type) type {
             }
         }
 
+        /// Wakes tasks reading or writing `side`, and the batches that
+        /// watch it.
         fn wakeSide(backend: *Backend, pipe: *const Pipe, side: Side) void {
             const wait_set = backend.futex_wait_set orelse return;
             const handle = switch (side) {
@@ -126,6 +143,7 @@ pub fn Ops(comptime Backend: type) type {
                 .write => pipe.write_handle,
             } orelse return;
             _ = wait_set.wake(waitKey(handle), std.math.maxInt(usize));
+            backend.wakeBatchWaiters(@intCast(handle));
         }
 
         /// Closes the end with `handle`. Does nothing if no end has it.

@@ -412,6 +412,8 @@ pub fn Ops(comptime Backend: type) type {
                     backend.retireClosedNetHandleIfIdle(src);
                     return error.SocketUnconnected;
                 }
+                // A local `shutdown(.recv)` while parked ends the read.
+                if (connection.read_shutdown) return 0;
             }
 
             var total_read: usize = 0;

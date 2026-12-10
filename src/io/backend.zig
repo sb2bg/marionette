@@ -572,6 +572,10 @@ pub const TaskRuntime = @import("task.zig").TaskRuntime;
 
 pub const FileStore = struct {
     files: std.ArrayList(*Backend.FileMeta) = .empty,
+    /// Inodes that a Unix socket bind created. The kind belongs to the
+    /// inode, not to a path's cached entry, so a crash that brings back a
+    /// socket at a path some other file took keeps it a socket.
+    socket_inodes: std.AutoHashMapUnmanaged(u64, void) = .empty,
 
     fn deinit(self: *FileStore, allocator: std.mem.Allocator) void {
         for (self.files.items) |meta| {
@@ -579,6 +583,7 @@ pub const FileStore = struct {
             allocator.destroy(meta);
         }
         self.files.deinit(allocator);
+        self.socket_inodes.deinit(allocator);
     }
 };
 
@@ -638,9 +643,13 @@ pub const Backend = struct {
         /// disk-latency suspension points. A task killed while parked never
         /// runs its defers, so the reaper frees them.
         op_scratch: std.ArrayList(OpScratch) = .empty,
-        /// Tasks parked in a `Batch` await, keyed by the socket handles they
-        /// watch, so a readiness wake on any of them reaches the batch.
+        /// Tasks parked in a `Batch` await, keyed by the socket and pipe
+        /// handles they watch, so a readiness wake on any of them reaches
+        /// the batch.
         batch_waiters: std.ArrayList(BatchWaiter) = .empty,
+        /// Waits on a child's future through `waitFutureDone`. An orphaned
+        /// future is freed only once none remain.
+        future_waits: std.ArrayList(FutureWait) = .empty,
         children: std.ArrayList(*child_module.Child) = .empty,
     };
 
@@ -658,6 +667,7 @@ pub const Backend = struct {
         FutexKeyKind,
         ScratchKind,
         BatchWaitKind,
+        FutureWaitKind,
     };
     const lifecycle = resources_module.Lifecycle(Backend, Resources, resource_kinds);
 
@@ -867,6 +877,19 @@ pub const Backend = struct {
         pub fn release(_: *Backend, _: Entry) void {}
     };
 
+    const FutureWaitKind = struct {
+        pub const field = "future_waits";
+        pub const Entry = FutureWait;
+        pub const scope: Scope = .task;
+
+        pub fn release(_: *Backend, _: Entry) void {}
+    };
+
+    pub const FutureWait = struct {
+        owner: ResourceOwner,
+        future: *AsyncFuture,
+    };
+
     pub const BatchWaiter = struct {
         owner: ResourceOwner,
         handle: u64,
@@ -894,9 +917,6 @@ pub const Backend = struct {
         atime: Io.Timestamp = .zero,
         mode: ?u32 = null,
         deleted: bool = false,
-        /// The file a bound Unix socket created. It stats as a socket and
-        /// cannot be opened.
-        socket: bool = false,
         /// Set when a disk crash invalidates cached state. Length, timestamps,
         /// and permissions are re-derived from disk truth on next touch.
         stale: bool = false,
@@ -1470,8 +1490,51 @@ pub const Backend = struct {
 
     /// Waits until the future's task has finished, without collecting its
     /// result. Unlike `await`, a canceled wait leaves the task running.
-    pub fn waitFutureDone(_: *Backend, any_future: *Io.AnyFuture, cancelable: bool) Io.Cancelable!void {
-        try waitDone(@ptrCast(@alignCast(any_future)), if (cancelable) .cancelable else .uncancelable);
+    pub fn waitFutureDone(self: *Backend, any_future: *Io.AnyFuture, cancelable: bool) Io.Cancelable!void {
+        const future: *AsyncFuture = @ptrCast(@alignCast(any_future));
+        const wait: FutureWait = .{ .owner = self.taskOwner(), .future = future };
+        self.resources.future_waits.append(self.allocator, wait) catch {
+            // Unregistered, the wait could outlive the record; keep it.
+            future.pinned = true;
+            return waitDone(future, if (cancelable) .cancelable else .uncancelable);
+        };
+        defer {
+            for (self.resources.future_waits.items, 0..) |entry, index| {
+                if (entry.future == future and std.meta.eql(entry.owner, wait.owner)) {
+                    _ = self.resources.future_waits.swapRemove(index);
+                    break;
+                }
+            }
+            self.reclaimOrphanedFutures();
+        }
+        try waitDone(future, if (cancelable) .cancelable else .uncancelable);
+    }
+
+    /// Marks a future whose collector is gone, such as the future of a
+    /// child that a node stop discarded. It is freed once it is done and
+    /// nothing waits on it.
+    pub fn orphanFuture(_: *Backend, any_future: *Io.AnyFuture) void {
+        const future: *AsyncFuture = @ptrCast(@alignCast(any_future));
+        future.orphaned = true;
+    }
+
+    fn reclaimOrphanedFutures(self: *Backend) void {
+        var index: usize = 0;
+        next: while (index < self.resources.async_futures.items.len) {
+            const future = self.resources.async_futures.items[index];
+            if (!future.orphaned or future.pinned or !future.done) {
+                index += 1;
+                continue;
+            }
+            for (self.resources.future_waits.items) |wait| {
+                if (wait.future == future) {
+                    index += 1;
+                    continue :next;
+                }
+            }
+            _ = self.resources.async_futures.swapRemove(index);
+            future.destroy(self.allocator);
+        }
     }
 
     pub fn retireNetHandle(self: *Backend, handle: SocketHandle) void {
@@ -1720,8 +1783,10 @@ pub const Backend = struct {
         };
     }
 
+    /// The logical path a directory handle names. The cwd handle names the
+    /// calling child program's working directory, or the root.
     pub fn directoryPath(self: *Backend, dir: Io.Dir) ?[]const u8 {
-        if (dir.handle == Io.Dir.cwd().handle) return ".";
+        if (dir.handle == Io.Dir.cwd().handle) return child_ops.callerCwd(self);
         for (self.resources.directory_handles.items) |handle| {
             if (handle.handle == dir.handle) return handle.path;
         }
@@ -1927,6 +1992,23 @@ pub const Backend = struct {
         return @intCast(std.hash.Wyhash.hash(0, path));
     }
 
+    /// Whether `meta` is a socket file, which stats as a socket and cannot
+    /// be opened.
+    pub fn isSocketFile(self: *Backend, meta: *const FileMeta) bool {
+        return self.fileStore().socket_inodes.contains(meta.inode);
+    }
+
+    pub fn markSocketInode(self: *Backend, inode: u64) std.mem.Allocator.Error!void {
+        try self.fileStore().socket_inodes.put(self.allocator, inode, {});
+    }
+
+    /// A new regular file holds `inode`; a disk that reuses inode numbers,
+    /// such as one whose crash rolled back a socket's creation, must not
+    /// make it a socket.
+    pub fn clearSocketInode(self: *Backend, inode: u64) void {
+        _ = self.fileStore().socket_inodes.remove(inode);
+    }
+
     pub fn nowTimestamp(self: *const Backend) Io.Timestamp {
         return Io.Timestamp.fromNanoseconds(@intCast(self.world.now()));
     }
@@ -2022,6 +2104,8 @@ pub const Backend = struct {
     fn reapEndedTasks(self: *Backend, task_control: ?ProcessTaskControl) void {
         const control = task_control orelse return;
         lifecycle.reapEndedTasks(self, &self.resources, control);
+        // Killed waiters are gone now, so a discarded child's future may be.
+        self.reclaimOrphanedFutures();
     }
 
     /// Phase 4, in safe builds: the stopped incarnation holds no entry of a
@@ -2930,6 +3014,10 @@ const AsyncFuture = struct {
     done: bool = false,
     result: AlignedStorage,
     cancel_acknowledged: bool = false,
+    /// No caller can collect the record any more.
+    orphaned: bool = false,
+    /// An unregistered wait may still read the record.
+    pinned: bool = false,
 
     fn create(
         backend: *Backend,
@@ -3461,6 +3549,15 @@ fn simOperationReady(backend: *Backend, operation: Io.Operation) bool {
             const engine = backend.tcpEngine() orelse return true;
             return net_tcp_ops.writeReady(engine, connection);
         },
+        // Files are always ready; pipe ends wait for bytes, room, or a close.
+        .file_read_streaming => |read| {
+            const end = backend.pipeEnd(read.file.handle) orelse return true;
+            return pipe_module.readReady(end);
+        },
+        .file_write_streaming => |write| {
+            const end = backend.pipeEnd(write.file.handle) orelse return true;
+            return pipe_module.writeReady(end);
+        },
         else => return true,
     }
 }
@@ -3469,6 +3566,8 @@ fn batchHandle(operation: Io.Operation) ?u64 {
     return switch (operation) {
         .net_read => |read| @intCast(read.socket_handle),
         .net_write => |write| @intCast(write.socket_handle),
+        .file_read_streaming => |read| @intCast(read.file.handle),
+        .file_write_streaming => |write| @intCast(write.file.handle),
         else => null,
     };
 }
@@ -3509,7 +3608,7 @@ fn simBatchAwait(backend: *Backend, batch: *Io.Batch, deadline: ?u64, concurrent
         if (deadline) |at| if (at <= backend.world.now()) return error.Timeout;
         const wait_set = backend.futex_wait_set orelse return error.ConcurrencyUnavailable;
         // In-memory IP streams (no network configured) never wake a batch;
-        // Unix streams do.
+        // Unix streams and pipe ends do.
         var watched = batch.submitted.head;
         while (watched != .none) {
             const storage = &batch.storage[watched.toIndex()];
@@ -3517,8 +3616,9 @@ fn simBatchAwait(backend: *Backend, batch: *Io.Batch, deadline: ?u64, concurrent
                 watched = storage.submission.node.next;
                 continue;
             };
-            const connection = backend.connection(@intCast(handle)) orelse return error.ConcurrencyUnavailable;
-            if (connection.tcp == null and !connection.unix) return error.ConcurrencyUnavailable;
+            if (backend.connection(@intCast(handle))) |connection| {
+                if (connection.tcp == null and !connection.unix) return error.ConcurrencyUnavailable;
+            } else if (backend.pipeEnd(@intCast(handle)) == null) return error.ConcurrencyUnavailable;
             watched = storage.submission.node.next;
         }
         const key = futex_module.waitKey(.connection, futex_module.max_wait_key_payload - backend.next_batch_key);

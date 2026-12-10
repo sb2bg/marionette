@@ -70,7 +70,7 @@ lives in the host's storage domain.
 | --- | --- | --- |
 | `listen` on a pathname | Exact | Creates the socket file. Anything already at the path, a stale socket file included, is `AddressInUse`; a missing parent is `FileNotFound`, and a file in a parent's place `NotDir`. The file stays after the listener closes, until it is unlinked. |
 | The socket file | Exact | `stat` and directory listings report `unix_domain_socket`; opening it fails with `NoDevice` (`ENXIO`). Renaming moves the binding with the file; unlinking it or replacing it at the path refuses later connects. |
-| Socket file durability | Abstracted | Binding is a namespace change made through the disk, so a crash keeps or loses the file as it would a new file. The file's socket type lives in the domain's metadata rather than on the disk. |
+| Socket file durability | Abstracted | Binding is a namespace change made through the disk, so a crash keeps or loses the file as it would a new file. The socket type belongs to the file's inode, kept in the domain's metadata rather than on the disk, so a crash that brings the socket back to its path brings back its type. |
 | `listen` on an abstract name | Abstracted | A leading NUL binds in a per-host namespace with no file, and the name frees with its listener, as on Linux; the simulator offers it on every host OS. |
 | Empty address | Unsupported | Linux autobinding is not modeled: listen returns `AddressUnavailable` and connect `FileNotFound`, each recorded as unmodeled. |
 | `connect` | Exact | Completes at once. A missing path is `FileNotFound`. A path whose file has no listener bound to it, a stale socket, a regular file, or a directory, is `ConnectionRefused`. |
@@ -79,7 +79,7 @@ lives in the host's storage domain.
 | `accept` | Exact | Returns the placeholder address `127.0.0.1:0` that `std.Io.Threaded` gives a Unix peer. |
 | Stream data | Divergent | A write lands in the peer's buffer at once. The buffer is unbounded, so a write never blocks; a host blocks the writer once its socket buffer is full. |
 | Closed peer | Exact | Reads drain buffered data, then return end of stream. Writes fail at once with `SocketUnconnected`, which is how `std.Io.Threaded` reports `EPIPE`. As on Linux, closing a socket with unread data makes the peer's next read fail with `ConnectionResetByPeer`. |
-| `shutdown` | Exact | `.send`: the peer reads end of stream. `.recv`: later reads return end of stream, and the peer's writes fail with `SocketUnconnected`. |
+| `shutdown` | Exact | `.send`: the peer reads end of stream. `.recv`: reads return end of stream, a read already waiting included, and the peer's writes fail with `SocketUnconnected`. |
 | `Batch` and `operateTimeout` | Exact | Read readiness is real: data, end of stream, or an error. Writes are always ready. |
 | Ancillary data | Unsupported | Passing file descriptors is not modeled; nonempty control data returns `error.Unexpected`, as for IP streams. |
 | Process kill | Exact | The host's kernel closes each socket; the socket file stays. |

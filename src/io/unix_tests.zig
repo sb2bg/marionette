@@ -279,6 +279,72 @@ test "unix: a socket file follows the disk's crash model" {
     try std.testing.expectError(error.AddressInUse, kept.listen(io, .{}));
 }
 
+test "unix: a socket kept by a crash is a socket at its path again" {
+    var world = try World.init(std.testing.allocator, .{ .seed = 0x5C0A, .tick_ns = 10 });
+    defer world.deinit();
+    const sim = try world.simulate(.{ .network = .{ .nodes = 1 } });
+    const io = sim.env.io();
+    const cwd = Io.Dir.cwd();
+
+    const address = try Io.net.UnixAddress.init("app.sock");
+    var server = try address.listen(io, .{});
+    const bound = try cwd.statFile(io, "app.sock", .{});
+    const root = try cwd.openFile(io, ".", .{ .allow_directory = true });
+    try root.sync(io);
+    root.close(io);
+    server.deinit(io);
+
+    // An unsynced replacement by a regular file is lost with the crash, and
+    // the socket's inode returns to the path.
+    try cwd.deleteFile(io, "app.sock");
+    const replacement = try cwd.createFile(io, "app.sock", .{});
+    replacement.close(io);
+    try std.testing.expectEqual(Io.File.Kind.file, (try cwd.statFile(io, "app.sock", .{})).kind);
+    try sim.control.disk.crashWith(.lost_write);
+    try sim.control.disk.restart();
+    try sim.control.process.restart(0);
+    const recovered = try cwd.statFile(io, "app.sock", .{});
+    try std.testing.expectEqual(bound.inode, recovered.inode);
+    try std.testing.expectEqual(Io.File.Kind.unix_domain_socket, recovered.kind);
+    try std.testing.expectError(error.NoDevice, cwd.openFile(io, "app.sock", .{}));
+}
+
+test "unix: a local receive shutdown ends a blocked read" {
+    if (!fiber_supported) return error.SkipZigTest;
+
+    const Reader = struct {
+        io: Io,
+        stream: Io.net.Stream,
+        len: ?usize = null,
+
+        fn run(self: *@This()) void {
+            var buffer: [8]u8 = undefined;
+            self.len = read(self.io, self.stream, &buffer) catch @panic("read failed");
+        }
+    };
+
+    var world = try World.init(std.testing.allocator, .{ .seed = 0x5C0B, .tick_ns = 10 });
+    defer world.deinit();
+    const sim = try world.simulate(.{});
+    const io = sim.env.io();
+    const address = try Io.net.UnixAddress.init("app.sock");
+    var server = try address.listen(io, .{});
+    defer server.deinit(io);
+    const client = try address.connect(io);
+    defer client.close(io);
+    const accepted = try server.accept(io);
+    defer accepted.close(io);
+
+    var reader: Reader = .{ .io = io, .stream = accepted };
+    var future = try Io.concurrent(io, Reader.run, .{&reader});
+    try io.sleep(.fromMilliseconds(10), .awake);
+    try std.testing.expectEqual(null, reader.len);
+    // The peer stays open and idle; only the local shutdown ends the read.
+    try accepted.shutdown(io, .recv);
+    future.await(io);
+    try std.testing.expectEqual(@as(?usize, 0), reader.len);
+}
+
 test "unix: a batch read wakes when the peer writes" {
     if (!fiber_supported) return error.SkipZigTest;
 
