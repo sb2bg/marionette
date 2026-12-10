@@ -77,10 +77,10 @@ lives in the host's storage domain.
 | Hosts | Exact | A connect reaches only listeners on its own host. A host sharing a storage domain sees the socket file and is refused. |
 | `listen.kernel_backlog` | Divergent | An excess connect is refused at once, as on macOS and BSD; Linux would block it. |
 | `accept` | Exact | Returns the placeholder address `127.0.0.1:0` that `std.Io.Threaded` gives a Unix peer. |
-| Stream data | Divergent | A write lands in the peer's buffer at once. The buffer is unbounded, so a write never blocks; a host blocks the writer once its socket buffer is full. |
+| Stream data | Abstracted | Each direction holds `SimulateOptions.unix_stream_buffer_bytes` (default 212992, Linux's socket buffer size). A write takes what fits and returns that count; with no room it waits until the reader drains bytes or either side closes. A host accounts buffers per packet and blocks a write until all of it is sent; the bytes the reader sees are the same. |
 | Closed peer | Exact | Reads drain buffered data, then return end of stream. Writes fail at once with `SocketUnconnected`, which is how `std.Io.Threaded` reports `EPIPE`. As on Linux, closing a socket with unread data makes the peer's next read fail with `ConnectionResetByPeer`. |
 | `shutdown` | Exact | `.send`: the peer reads end of stream. `.recv`: reads return end of stream, a read already waiting included, and the peer's writes fail with `SocketUnconnected`. |
-| `Batch` and `operateTimeout` | Exact | Read readiness is real: data, end of stream, or an error. Writes are always ready. |
+| `Batch` and `operateTimeout` | Exact | Readiness is real. A read is ready with data, end of stream, or an error; a write with room in the peer's buffer or an error. |
 | Ancillary data | Unsupported | Passing file descriptors is not modeled; nonempty control data returns `error.Unexpected`, as for IP streams. |
 | Process kill | Exact | The host's kernel closes each socket; the socket file stays. |
 | Disk crash | Abstracted | The domain's processes stop and their sockets vanish; the file survives only if the crash keeps it. |

@@ -63,6 +63,43 @@ pub fn Ops(comptime Backend: type) type {
             };
         }
 
+        /// Bytes in a writev-style payload: the header, each data slice, and
+        /// `splat` repetitions of the final slice.
+        fn writevPayloadLen(header: []const u8, data: []const []const u8, splat: usize) usize {
+            var total = header.len;
+            if (data.len > 0) {
+                for (data[0 .. data.len - 1]) |bytes| total += bytes.len;
+                total += data[data.len - 1].len * splat;
+            }
+            return total;
+        }
+
+        /// Append the first `limit` bytes of a writev-style payload to `list`.
+        fn appendWritevPrefix(
+            backend: *Backend,
+            list: *std.ArrayList(u8),
+            header: []const u8,
+            data: []const []const u8,
+            splat: usize,
+            limit: usize,
+        ) error{SystemResources}!void {
+            list.ensureUnusedCapacity(backend.allocator, limit) catch return error.SystemResources;
+            var left = limit;
+            const take = struct {
+                fn take(out: *std.ArrayList(u8), bytes: []const u8, remaining: *usize) void {
+                    const size = @min(bytes.len, remaining.*);
+                    out.appendSliceAssumeCapacity(bytes[0..size]);
+                    remaining.* -= size;
+                }
+            }.take;
+            take(list, header, &left);
+            if (data.len > 0) {
+                for (data[0 .. data.len - 1]) |bytes| take(list, bytes, &left);
+                var repeat: usize = 0;
+                while (repeat < splat and left > 0) : (repeat += 1) take(list, data[data.len - 1], &left);
+            }
+        }
+
         /// Append a writev-style payload to `list`: the header, then each data
         /// slice, then `splat` repetitions of the final slice. Mirrors std.Io's
         /// scatter/splat write encoding.
@@ -426,6 +463,18 @@ pub fn Ops(comptime Backend: type) type {
             }
 
             connection.inbox.replaceRangeAssumeCapacity(0, total_read, &.{});
+            if (connection.unix) {
+                // Readers and the peer's writers share wait keys, so wake
+                // all of them: this side's other readers for what is left,
+                // and the peer's writers for the room this read made.
+                if (connection.inbox.items.len > 0 and connection.waiters > 0)
+                    backend.wakeConnection(src, std.math.maxInt(usize));
+                if (connection.peer) |peer| {
+                    peer.backend.wakeConnection(peer.handle, std.math.maxInt(usize));
+                    peer.backend.wakeBatchWaiters(@intCast(peer.handle));
+                }
+                return total_read;
+            }
             // A write wakes one reader. Hand what this read left to the next.
             if (connection.inbox.items.len > 0 and connection.waiters > 0) backend.wakeConnection(src, 1);
             return total_read;
@@ -448,13 +497,10 @@ pub fn Ops(comptime Backend: type) type {
                     else => |other| other,
                 };
             }
+            if (connection.unix) return writeUnix(backend, dest, header, data, splat);
             if (connection.closed or connection.write_shutdown) return error.SocketUnconnected;
             const peer_ref = connection.peer orelse return error.SocketUnconnected;
-            const peer = peer_ref.backend.connection(peer_ref.handle) orelse
-                return if (connection.unix) error.SocketUnconnected else error.ConnectionResetByPeer;
-            // A Unix write to a closed or read-shutdown peer fails with
-            // EPIPE, which `std.Io.Threaded` reports as `SocketUnconnected`.
-            if (connection.unix and (peer.closed or peer.read_shutdown)) return error.SocketUnconnected;
+            const peer = peer_ref.backend.connection(peer_ref.handle) orelse return error.ConnectionResetByPeer;
             if (peer.closed) return error.ConnectionResetByPeer;
 
             const start_len = peer.inbox.items.len;
@@ -462,8 +508,64 @@ pub fn Ops(comptime Backend: type) type {
 
             try appendWritevPayload(peer_ref.backend, &peer.inbox, header, data, splat);
             peer_ref.backend.wakeConnection(peer_ref.handle, 1);
-            if (connection.unix) peer_ref.backend.wakeBatchWaiters(@intCast(peer_ref.handle));
             return peer.inbox.items.len - start_len;
+        }
+
+        /// Whether a Unix write on `connection` completes without waiting:
+        /// the peer's buffer has room, or the write fails.
+        pub fn unixWriteReady(backend: *Backend, connection: *const Backend.ConnectionState) bool {
+            if (connection.closed or connection.write_shutdown) return true;
+            const peer_ref = connection.peer orelse return true;
+            const peer = peer_ref.backend.connection(peer_ref.handle) orelse return true;
+            if (peer.closed or peer.read_shutdown) return true;
+            return peer.inbox.items.len < backend.world.unix_stream_buffer_bytes;
+        }
+
+        /// A Unix write takes what fits in the peer's buffer and returns that
+        /// count. With no room it waits until the reader drains bytes or
+        /// either side closes. A write to a closed or read-shutdown peer
+        /// fails with EPIPE, which `std.Io.Threaded` reports as
+        /// `SocketUnconnected`.
+        fn writeUnix(
+            backend: *Backend,
+            dest: SocketHandle,
+            header: []const u8,
+            data: []const []const u8,
+            splat: usize,
+        ) Io.net.Stream.Writer.Error!usize {
+            const total = writevPayloadLen(header, data, splat);
+            while (true) {
+                const connection = backend.connection(dest) orelse return error.SocketUnconnected;
+                if (connection.closed) {
+                    backend.retireClosedNetHandleIfIdle(dest);
+                    return error.SocketUnconnected;
+                }
+                if (connection.write_shutdown) return error.SocketUnconnected;
+                const peer_ref = connection.peer orelse return error.SocketUnconnected;
+                const peer = peer_ref.backend.connection(peer_ref.handle) orelse return error.SocketUnconnected;
+                if (peer.closed or peer.read_shutdown) return error.SocketUnconnected;
+                if (total == 0) return 0;
+                const space = backend.world.unix_stream_buffer_bytes -| peer.inbox.items.len;
+                if (space > 0) {
+                    const size = @min(space, total);
+                    try appendWritevPrefix(peer_ref.backend, &peer.inbox, header, data, splat, size);
+                    // The peer's own writers share its wait key; wake all.
+                    peer_ref.backend.wakeConnection(peer_ref.handle, std.math.maxInt(usize));
+                    peer_ref.backend.wakeBatchWaiters(@intCast(peer_ref.handle));
+                    return size;
+                }
+                const wait_set = backend.futex_wait_set orelse return error.ConnectionTimedOut;
+                connection.waiters += 1;
+                const wait_result = wait_set.blockUntilCancelable(backend.connectionWaitKey(dest), null);
+                connection.waiters -= 1;
+                switch (wait_result) {
+                    .woken, .timed_out => {},
+                    .canceled, .failed => {
+                        if (connection.closed) backend.retireClosedNetHandleIfIdle(dest);
+                        return error.Canceled;
+                    },
+                }
+            }
         }
 
         pub fn simNetClose(userdata: ?*anyopaque, sockets: []const Io.net.Socket) void {

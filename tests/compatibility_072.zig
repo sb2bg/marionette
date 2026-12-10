@@ -53,7 +53,7 @@ const App = struct {
 };
 
 fn fixture(comptime name: []const u8, actual: []const u8) !void {
-    try std.testing.expectEqualStrings(@embedFile("fixtures/0.11.0/" ++ name), actual);
+    try std.testing.expectEqualStrings(@embedFile("fixtures/0.12.0/" ++ name), actual);
 }
 
 fn compareArtifacts(comptime name: []const u8, report: *const mar.RunReport) !void {
@@ -348,6 +348,20 @@ test "0.11 compatibility: fixtures change only the disk revision and the removed
             const network = try withoutClassified011Events(std.testing.allocator, pretty);
             defer std.testing.allocator.free(network);
             try std.testing.expectEqualStrings(previous, network);
+        }
+    }
+}
+
+test "0.12 compatibility: fixtures change only the network model version" {
+    inline for (.{ "process", "reduced" }) |name| {
+        inline for (.{ "-trace.txt", "-replay.json", "-manifest.json" }) |suffix| {
+            const previous = @embedFile("fixtures/0.11.0/" ++ name ++ suffix);
+            const current = @embedFile("fixtures/0.12.0/" ++ name ++ suffix);
+            const compact = try std.mem.replaceOwned(u8, std.testing.allocator, current, "\"model_version\":6}", "\"model_version\":5}");
+            defer std.testing.allocator.free(compact);
+            const pretty = try std.mem.replaceOwned(u8, std.testing.allocator, compact, "\"model_version\": 6\n", "\"model_version\": 5\n");
+            defer std.testing.allocator.free(pretty);
+            try std.testing.expectEqualStrings(previous, pretty);
         }
     }
 }

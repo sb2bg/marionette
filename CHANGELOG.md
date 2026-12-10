@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.12.0 - Unreleased
+
+- **Breaking: bounded Unix-domain stream buffers, network model version 6.**
+  Each direction of a Unix stream holds
+  `SimulateOptions.unix_stream_buffer_bytes` (default 212992, Linux's socket
+  buffer size). A write takes what fits and returns that count; with no room
+  it waits until the reader drains bytes or either side closes, and a write
+  waiting on a peer that closes fails with `SocketUnconnected`. `Batch`
+  reports write readiness. Writes used to land at once in an unbounded
+  buffer, which hid deadlocks between processes that both write before
+  reading. A zero buffer is `InvalidUnixStreamBuffer`. Replay rejects network
+  capsules recorded under version 5.
+
 ## v0.11.0 - 2026-12-10
 
 Independent host storage: each host owns a storage namespace and a crash

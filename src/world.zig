@@ -175,6 +175,8 @@ pub const World = struct {
     last_fault: ?FaultRef = null,
     /// `SimulateOptions.strict_capabilities` for this simulation.
     strict_capabilities: bool = false,
+    /// `SimulateOptions.unix_stream_buffer_bytes` for this simulation.
+    unix_stream_buffer_bytes: usize = default_unix_stream_buffer_bytes,
     /// The simulation's storage domains, once created.
     storage_domains: ?*StorageDomains = null,
     /// First unmodeled operation touched under strict capabilities.
@@ -351,6 +353,9 @@ pub const World = struct {
 
     /// Static configuration for `World.simulate`, fixed for the life of
     /// the simulation. Runtime fault rates live on `SimControl` instead.
+    /// Linux's default socket buffer size (`net.core.wmem_default`).
+    pub const default_unix_stream_buffer_bytes: u32 = 212992;
+
     pub const SimulateOptions = struct {
         allocation: allocation_module.FaultOptions = .{},
         disk: disk_module.DiskOptions = .{},
@@ -384,23 +389,30 @@ pub const World = struct {
         /// Code that never yields still needs the watchdog. Null (the
         /// default) leaves scheduling unbounded.
         step_budget: ?u64 = null,
+        /// Bytes one direction of a Unix-domain stream holds before a write
+        /// waits for the reader. A write takes what fits and returns that
+        /// count; with no room it waits until the reader drains bytes or
+        /// either side closes. The default is Linux's socket buffer size.
+        unix_stream_buffer_bytes: u32 = default_unix_stream_buffer_bytes,
         /// Fail the run as `unsupported_operation` when application code
         /// touches an operation the simulator does not model (symbolic and
-        /// hard links, ownership, memory maps, datagram and
-        /// Unix-domain sockets), even if the application handles the error it
-        /// returns. Off, the operation still fails as a host without the
+        /// hard links, ownership, memory maps, datagram sockets, and Unix
+        /// autobinding and descriptor passing), even if the application
+        /// handles the error it returns. Off, the operation still fails as a host without the
         /// feature would and records `io.unmodeled`, so intentional
         /// feature-absence testing stays selectable.
         strict_capabilities: bool = false,
 
-        /// Omit an unset step budget and default capability mode so artifacts
-        /// without them keep the earlier byte format. Parsing restores the
-        /// defaults.
+        /// Omit an unset step budget, the default capability mode, and the
+        /// default Unix stream buffer so artifacts without them keep the
+        /// earlier byte format. Parsing restores the defaults.
         pub fn jsonStringify(self: SimulateOptions, writer: anytype) !void {
             try writer.beginObject();
             inline for (@typeInfo(SimulateOptions).@"struct".field_names) |name| {
                 const omit = (comptime std.mem.eql(u8, name, "step_budget")) and self.step_budget == null or
-                    (comptime std.mem.eql(u8, name, "strict_capabilities")) and !self.strict_capabilities;
+                    (comptime std.mem.eql(u8, name, "strict_capabilities")) and !self.strict_capabilities or
+                    (comptime std.mem.eql(u8, name, "unix_stream_buffer_bytes")) and
+                        self.unix_stream_buffer_bytes == default_unix_stream_buffer_bytes;
                 if (!omit) {
                     try writer.objectField(name);
                     try writer.write(@field(self, name));
@@ -573,9 +585,12 @@ pub const World = struct {
         const transaction_checkpoint = self.transactionCheckpoint();
         errdefer self.rollbackTransaction(transaction_checkpoint);
 
+        if (options.unix_stream_buffer_bytes == 0) return error.InvalidUnixStreamBuffer;
+
         self.simulation_created = true;
         errdefer self.simulation_created = false;
         self.strict_capabilities = options.strict_capabilities;
+        self.unix_stream_buffer_bytes = options.unix_stream_buffer_bytes;
 
         const teardown_checkpoint = self.teardowns.items.len;
         errdefer self.rollbackTeardowns(teardown_checkpoint);

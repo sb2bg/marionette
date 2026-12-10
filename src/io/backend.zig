@@ -3745,6 +3745,7 @@ fn simOperationReady(backend: *Backend, operation: Io.Operation) bool {
         },
         .net_write => |write| {
             const connection = backend.connection(write.socket_handle) orelse return true;
+            if (connection.unix) return net_ops.unixWriteReady(backend, connection);
             if (connection.closed or connection.tcp == null) return true;
             const engine = backend.tcpEngine() orelse return true;
             return net_tcp_ops.writeReady(engine, connection);

@@ -477,7 +477,7 @@ test "tcp_v1: capsules record the network model and replay exactly" {
     const bytes = try mar.ReplayCapsule.encode(std.testing.allocator, &report, identity);
     defer std.testing.allocator.free(bytes);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\"semantics\":\"tcp_v1\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"model_version\":5") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"model_version\":6") != null);
 
     var capsule = try mar.ReplayCapsule.decode(std.testing.allocator, bytes);
     defer capsule.deinit();
@@ -486,8 +486,8 @@ test "tcp_v1: capsules record the network model and replay exactly" {
     defer replay.deinit();
     try std.testing.expect(replay == .passed);
 
-    inline for (.{ "\"model_version\":1", "\"model_version\":2", "\"model_version\":3", "\"model_version\":4" }) |old_model| {
-        const changed = try std.mem.replaceOwned(u8, std.testing.allocator, bytes, "\"model_version\":5", old_model);
+    inline for (.{ "\"model_version\":1", "\"model_version\":2", "\"model_version\":3", "\"model_version\":4", "\"model_version\":5" }) |old_model| {
+        const changed = try std.mem.replaceOwned(u8, std.testing.allocator, bytes, "\"model_version\":6", old_model);
         defer std.testing.allocator.free(changed);
         try std.testing.expectError(error.IncompatibleNetworkModel, mar.ReplayCapsule.decode(std.testing.allocator, changed));
     }

@@ -32,7 +32,9 @@ application deadlines when scheduler waits round up to a tick. Model version 4
 wakes all pending batch reads and writes when their local socket closes.
 Model version 5 (0.11) drops a handshake's final `ACK` while the accept
 queue is full and resets a connection when data arrives after `close`.
-Capsules recorded under earlier versions, including 0.10.0's version 4,
+Model version 6 (0.12) bounds Unix-domain stream buffers, so a write to a
+full buffer waits for the reader.
+Capsules recorded under earlier versions, including 0.11.0's version 5,
 require their pinned build.
 
 ## Topology

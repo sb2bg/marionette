@@ -439,3 +439,170 @@ test "unix: one write wakes every reader its bytes satisfy" {
     first.await(io);
     second.await(io);
 }
+
+const PendingWrite = struct {
+    io: Io,
+    stream: Io.net.Stream,
+    bytes: []const u8,
+    result: ?(Io.net.Stream.Writer.Error!usize) = null,
+
+    fn run(self: *@This()) void {
+        self.result = write(self.io, self.stream, self.bytes);
+    }
+};
+
+const PendingRead = struct {
+    io: Io,
+    stream: Io.net.Stream,
+    buffer: [16]u8 = undefined,
+    len: ?usize = null,
+
+    fn run(self: *@This()) void {
+        self.len = read(self.io, self.stream, &self.buffer) catch @panic("read failed");
+    }
+};
+
+const Pair = struct {
+    server: Io.net.Server,
+    client: Io.net.Stream,
+    accepted: Io.net.Stream,
+
+    fn open(io: Io) !Pair {
+        const address = try Io.net.UnixAddress.init("app.sock");
+        var server = try address.listen(io, .{});
+        errdefer server.deinit(io);
+        const client = try address.connect(io);
+        errdefer client.close(io);
+        return .{ .server = server, .client = client, .accepted = try server.accept(io) };
+    }
+
+    fn close(self: *Pair, io: Io) void {
+        self.accepted.close(io);
+        self.client.close(io);
+        self.server.deinit(io);
+    }
+};
+
+test "unix: a write takes what fits, then waits for the reader to make room" {
+    if (!fiber_supported) return error.SkipZigTest;
+
+    var world = try World.init(std.testing.allocator, .{ .seed = 0x5C0D, .tick_ns = 10 });
+    defer world.deinit();
+    const sim = try world.simulate(.{ .unix_stream_buffer_bytes = 8 });
+    const io = sim.env.io();
+    var pair = try Pair.open(io);
+    defer pair.close(io);
+
+    // A write larger than the buffer returns the bytes that fit.
+    try std.testing.expectEqual(@as(usize, 8), try write(io, pair.client, "0123456789"));
+
+    var writer: PendingWrite = .{ .io = io, .stream = pair.client, .bytes = "more" };
+    var future = try Io.concurrent(io, PendingWrite.run, .{&writer});
+    try io.sleep(.fromMilliseconds(10), .awake);
+    try std.testing.expectEqual(null, writer.result);
+
+    // Reading makes room, and the waiting write takes it.
+    var buffer: [3]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 3), try read(io, pair.accepted, &buffer));
+    future.await(io);
+    try std.testing.expectEqual(@as(usize, 3), try writer.result.?);
+    var rest: [16]u8 = undefined;
+    const len = try read(io, pair.accepted, &rest);
+    try std.testing.expectEqualStrings("34567mor", rest[0..len]);
+}
+
+test "unix: a writer waiting for room does not take its socket's reader's wake" {
+    if (!fiber_supported) return error.SkipZigTest;
+
+    var world = try World.init(std.testing.allocator, .{ .seed = 0x5C0E, .tick_ns = 10 });
+    defer world.deinit();
+    const sim = try world.simulate(.{ .unix_stream_buffer_bytes = 4 });
+    const io = sim.env.io();
+    var pair = try Pair.open(io);
+    defer pair.close(io);
+
+    // Fill the client's buffer so a write from the accepted side waits on
+    // the accepted socket, where its reader waits too.
+    try std.testing.expectEqual(@as(usize, 4), try write(io, pair.accepted, "full"));
+    var writer: PendingWrite = .{ .io = io, .stream = pair.accepted, .bytes = "x" };
+    var reader: PendingRead = .{ .io = io, .stream = pair.accepted };
+    var write_future = try Io.concurrent(io, PendingWrite.run, .{&writer});
+    var read_future = try Io.concurrent(io, PendingRead.run, .{&reader});
+    try io.sleep(.fromMilliseconds(10), .awake);
+
+    _ = try write(io, pair.client, "hi");
+    try io.sleep(.fromMilliseconds(10), .awake);
+    try std.testing.expectEqual(@as(?usize, 2), reader.len);
+    try std.testing.expectEqual(null, writer.result);
+    read_future.await(io);
+
+    var buffer: [4]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 4), try read(io, pair.client, &buffer));
+    write_future.await(io);
+    try std.testing.expectEqual(@as(usize, 1), try writer.result.?);
+}
+
+test "unix: a writer waiting for room fails when the peer closes" {
+    if (!fiber_supported) return error.SkipZigTest;
+
+    var world = try World.init(std.testing.allocator, .{ .seed = 0x5C0F, .tick_ns = 10 });
+    defer world.deinit();
+    const sim = try world.simulate(.{ .unix_stream_buffer_bytes = 4 });
+    const io = sim.env.io();
+    const address = try Io.net.UnixAddress.init("app.sock");
+    var server = try address.listen(io, .{});
+    defer server.deinit(io);
+    const client = try address.connect(io);
+    defer client.close(io);
+    const accepted = try server.accept(io);
+
+    _ = try write(io, client, "full");
+    var writer: PendingWrite = .{ .io = io, .stream = client, .bytes = "x" };
+    var future = try Io.concurrent(io, PendingWrite.run, .{&writer});
+    try io.sleep(.fromMilliseconds(10), .awake);
+    try std.testing.expectEqual(null, writer.result);
+    accepted.close(io);
+    future.await(io);
+    try std.testing.expectError(error.SocketUnconnected, writer.result.?);
+}
+
+test "unix: a batch write waits for room" {
+    if (!fiber_supported) return error.SkipZigTest;
+
+    const Drainer = struct {
+        io: Io,
+        stream: Io.net.Stream,
+
+        fn run(self: *@This()) void {
+            self.io.sleep(.fromMilliseconds(1), .awake) catch return;
+            var buffer: [2]u8 = undefined;
+            _ = read(self.io, self.stream, &buffer) catch @panic("read failed");
+        }
+    };
+
+    var world = try World.init(std.testing.allocator, .{ .seed = 0x5C10, .tick_ns = 10 });
+    defer world.deinit();
+    const sim = try world.simulate(.{ .unix_stream_buffer_bytes = 4 });
+    const io = sim.env.io();
+    var pair = try Pair.open(io);
+    defer pair.close(io);
+
+    _ = try write(io, pair.client, "full");
+    var drainer: Drainer = .{ .io = io, .stream = pair.accepted };
+    var future = try Io.concurrent(io, Drainer.run, .{&drainer});
+    defer future.await(io);
+
+    const data = [_][]const u8{"xyz"};
+    var storage: [1]Io.Operation.Storage = undefined;
+    var batch = Io.Batch.init(&storage);
+    _ = batch.add(.{ .net_write = .{ .socket_handle = pair.client.socket.handle, .data = &data } });
+    try batch.awaitConcurrent(io, .none);
+    const completion = batch.next().?;
+    try std.testing.expectEqual(@as(usize, 2), try completion.result.net_write);
+}
+
+test "unix: a zero stream buffer is rejected" {
+    var world = try World.init(std.testing.allocator, .{ .seed = 0x5C11, .tick_ns = 10 });
+    defer world.deinit();
+    try std.testing.expectError(error.InvalidUnixStreamBuffer, world.simulate(.{ .unix_stream_buffer_bytes = 0 }));
+}
