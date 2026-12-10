@@ -8,6 +8,7 @@ const record_format = @import("record_format.zig");
 
 const allocation_module = @import("allocation.zig");
 const clock_module = @import("clock.zig");
+const clocks_module = @import("clocks.zig");
 const decision_module = @import("decision.zig");
 const disk_module = @import("disk/root.zig");
 const env_module = @import("env.zig");
@@ -181,6 +182,10 @@ pub const World = struct {
     unix_stream_buffer_bytes: usize = default_unix_stream_buffer_bytes,
     /// The simulation's storage domains, once created.
     storage_domains: ?*StorageDomains = null,
+    /// Hosts in this simulation.
+    host_count: usize = 1,
+    /// Per-host clocks, created by clock options or the first clock fault.
+    clock_model: ?clocks_module.Model = null,
     /// First unmodeled operation touched under strict capabilities.
     unsupported_operation: ?[]const u8 = null,
 
@@ -331,6 +336,7 @@ pub const World = struct {
             teardown.deinit(teardown.ptr, self.allocator);
         }
         self.teardowns.deinit(self.allocator);
+        self.dropClockModel();
         self.trace_log.deinit(self.allocator);
         self.decisions.deinit();
         self.* = undefined;
@@ -424,6 +430,9 @@ pub const World = struct {
         /// count; with no room it waits until the reader drains bytes or
         /// either side closes. The default is Linux's socket buffer size.
         unix_stream_buffer_bytes: u32 = default_unix_stream_buffer_bytes,
+        /// Independent per-host clocks: offsets, drift, and timer delays.
+        /// The default keeps every host on true simulated time.
+        clocks: clocks_module.Options = .{},
         /// Fail the run as `unsupported_operation` when application code
         /// touches an operation the simulator does not model (symbolic and
         /// hard links, ownership, memory maps, datagram sockets, and Unix
@@ -442,7 +451,8 @@ pub const World = struct {
                 const omit = (comptime std.mem.eql(u8, name, "step_budget")) and self.step_budget == null or
                     (comptime std.mem.eql(u8, name, "strict_capabilities")) and !self.strict_capabilities or
                     (comptime std.mem.eql(u8, name, "unix_stream_buffer_bytes")) and
-                        self.unix_stream_buffer_bytes == default_unix_stream_buffer_bytes;
+                        self.unix_stream_buffer_bytes == default_unix_stream_buffer_bytes or
+                    (comptime std.mem.eql(u8, name, "clocks")) and self.clocks.isDefault();
                 if (!omit) {
                     try writer.objectField(name);
                     try writer.write(@field(self, name));
@@ -616,6 +626,8 @@ pub const World = struct {
         errdefer self.rollbackTransaction(transaction_checkpoint);
 
         if (options.unix_stream_buffer_bytes == 0) return error.InvalidUnixStreamBuffer;
+        const clock_hosts = if (options.network) |network_options| @max(network_options.nodes, 1) else 1;
+        try options.clocks.validate(clock_hosts);
 
         self.simulation_created = true;
         errdefer self.simulation_created = false;
@@ -632,7 +644,10 @@ pub const World = struct {
                 return error.InvalidNode;
             try network_options.validateStorage();
         }
-        const host_count = if (options.network) |network_options| @max(network_options.nodes, 1) else 1;
+        const host_count = clock_hosts;
+        self.host_count = host_count;
+        if (!options.clocks.isDefault()) try self.initClockModel(options.clocks);
+        errdefer self.dropClockModel();
         const storage = try StorageDomains.create(self, options, host_count);
         var storage_registered = false;
         errdefer if (!storage_registered) StorageDomains.destroyOpaque(storage, self.allocator);
@@ -1062,6 +1077,82 @@ pub const World = struct {
     }
 
     /// Return the world's current simulated timestamp in nanoseconds.
+    /// Create the clock model: every host on true time, then fixed and
+    /// seeded offsets and drift.
+    fn initClockModel(self: *World, options: clocks_module.Options) !void {
+        std.debug.assert(self.clock_model == null);
+        const hosts = try self.allocator.alloc(clocks_module.Model.State, self.host_count);
+        const now_ns = self.now();
+        for (hosts) |*state| state.* = .{ .anchor_true = now_ns, .anchor_awake = now_ns, .drift_ppm = 0 };
+        self.clock_model = .{ .hosts = hosts, .max_timer_delay_ns = options.max_timer_delay_ns };
+        errdefer self.dropClockModel();
+        for (hosts, 0..) |*state, host| {
+            var settings: clocks_module.Host = if (host < options.hosts.len) options.hosts[host] else .{};
+            if (host >= options.hosts.len) {
+                if (options.max_offset_ns != 0) {
+                    // Validation bounds the span by maxInt(i64), so this fits.
+                    const span = options.max_offset_ns;
+                    const draw = try self.chooseIntLessThan("clock.offset", u64, span * 2 + 1);
+                    settings.offset_ns = @intCast(@as(i128, draw) - span);
+                }
+                if (options.max_drift_ppm != 0) {
+                    const draw = try self.chooseIntLessThan("clock.drift", u32, options.max_drift_ppm * 2 + 1);
+                    settings.drift_ppm = @intCast(@as(i64, draw) - options.max_drift_ppm);
+                }
+            }
+            state.anchor_awake += settings.offset_ns;
+            state.drift_ppm = settings.drift_ppm;
+            if (settings.offset_ns != 0 or settings.drift_ppm != 0) {
+                try self.record("clock.host host={} offset_ns={} drift_ppm={}", .{ host, settings.offset_ns, settings.drift_ppm });
+            }
+        }
+    }
+
+    fn dropClockModel(self: *World) void {
+        if (self.clock_model) |*model| model.deinit(self.allocator);
+        self.clock_model = null;
+    }
+
+    /// The clock model, created with every host on true time on first use.
+    pub fn clockModel(self: *World) !*clocks_module.Model {
+        if (self.clock_model == null) try self.initClockModel(.{});
+        return &self.clock_model.?;
+    }
+
+    /// What `clock` reads on `host` now.
+    pub fn hostClockNow(self: *const World, host: usize, which: std.Io.Clock) i128 {
+        const model = self.clock_model orelse return self.now();
+        return model.hosts[host].read(which, self.now());
+    }
+
+    /// The true time at which `host`'s clock passes `timeout`, with a drawn
+    /// timer delay; null for no timeout. Requires the clock model and a
+    /// supported clock.
+    pub fn hostDeadline(self: *World, host: usize, timeout: std.Io.Timeout) ?u64 {
+        const model = &self.clock_model.?;
+        const state = model.hosts[host];
+        const base = clocks_module.baseClock(timeout);
+        const now_ns = self.now();
+        const at = switch (timeout) {
+            .none => return null,
+            .duration => |duration| state.trueTimeAt(base, state.read(base, now_ns) + duration.raw.nanoseconds, now_ns),
+            .deadline => |deadline| state.trueTimeAt(base, deadline.raw.nanoseconds, now_ns),
+        };
+        if (at <= now_ns) return at;
+        return at +| self.timerDelay();
+    }
+
+    /// A drawn timer delay, or zero.
+    pub fn timerDelay(self: *World) u64 {
+        const model = self.clock_model orelse return 0;
+        if (model.max_timer_delay_ns == 0) return 0;
+        const bound = if (model.max_timer_delay_ns == std.math.maxInt(u64)) model.max_timer_delay_ns else model.max_timer_delay_ns + 1;
+        return self.chooseIntLessThan("clock.timer_delay", u64, bound) catch |err| {
+            self.latchRecordingFailure(err);
+            return 0;
+        };
+    }
+
     pub fn now(self: *const World) clock_module.Timestamp {
         return self.sim_clock.now();
     }

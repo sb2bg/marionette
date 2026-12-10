@@ -4,6 +4,7 @@
 //! streams are always in-memory pipes within one host.
 
 const std = @import("std");
+const clocks_module = @import("../clocks.zig");
 
 const file_module = @import("file.zig");
 const network_module = @import("../network/root.zig");
@@ -35,6 +36,8 @@ pub fn Ops(comptime Backend: type) type {
             backend: *Backend,
             timeout: Io.Timeout,
         ) error{OptionUnsupported}!?u64 {
+            if (timeout != .none and !simulatedClockSupported(clocks_module.baseClock(timeout))) return error.OptionUnsupported;
+            if (backend.independentDeadline(timeout)) |deadline| return deadline;
             const timestamp = switch (timeout) {
                 .none => return null,
                 .duration => |duration| blk: {

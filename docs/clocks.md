@@ -1,0 +1,86 @@
+# Host Clocks
+
+Simulated time is one timeline: the scheduler, timers, faults, and the trace
+all run on it. By default every host reads that timeline directly, so
+`std.Io.Clock.real`, `.awake`, and `.boot` agree on every host. Code that
+compares timestamps across hosts, trusts a lease, or measures a timeout then
+never sees two hosts disagree about time.
+
+`SimulateOptions.clocks` gives each host its own clocks over the shared
+timeline, and the control surface injects clock faults during a run.
+
+## The Three Clocks
+
+On each host:
+
+- `awake` starts at the true start time plus the host's offset and runs at
+  `1 + drift_ppm / 1,000,000` of true time. It never jumps.
+- `boot` is `awake` plus the time the host spent suspended.
+- `real` is `boot` plus every wall-clock jump, forward or backward.
+
+A relative timeout on `.real` measures elapsed time, as on Linux, so it
+follows `boot` and a jump does not shorten or stretch it. An absolute
+deadline on `.real` follows the jumps. Readings round toward negative
+infinity, so a slow clock can read the same value across a few true
+nanoseconds.
+
+## Options
+
+```zig
+const sim = try world.simulate(.{
+    .network = .{ .nodes = 3 },
+    .clocks = .{
+        // Host 0 is fixed; hosts 1 and 2 draw their settings.
+        .hosts = &.{.{ .offset_ns = 0, .drift_ppm = 0 }},
+        .max_offset_ns = 50 * std.time.ns_per_ms,
+        .max_drift_ppm = 200,
+        .max_timer_delay_ns = 2 * std.time.ns_per_ms,
+    },
+});
+```
+
+- `hosts` fixes the offset and drift of the first hosts, by index.
+- Every other host draws its offset from `[-max_offset_ns, max_offset_ns]`
+  and its drift from `[-max_drift_ppm, max_drift_ppm]`. The draws are
+  decisions (`clock.offset`, `clock.drift`) on the tape, so a capsule replays
+  them.
+- `max_timer_delay_ns` makes every timer fire late: a sleep, or a futex,
+  connect, or batch wait with a timeout, draws a delay from
+  `[0, max_timer_delay_ns]` (`clock.timer_delay`) when it arms.
+
+Drift is bounded by 500,000 ppm so every clock keeps moving forward. More
+`hosts` than the simulation has, or a drift past the bound, returns
+`InvalidClockOptions`. A host whose offset or drift is not zero records
+`clock.host host=<n> offset_ns=<offset> drift_ppm=<drift>` when the
+simulation starts.
+
+## Clock Faults
+
+```zig
+try control.jumpClock(1, -2 * std.time.ns_per_s); // real clock steps back
+try control.suspendClock(2, 30 * std.time.ns_per_s); // as after a resume
+try control.setClockDrift(1, 150); // from now on
+const reading = try control.hostClock(1, .real);
+```
+
+- `jumpClock` moves one host's `real` clock. Its `awake` and `boot` clocks
+  do not move.
+- `suspendClock` moves `boot` and `real` forward by the duration and leaves
+  `awake` alone, as a host sees after resuming from suspend. Other hosts do
+  not stop meanwhile.
+- `setClockDrift` changes the rate from now on; readings stay continuous.
+
+Each records an event (`clock.jump`, `clock.suspend`, `clock.drift`). Each
+wakes sleepers so they reread their clock: a sleep whose deadline a jump
+passed fires then, after its timer delay. A futex, connect, or batch wait
+keeps the true deadline it computed when it armed. A fault in a run without
+clock options starts the clocks then, every host on true time. To inject
+faults at seeded times and sizes, draw them with `Control.chooseIntLessThan`
+in the scenario, so they are on the tape.
+
+## Replay
+
+Without clock options or clock faults no clock model exists: traces, tapes,
+and capsules are the same as before 0.12. Clock options are part of
+`SimulateOptions`, so a capsule carries them, and every draw is a decision,
+so a capsule replays the same clocks.

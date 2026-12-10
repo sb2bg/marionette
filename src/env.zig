@@ -7,6 +7,7 @@ const std = @import("std");
 
 const allocation_module = @import("allocation.zig");
 const clock_module = @import("clock.zig");
+const clocks_module = @import("clocks.zig");
 const disk_module = @import("disk/root.zig");
 const fault_module = @import("fault.zig");
 const fault_evolution_module = @import("fault_evolution.zig");
@@ -521,6 +522,47 @@ pub const SimControl = struct {
     /// failure is latched and the runner reports `recording_failed`.
     pub fn record(self: SimControl, comptime fmt: []const u8, args: anytype) void {
         self.world.record(fmt, args) catch |err| self.world.latchRecordingFailure(err);
+    }
+
+    /// Jump `host`'s real clock by `delta_ns`, forward or backward. Its
+    /// awake and boot clocks do not move. Sleepers on an absolute real-clock
+    /// deadline wake when it passes; other waits keep the deadline they
+    /// computed. Recorded as `clock.jump`.
+    pub fn jumpClock(self: SimControl, host: usize, delta_ns: i64) !void {
+        const model = try self.clockModel(host);
+        model.hosts[host].jumped += delta_ns;
+        try self.world.record("clock.jump host={} delta_ns={}", .{ host, delta_ns });
+        try self.tasks.wakeSleepers();
+    }
+
+    /// Account `duration_ns` of suspend on `host`: its boot and real clocks
+    /// move forward by it and its awake clock does not, as after a resume.
+    /// Recorded as `clock.suspend`.
+    pub fn suspendClock(self: SimControl, host: usize, duration_ns: u64) !void {
+        const model = try self.clockModel(host);
+        model.hosts[host].suspended += duration_ns;
+        try self.world.record("clock.suspend host={} duration_ns={}", .{ host, duration_ns });
+        try self.tasks.wakeSleepers();
+    }
+
+    /// Change `host`'s clock drift from now on. Recorded as `clock.drift`.
+    pub fn setClockDrift(self: SimControl, host: usize, drift_ppm: i32) !void {
+        try clocks_module.validateDrift(drift_ppm);
+        const model = try self.clockModel(host);
+        model.hosts[host].setDrift(drift_ppm, self.world.now());
+        try self.world.record("clock.drift host={} drift_ppm={}", .{ host, drift_ppm });
+        try self.tasks.wakeSleepers();
+    }
+
+    /// What `clock` reads on `host` now.
+    pub fn hostClock(self: SimControl, host: usize, clock: std.Io.Clock) !i128 {
+        if (host >= self.world.host_count) return error.InvalidNode;
+        return self.world.hostClockNow(host, clock);
+    }
+
+    fn clockModel(self: SimControl, host: usize) !*clocks_module.Model {
+        if (host >= self.world.host_count) return error.InvalidNode;
+        return self.world.clockModel();
     }
 
     /// Mark a state the run reached; see `Env.reach`.

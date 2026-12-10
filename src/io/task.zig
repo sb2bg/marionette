@@ -167,7 +167,14 @@ pub const TaskControl = struct {
         failure: *const fn (ptr: *const anyopaque) ?Failure,
         invoke: ?*const fn (ptr: *anyopaque, entry: *const fn (*anyopaque) void, arg: *anyopaque) CallbackError!void = null,
         fail_run: ?*const fn (ptr: *anyopaque, err: anyerror) void = null,
+        wake_sleepers: ?*const fn (ptr: *anyopaque) anyerror!void = null,
     };
+
+    /// Wake every sleeping task so it rereads its host's clock, after a
+    /// clock jump, suspend, or drift change.
+    pub fn wakeSleepers(self: TaskControl) !void {
+        if (self.vtable.wake_sleepers) |wake| try wake(self.ptr);
+    }
 
     /// Fail the run from the current task or the scenario. The first terminal
     /// failure wins; the scheduler dispatches nothing more, and the runner

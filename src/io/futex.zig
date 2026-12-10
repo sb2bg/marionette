@@ -1,6 +1,7 @@
 //! Cooperative futex wait-set handle and `std.Io` futex operations.
 
 const std = @import("std");
+const clocks_module = @import("../clocks.zig");
 const Io = std.Io;
 
 const wait_key_tag_bits = 3;
@@ -163,6 +164,8 @@ pub fn Ops(comptime Backend: type) type {
         }
 
         fn simFutexDeadline(backend: *Backend, timeout: Io.Timeout) ?u64 {
+            if (timeout != .none and !supportsClock(clocks_module.baseClock(timeout))) return null;
+            if (backend.independentDeadline(timeout)) |deadline| return deadline;
             return switch (timeout) {
                 .none => null,
                 .duration => |duration| {

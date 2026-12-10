@@ -310,6 +310,9 @@ Child processes are unavailable on Windows and WASI hosts, where
 - `tasks`: cooperative scheduler inspection;
 - `tick`, `runFor`, and `runTasksUntilIdle` for virtual-time execution;
 - `failRun` to fail the run from a task or the scenario;
+- `jumpClock`, `suspendClock`, `setClockDrift`, and `hostClock` for
+  [host clocks](clocks.md);
+- `reach` to mark a [required state](run.md#required-states);
 - `chooseBool`, `chooseIntLessThan`, `chooseU64`, and `randomBytes` for traced
   harness decisions, `now`, an infallible `record`, `traceBytes`, and
   `harnessAllocator` for harness-owned state.

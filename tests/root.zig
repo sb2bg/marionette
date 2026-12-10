@@ -82,3 +82,7 @@ test {
 test {
     _ = @import("reachability.zig");
 }
+
+test {
+    _ = @import("clocks.zig");
+}

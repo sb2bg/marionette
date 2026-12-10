@@ -428,6 +428,8 @@ pub const ManagedProcess = @import("world.zig").ManagedProcess;
 /// simulation options; drives run, fuzz, replay, reduction, campaigns, and
 /// crash-point sweeps. See `src/harness.zig`.
 pub const Harness = @import("harness.zig").Harness;
+/// `SimulateOptions.clocks`: independent per-host clocks.
+pub const ClockOptions = @import("clocks.zig").Options;
 
 /// Rerun, replay, and reduce from a downstream harness executable.
 pub const cli = @import("cli.zig");

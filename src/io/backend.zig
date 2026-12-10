@@ -7,6 +7,7 @@
 //! process, and concurrency operations fail closed.
 
 const std = @import("std");
+const clocks_module = @import("../clocks.zig");
 
 const disk_module = @import("../disk/root.zig");
 const file_module = @import("file.zig");
@@ -2336,7 +2337,20 @@ pub const Backend = struct {
     }
 
     pub fn nowTimestamp(self: *const Backend) Io.Timestamp {
-        return Io.Timestamp.fromNanoseconds(@intCast(self.world.now()));
+        return Io.Timestamp.fromNanoseconds(@intCast(self.world.hostClockNow(self.clockHost(), .real)));
+    }
+
+    /// The host whose clocks this process reads.
+    pub fn clockHost(self: *const Backend) usize {
+        return self.process_node orelse 0;
+    }
+
+    /// With independent clocks, the true time at which this host's clock
+    /// passes `timeout`, plus a drawn timer delay. Null without a clock
+    /// model, so callers keep their single-clock arithmetic.
+    pub fn independentDeadline(self: *Backend, timeout: Io.Timeout) ??u64 {
+        if (self.world.clock_model == null) return null;
+        return self.world.hostDeadline(self.clockHost(), timeout);
     }
 
     /// Phase 1 of `resources.zig`: stop this process. The host's TCP engine
@@ -4022,6 +4036,10 @@ fn simBatchAwaitAsync(userdata: ?*anyopaque, batch: *Io.Batch) Io.Cancelable!voi
 
 fn simBatchAwaitConcurrent(userdata: ?*anyopaque, batch: *Io.Batch, timeout: Io.Timeout) Io.Batch.AwaitConcurrentError!void {
     const backend = backendFromUserdata(userdata);
+    if (timeout != .none and backend.world.clock_model != null) {
+        if (!supportsClock(clocks_module.baseClock(timeout))) return error.ConcurrencyUnavailable;
+        return simBatchAwait(backend, batch, backend.independentDeadline(timeout).?, true);
+    }
     const deadline: ?u64 = switch (timeout) {
         .none => null,
         .duration => |duration| blk: {
@@ -4082,7 +4100,8 @@ fn simOperate(userdata: ?*anyopaque, operation: Io.Operation) Io.Cancelable!Io.O
 
 fn simNow(userdata: ?*anyopaque, clock: Io.Clock) Io.Timestamp {
     if (!supportsClock(clock)) return .zero;
-    return .fromNanoseconds(@intCast(worldFromUserdata(userdata).now()));
+    const backend = backendFromUserdata(userdata);
+    return .fromNanoseconds(@intCast(backend.world.hostClockNow(backend.clockHost(), clock)));
 }
 
 fn simClockResolution(userdata: ?*anyopaque, clock: Io.Clock) Io.Clock.ResolutionError!Io.Duration {
@@ -4100,6 +4119,7 @@ fn simSleep(userdata: ?*anyopaque, timeout: Io.Timeout) Io.Cancelable!void {
         if (runtime.takeCancelRequest()) return error.Canceled;
     }
     const world = backend.world;
+    if (timeout != .none and world.clock_model != null) return independentSleep(backend, timeout);
     const deadline_ns = switch (timeout) {
         .none => return,
         .duration => |duration| b: {
@@ -4125,7 +4145,11 @@ fn simSleep(userdata: ?*anyopaque, timeout: Io.Timeout) Io.Cancelable!void {
         // immediately once it has.
         while (world.now() < deadline_ns) {
             switch (wait_set.blockUntilCancelable(backend.sleepWaitKey(), deadline_ns)) {
-                .woken => {},
+                // A clock fault created the clock model while this slept.
+                // Every clock read true time until then, so the deadline is
+                // the target reading of the sleep's base clock.
+                .woken => if (world.clock_model != null)
+                    return sleepUntilClock(backend, clocks_module.baseClock(timeout), deadline_ns, 0),
                 .timed_out => {},
                 .canceled, .failed => return error.Canceled,
             }
@@ -4135,4 +4159,44 @@ fn simSleep(userdata: ?*anyopaque, timeout: Io.Timeout) Io.Cancelable!void {
 
     const duration_ns = world.clock().ceilDuration(deadline_ns - world.now());
     world.runFor(duration_ns) catch @panic("failed to record simulated sleep");
+}
+
+/// Sleep until this host's clock passes `timeout`, plus a timer delay drawn
+/// once. The target is a reading of the base clock, so a sleeper woken by a
+/// clock jump, suspend, or drift change recomputes its true deadline; one
+/// whose target the change passed fires after the delay from then.
+fn independentSleep(backend: *Backend, timeout: Io.Timeout) Io.Cancelable!void {
+    const world = backend.world;
+    const base = clocks_module.baseClock(timeout);
+    if (!supportsClock(base)) return;
+    const host = backend.clockHost();
+    const target: i128 = switch (timeout) {
+        .none => unreachable,
+        .duration => |duration| blk: {
+            if (duration.raw.nanoseconds <= 0) return;
+            break :blk world.hostClockNow(host, base) + duration.raw.nanoseconds;
+        },
+        .deadline => |deadline| deadline.raw.nanoseconds,
+    };
+    if (target <= world.hostClockNow(host, base)) return;
+    return sleepUntilClock(backend, base, target, world.timerDelay());
+}
+
+/// Sleep until the host's `base` clock reads `target`, then `delay` more.
+fn sleepUntilClock(backend: *Backend, base: Io.Clock, target: i128, delay: u64) Io.Cancelable!void {
+    const world = backend.world;
+    const host = backend.clockHost();
+    var fire_at = world.clock_model.?.hosts[host].trueTimeAt(base, target, world.now()) +| delay;
+    while (fire_at > world.now()) {
+        const wait_set = backend.futex_wait_set orelse {
+            world.runFor(world.clock().ceilDuration(fire_at - world.now())) catch @panic("failed to record simulated sleep");
+            return;
+        };
+        switch (wait_set.blockUntilCancelable(backend.sleepWaitKey(), fire_at)) {
+            .timed_out => return,
+            .woken => {},
+            .canceled, .failed => return error.Canceled,
+        }
+        fire_at = world.clock_model.?.hosts[host].trueTimeAt(base, target, world.now()) +| delay;
+    }
 }

@@ -62,7 +62,9 @@ exact decisions for a pinned build and workload; see
 
 Simulated time begins at `start_ns` and changes only through deterministic
 clock/scheduler operations. Cooperative tasks run at modeled suspension
-boundaries. Host scheduling is outside the contract.
+boundaries. Host scheduling is outside the contract. Hosts can read that one
+timeline through their own clocks, with offsets, drift, jumps, and timer
+delays; see [Host Clocks](clocks.md).
 
 The optional worker watchdog deliberately observes host monotonic time to
 contain a task that never returns to the cooperative scheduler. Its timeout is

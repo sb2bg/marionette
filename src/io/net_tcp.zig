@@ -23,6 +23,7 @@ pub fn Ops(comptime Backend: type) type {
         }
 
         fn deadlineFor(backend: *Backend, timeout: Io.Timeout) ?u64 {
+            if (backend.independentDeadline(timeout)) |deadline| return deadline;
             const timestamp = switch (timeout) {
                 .none => return null,
                 .duration => |duration| Io.Timestamp.fromNanoseconds(

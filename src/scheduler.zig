@@ -1414,7 +1414,13 @@ const task_control_vtable: io_internal.TaskControl.VTable = .{
     .failure = taskControlFailure,
     .invoke = taskControlInvoke,
     .fail_run = taskControlFailRun,
+    .wake_sleepers = taskControlWakeSleepers,
 };
+
+fn taskControlWakeSleepers(ptr: *anyopaque) anyerror!void {
+    const scheduler: *TaskScheduler = @ptrCast(@alignCast(ptr));
+    _ = try scheduler.wake(futex_module.waitKey(.sleep, 0), std.math.maxInt(usize));
+}
 
 fn processTaskControlKillProcess(ptr: *anyopaque, process_id: io_internal.ProcessId) void {
     const scheduler: *TaskScheduler = @ptrCast(@alignCast(ptr));
