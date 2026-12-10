@@ -3,12 +3,15 @@
 ## v0.11.0 - Unreleased
 
 Independent host storage: each host owns a storage namespace and a crash
-domain, shared only on request.
+domain, shared only on request. Experimental Unix-domain stream sockets,
+simulated child processes, and seed loops for plain tests. One ownership
+layer for every simulated resource. The fixes planned for 0.10.1 are folded
+in.
 
 - **Seed throughput.** Reuse scheduler scratch buffers, copy escaped trace
   text in spans, avoid reparsing provably valid record formats, transfer final
   trace/tape ownership, and index repeated reduction-site occurrences while preserving trace and decision semantics.
-  `SeedShard` partitions the original fuzz/campaign sequence across isolated
+  `mar.seed.Shard` partitions the original fuzz/campaign sequence across isolated
   workers; `-Dseed-sweep-shards` runs nightly workers from one compiled test
   executable. Campaign journal version 2 records shard identity; version 1
   journals remain readable and resumable. `baseline-scaling` and
@@ -102,9 +105,10 @@ domain, shared only on request.
   can use the same local paths independently. `shared_storage_hosts` names
   hosts that share one domain and fail together, and `.storage = .shared`
   restores one domain for every host. Workloads in which one host reads
-  another's files must request sharing. Capsules record the layout; options
-  recorded before 0.11 decode as `.shared`. `InvalidStorageLayout` rejects a
-  mask that names missing hosts or is combined with `.shared`.
+  another's files must request sharing. Capsules record the layout
+  (`mar.net.StorageLayout`); options recorded before 0.11 decode as
+  `.shared`. `InvalidStorageLayout` rejects a mask that names missing hosts
+  or is combined with `.shared`.
 - **Per-domain power loss.** `control.diskFor(host)` returns that host's
   domain control (`control.disk` stays host 0's), and `envForNode(host).disk`
   is the host's own disk. Crashing a domain resolves only its pending state,
@@ -115,7 +119,8 @@ domain, shared only on request.
   with `domain=<id>` and each `disk.model` event ends with `hosts=<mask>`;
   single-domain traces are unchanged. Resource-leak records name the domain
   too. Crash-point sweeps take `.host` and record it as the
-  `marionette.crash_host` run attribute.
+  `marionette.crash_host` run attribute (`mar.crash.host_attribute`).
+  `mar.crash.profile_attribute` names the existing profile attribute.
 - The replicated-service example cuts power on every host's own domain and
   adds an independent power loss of one backup, under which the primary and
   the other backup keep running and keep their unsynced state.

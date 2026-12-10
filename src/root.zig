@@ -456,6 +456,8 @@ pub const net = struct {
     pub const Error = network_module.NetworkError;
     pub const Control = network_module.AnyNetworkControl;
     pub const Options = network_module.SimNetworkOptions;
+    /// How hosts map to storage domains: one per host, or shared.
+    pub const StorageLayout = network_module.StorageLayout;
     pub const LossOptions = network_module.NetworkLossOptions;
     pub const LatencyOptions = network_module.NetworkLatencyOptions;
     pub const ClogOptions = network_module.NetworkClogOptions;
@@ -540,6 +542,8 @@ pub const crash = struct {
     pub const SweepOptions = @import("crash_points.zig").Options;
     pub const SweepResult = @import("crash_points.zig").Result;
     pub const point_attribute = @import("run.zig").crash_point_attribute;
+    pub const profile_attribute = @import("run.zig").crash_profile_attribute;
+    pub const host_attribute = @import("run.zig").crash_host_attribute;
 };
 
 /// Seed loops for plain `test` blocks that drive `std.Io` directly.

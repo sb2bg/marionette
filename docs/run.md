@@ -313,7 +313,7 @@ going, group failures, and retain evidence. Focused unit tests should use small
 counts.
 
 For independent worker processes, set `H.FuzzOptions.shard` (or the `shard`
-field on `expectSimFuzz`) to `mar.SeedShard{ .index = worker, .count = workers }`.
+field on `expectSimFuzz`) to `mar.seed.Shard{ .index = worker, .count = workers }`.
 `seeds` remains the total across all workers. Shard `i` visits original indices
 `i`, `i + workers`, and so on, using exactly the same seeds as an unsharded run.
 Indices are zero-based; a zero worker count or an index outside the worker

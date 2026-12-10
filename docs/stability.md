@@ -17,7 +17,7 @@ candidate.
 | `mar.Harness` and its methods, `SimCase`, `StateCheck`, `CheckPhase` | The typed harness: run, capture, typed inputs, expectations, fuzz, replay, reduction, campaigns, crash-point sweeps. |
 | `mar.seed.Shard`, `FuzzOptions.shard`, `CampaignOptions.shard` | Disjoint original case indices across isolated workers; global planned totals, local execution counts, shard identity checked on resume. |
 | `Control` and its sub-controls (`allocation`, `disk`, `network`, `process`, `tasks`) | Including `failRun`, the decision helpers, `record`, `traceBytes`, `now`, and `harnessAllocator`. `diskFor(host)` controls one host's storage domain. |
-| `CrashProfile`, crash-point sweep options and results, `CrashEffects`, `crashEffects` | Named durability profiles and effect requirements; the `portable_v2` disk contract, per-host storage domains (`StorageLayout`, `shared_storage_hosts`), and sweeps aimed at one host. |
+| `CrashProfile`, crash-point sweep options and results, `CrashEffects`, `crashEffects` | Named durability profiles and effect requirements; the `portable_v2` disk contract, per-host storage domains (`mar.net.StorageLayout`, `shared_storage_hosts`), and sweeps aimed at one host. |
 | `TraceFocus`, `writeTraceHistory`, `writeTraceTail`, `firstTraceDifference`, `RunFailure.writeDiagnosis` | Text diagnostics derived from trace bytes. |
 | `SimulateOptions.strict_capabilities`, `TimeError` | Unsupported-operation runs and descriptive time errors. |
 | Network fault handles (`partition`, `isolate`, `cut`, `degrade`, `healFault`) and `tcp_v1` | The [network model](network.md). |

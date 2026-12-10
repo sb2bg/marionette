@@ -193,8 +193,9 @@ const mar = @import("marionette");
 - **Determinism core:** seeded randomness, virtual time, typed decision tapes,
   exact choice replay, and byte-identical structured traces.
 - **Disk:** a directory-aware `std.Io.File` / `Dir` subset with lost, torn,
-  reordered, corrupt, and failed operations, plus crash-point sweeps.
-  ([fault model](docs/disk-fault-model.md))
+  reordered, corrupt, and failed operations, plus crash-point sweeps. Each
+  host has its own storage and loses power on its own, unless hosts are
+  declared to share a disk. ([fault model](docs/disk-fault-model.md))
 - **Network:** `std.Io.net` streams over a TCP-lite fabric with handshakes,
   windows, retransmission, `FIN`, and `RST`. Partitions, cut or degraded links,
   holds, and rejects produce silence, not invented errors, and every packet's
@@ -210,8 +211,13 @@ const mar = @import("marionette");
 - **Campaigns:** unattended runs that deduplicate failures, retain replay
   capsules, reduce each new failure, and resume after a kill.
   ([campaigns](docs/campaigns.md))
-- **Experimental:** typed endpoints for testing protocol and state-machine
-  behavior above the wire.
+- **Experimental:**
+  [Unix-domain stream sockets](docs/std-io-net-conformance.md#unix-domain-streams)
+  within a host;
+  [child processes](docs/api.md#child-processes) that run registered Zig
+  programs through `std.process`, with piped stdio and signals;
+  [seed loops](docs/api.md#seed-loops) for plain `test` blocks; and typed
+  endpoints for testing protocol and state-machine behavior above the wire.
 
 ## Status
 
