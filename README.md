@@ -136,7 +136,7 @@ exploration controls.
 ## Evidence on real code
 
 Marionette's boundaries are exercised against pinned, unmodified Zig projects,
-not only simulator-native examples. Two bugs it found in `lalinsky/dusty` are
+not only simulator-native examples. Two bugs it found in an HTTP library are
 now fixed upstream:
 
 - The client connection pool never evicted a dead connection, so a client
@@ -148,7 +148,6 @@ now fixed upstream:
 | --------------------------------------------- | -------------------- |
 | Storage and crash recovery                    | `xit-vcs/xitdb`      |
 | Cooperative concurrency                       | `g41797/mailbox`     |
-| HTTP over `std.Io.net`                        | `lalinsky/dusty`     |
 | Queue protocol and process restart            | `g41797/beanstalkz`  |
 | PostgreSQL client protocol and error recovery | `karlseguin/pg.zig`  |
 | Redis retries, pipelining, and pool recovery  | `lalinsky/redis.zig` |
@@ -157,10 +156,6 @@ Each target runs from a `zig build validate-*` step. The PostgreSQL and Redis
 clients talk to scripted protocol peers, so those rows cover selected client
 behavior, not complete database servers or TLS. Ochi validation returns when
 Ochi supports Zig 0.17.
-
-The [findings ledger](FOUND_BUGS.md) separates confirmed bugs from simulator
-boundaries and harness mistakes. That includes Marionette's own: a 5,000-case
-[campaign](docs/campaigns.md) caught a false positive in its xitdb oracle.
 
 ## Install
 
