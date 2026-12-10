@@ -355,10 +355,26 @@ pub fn Ops(comptime Backend: type) type {
         ) Io.Dir.StatError!Io.Dir.Stat {
             const backend = backendFromUserdata(userdata);
             const path = backend.directoryPath(dir) orelse return error.AccessDenied;
+            return statOpenedDirectory(backend, path, backend.directoryHandleInode(dir));
+        }
+
+        /// Stat the directory a handle opened. Its stored path names it
+        /// only until the directory is removed; after that the path may
+        /// name a replacement, whose inode the handle must not report. Like
+        /// a deleted file's handle, a removed directory's reports
+        /// AccessDenied.
+        fn statOpenedDirectory(
+            backend: *Backend,
+            path: []const u8,
+            opened: ?u64,
+        ) error{ Canceled, AccessDenied }!Io.File.Stat {
             const stat = backend.disk.statDir(.{ .path = path }) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
                 else => return error.AccessDenied,
             };
+            if (opened) |inode| {
+                if (stat.inode != inode) return error.AccessDenied;
+            }
             return buildDirectoryStat(backend, stat);
         }
 
@@ -692,13 +708,7 @@ pub fn Ops(comptime Backend: type) type {
                     error.AccessDenied
                 else
                     buildFileStat(backend, file_index),
-                .directory => |directory| {
-                    const stat = backend.disk.statDir(.{ .path = directory.path }) catch |err| switch (err) {
-                        error.Canceled => return error.Canceled,
-                        else => return error.AccessDenied,
-                    };
-                    return buildDirectoryStat(backend, stat);
-                },
+                .directory => |directory| statOpenedDirectory(backend, directory.path, directory.inode),
             };
         }
 
@@ -1374,13 +1384,15 @@ pub fn Ops(comptime Backend: type) type {
             total: *usize,
         ) disk_module.DiskError!void {
             if (bytes.len == 0) return;
-            if (cursor.* > meta.len) {
-                try zeroDiskBytes(backend, path, meta.len, cursor.* - meta.len);
-            }
             const len_u64: u64 = @intCast(bytes.len);
             if (std.math.maxInt(u64) - cursor.* < len_u64) return error.InvalidRange;
+            if (cursor.* > meta.len) {
+                // The gap fill checks room for the payload too, so a write
+                // that cannot fit leaves no zeros behind.
+                try zeroDiskBytes(backend, path, meta.len, cursor.* - meta.len, cursor.* + len_u64);
+            }
             const logical_len = @max(meta.len, cursor.* + len_u64);
-            try writeDiskBytes(backend, path, bytes, cursor.*, logical_len);
+            try writeDiskBytes(backend, path, bytes, cursor.*, logical_len, null);
             cursor.* += len_u64;
             total.* += bytes.len;
             meta.len = @max(meta.len, cursor.*);
@@ -1512,6 +1524,7 @@ pub fn Ops(comptime Backend: type) type {
             src: []const u8,
             offset: u64,
             logical_len: u64,
+            reserve_len: ?u64,
         ) disk_module.DiskError!void {
             if (src.len == 0) return;
             const sector_size = try sectorSizeUsize(backend);
@@ -1521,6 +1534,7 @@ pub fn Ops(comptime Backend: type) type {
                     .offset = offset,
                     .bytes = src,
                     .logical_len = logical_len,
+                    .reserve_len = reserve_len,
                 });
                 return;
             }
@@ -1555,6 +1569,7 @@ pub fn Ops(comptime Backend: type) type {
                     .offset = sector_start,
                     .bytes = sector,
                     .logical_len = sector_logical_len,
+                    .reserve_len = reserve_len,
                 });
 
                 remaining = remaining[copy_len..];
@@ -1567,6 +1582,7 @@ pub fn Ops(comptime Backend: type) type {
             path: []const u8,
             offset: u64,
             len: u64,
+            reserve_len: u64,
         ) disk_module.DiskError!void {
             if (len == 0) return;
             const sector_size = try sectorSizeUsize(backend);
@@ -1586,6 +1602,7 @@ pub fn Ops(comptime Backend: type) type {
                     zeros[0..write_len],
                     cursor,
                     logical_len,
+                    reserve_len,
                 );
                 cursor += write_len;
                 remaining -= write_len;

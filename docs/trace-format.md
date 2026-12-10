@@ -171,7 +171,7 @@ Rules:
   runner's teardown of managed processes after the scenario). Fault coverage
   does not count `disk_crash` or `run_end`.
 - Simulated disks begin with
-  `disk.model contract=portable_v2 version=4 sector_size=<u64> torn_write=sector_prefix reorder=crash_global_reverse lifecycle=identity_pending`.
+  `disk.model contract=portable_v2 version=5 sector_size=<u64> torn_write=sector_prefix reorder=crash_global_reverse lifecycle=identity_pending`.
   A disk crash publishes all fault choices, per-metadata then per-data
   classifications (`disk.crash_metadata`, then `disk.crash_write` and
   `disk.crash_set_length`), its summary, and process-kill records
@@ -218,8 +218,9 @@ print as `10.0.0.1:7000` or `[fd00::1]:7000`.
 - `tcp.listen`, `tcp.listen_close`, `tcp.connect`, `tcp.accept`,
   `tcp.state conn=<id> host=<node> state=<SYN_SENT|SYN_RECV|ESTABLISHED|FIN_WAIT1|FIN_WAIT2|CLOSING|TIME_WAIT|CLOSE_WAIT|LAST_ACK|CLOSED>`,
   `tcp.retransmit conn=<id> seq=<u64> attempt=<u8> rto_ns=<ns>`,
-  `tcp.fast_retransmit`, `tcp.window_probe`, `tcp.syn_drop`, `tcp.reset
-  reason=<text>`, `tcp.error error=<refused|reset|timed_out|host_unreachable|...>`,
+  `tcp.fast_retransmit`, `tcp.window_probe`, `tcp.syn_drop`,
+  `tcp.ack_drop conn=<id> sock=<listener id> reason=backlog_full accept_queue=<u64>`,
+  `tcp.reset reason=<text>`, `tcp.error error=<refused|reset|timed_out|host_unreachable|...>`,
   `tcp.timeout`, `tcp.fin_wait2_timeout`, and `tcp.machine_crash host=<node>`.
 - `network.fault fault=<id> kind=<partition|isolate|cut|degrade|link|clog|auto_partition|auto_clog>
   mode=<drop|hold|slow|reject> paths=<u64> delay_ns=<ns> until_ns=<ns|0>`,

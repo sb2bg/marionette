@@ -1,5 +1,35 @@
 # Changelog
 
+## v0.10.1 - Unreleased
+
+- **Disk model revision 5 and network semantic version 5.** The fixes below
+  change what the same decisions replay to, so replay and reduction reject
+  capsules recorded with 0.10.0 instead of misreplaying them.
+- **Data that arrives after `close` resets the connection.** Under `tcp_v1`,
+  a socket in `FIN_WAIT` that can no longer read (closed, or shut down in
+  both directions) used to accept new data, so the peer's writes succeeded
+  until the 60 s `FIN_WAIT_2` timeout. As on Linux (`TCPAbortOnData`), it now
+  answers with an `RST`, and the peer's next write fails with
+  `ConnectionResetByPeer` a round trip later. A half-closed socket
+  (`shutdown(.send)`) still receives data.
+- **The accept backlog holds when handshakes complete together.** The limit
+  was checked only when a `SYN` arrived, so handshakes started together could
+  all complete and overfill the queue. As on Linux, a final `ACK` that finds
+  the queue full is now dropped (`tcp.ack_drop`); the half-open connection
+  retransmits its `SYN-ACK` and completes once there is room.
+- **A write past end of file that does not fit leaves no gap behind.** The
+  gap was zero-filled before the payload's capacity check, so a write that
+  failed with `NoSpaceLeft` still extended the file with zeros. The gap fill
+  now checks room for the whole write first (`DiskWrite.reserve_len`).
+- **A stale directory handle no longer reports its replacement.** `stat` on a
+  `Dir`, or on a directory opened as a `File`, looked the directory up by its
+  stored path. After the directory was removed and the path reused, it
+  reported the new directory's inode. It now reports `AccessDenied`, as a
+  deleted file's handle does.
+- **Disk latency options near the clock's end report `ClockOverflow`.** A
+  minimum latency plus jitter past the u64 range, or a full-range jitter,
+  overflowed with a panic instead.
+
 ## v0.10.0 - 2026-12-09
 
 Harness and diagnostics: the common workflow, settled with the pinned

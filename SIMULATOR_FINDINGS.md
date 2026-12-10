@@ -10,14 +10,7 @@ findings and the additional self-review fixes are described in `CHANGELOG.md`.
 
 ## Open
 
-| Severity | Target | Finding | Primary location |
-| --- | --- | --- | --- |
-| Medium | 0.11 | A write that starts past end of file zero-fills the gap before the payload's capacity check, so a write that fails with `NoSpaceLeft` still leaves the file extended with zeros. | `src/io/file.zig` (`writePart`, `zeroDiskBytes`) |
-| Medium | 0.11 | Under `tcp_v1`, `listen.kernel_backlog` is not enforced when a handshake completes. `acceptSyn` counts half-open connections but never uses the count, and the final `ACK` appends to `accept_queue` without a capacity check, so the queue can exceed the backlog. | `src/network/tcp.zig` (`acceptSyn`, final `ACK` handling) |
-| Low | 0.11 | `simDirStat` stats the directory handle's stored path, so a handle to a directory that was renamed away or removed and replaced reports the replacement's inode instead of its own. | `src/io/file.zig` (`simDirStat`) |
-| Low | 0.11 | Disk latency computes `min_latency_ns + jitter_ticks * tick_ns` without overflow checks, so very large latency options overflow before `advanceLatency` can return `ClockOverflow`. | `src/disk/sim.zig` (`latency`) |
-
-The 0.9 network findings
+No open findings target the default network model. The 0.9 network findings
 (probes A to G in `tests/network_characterization.zig`: invented errors, close
 and kill crossing partitions, loss killing a stream, one world-global stream
 buffer pool, and one port namespace) are fixed under `semantics = .tcp_v1`,

@@ -24,7 +24,7 @@ the protocol and its error mechanisms.
 | Other hostname lookup | Unsupported | Returns `error.UnknownHostName`; DNS and host files are ambient host state. |
 | `listen` mode `.stream`, protocol `.tcp` | Exact | Creates a listener in the host's own port table. |
 | Listen address scope | Exact | A host may bind the unspecified address, loopback, or its own address; any other address returns `error.AddressUnavailable`. Wildcard and exact binds conflict per host and per family. IPv4 and IPv6 are separate families (as with `IPV6_V6ONLY`). |
-| `listen.kernel_backlog` | Divergent | Intended to bound established, unaccepted connections, with a `SYN` that arrives while the queue is full dropped so the client retransmits, as on Linux. Known gap: the limit is not checked when a handshake's final `ACK` arrives, so the accept queue can exceed the backlog (see `SIMULATOR_FINDINGS.md`). |
+| `listen.kernel_backlog` | Exact | Bounds established, unaccepted connections. As on Linux, a `SYN` arriving while the queue is full is dropped and the client retransmits, and a handshake's final `ACK` arriving while it is full is dropped; the half-open connection retransmits its `SYN-ACK` and completes when the client answers with room in the queue. |
 | `listen.reuse_address` | Abstracted | Accepted. `TIME_WAIT` never blocks a bind, as if `SO_REUSEADDR` were always set. |
 | Listen port `0` | Exact | Assigns a port from the host's ephemeral range, 32768 to 60999. |
 | `connect` mode `.stream`, protocol `.tcp` | Exact | A three-way handshake over the fabric. Refusal is an `RST` one round trip later; silence retransmits the `SYN` at 1, 2, 4, ... s and times out after 127 s under `.linux`. Unroutable addresses fail with `NetworkUnreachable` at once; absent in-subnet hosts with `HostUnreachable` after an ARP timeout. |
@@ -41,8 +41,8 @@ the protocol and its error mechanisms.
 | Read/write cancellation | Exact | Armed cancellation is delivered at entry and at blocking waits. |
 | `shutdown(.recv)` | Abstracted | Later reads return end of stream; arriving data is acknowledged and discarded. |
 | `shutdown(.send)` | Exact | Sends a `FIN` after buffered data; later writes fail; the peer reads end of stream. |
-| `shutdown(.both)` | Exact | Both of the above without closing the handle. |
-| `close` | Exact | Sends buffered data and a `FIN`, or an `RST` over unread data. The kernel finishes the connection after the handle is gone. |
+| `shutdown(.both)` | Exact | Both of the above without closing the handle. New data arriving afterward resets the connection, as `close` does. |
+| `close` | Exact | Sends buffered data and a `FIN`, or an `RST` over unread data. The kernel finishes the connection after the handle is gone. New data that arrives after the close is answered with an `RST`, as on Linux (`TCPAbortOnData`), so the peer's next write fails a round trip later. |
 | Process kill | Exact | The host's kernel closes each socket as `close` does. |
 | Disk crash | Abstracted | A machine crash: sockets vanish silently and peers learn by sending. |
 

@@ -40,7 +40,7 @@ test "disk: trace names the portable v2 semantic contract" {
         disk_model.DiskSemanticContract.portable_v2,
         disk_model.disk_semantic_contract,
     );
-    try std.testing.expectEqual(@as(u32, 4), disk_model.disk_semantic_version);
+    try std.testing.expectEqual(@as(u32, 5), disk_model.disk_semantic_version);
 
     var world = try World.init(std.testing.allocator, .{ .seed = 1234 });
     defer world.deinit();
@@ -50,7 +50,7 @@ test "disk: trace names the portable v2 semantic contract" {
     try std.testing.expect(std.mem.indexOf(
         u8,
         world.traceBytes(),
-        "disk.model contract=portable_v2 version=4 sector_size=4 torn_write=sector_prefix reorder=crash_global_reverse lifecycle=identity_pending",
+        "disk.model contract=portable_v2 version=5 sector_size=4 torn_write=sector_prefix reorder=crash_global_reverse lifecycle=identity_pending",
     ) != null);
 }
 
@@ -1716,4 +1716,38 @@ test "disk: a capacity limit fails growing writes with NoSpaceLeft" {
     try app.write(.{ .path = "b", .offset = 4, .bytes = "MORE" });
     try disk.control().setFaults(.{});
     try app.write(.{ .path = "c", .offset = 0, .bytes = "CCCC" });
+}
+
+test "disk: latency options at the clock's end report ClockOverflow" {
+    // A full-range jitter has one more choice than u64 holds.
+    {
+        var world = try World.init(std.testing.allocator, .{ .seed = 7, .tick_ns = 1 });
+        defer world.deinit();
+        var disk = try SimDisk.init(&world, .{
+            .sector_size = 4,
+            .min_latency_ns = 1,
+            .latency_jitter_ns = std.math.maxInt(u64),
+        });
+        defer disk.deinit();
+        try std.testing.expectError(error.ClockOverflow, disk.disk().write(.{ .path = "a", .offset = 0, .bytes = "abcd" }));
+    }
+
+    // The minimum plus a nonzero jitter passes the clock's range. Seeds
+    // that draw zero jitter wait out the clock instead.
+    var overflowed = false;
+    for (1..17) |seed| {
+        var world = try World.init(std.testing.allocator, .{ .seed = seed, .tick_ns = 1 });
+        defer world.deinit();
+        var disk = try SimDisk.init(&world, .{
+            .sector_size = 4,
+            .min_latency_ns = std.math.maxInt(u64),
+            .latency_jitter_ns = 1,
+        });
+        defer disk.deinit();
+        disk.disk().write(.{ .path = "a", .offset = 0, .bytes = "abcd" }) catch |err| {
+            try std.testing.expectEqual(error.ClockOverflow, err);
+            overflowed = true;
+        };
+    }
+    try std.testing.expect(overflowed);
 }

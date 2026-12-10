@@ -7,7 +7,7 @@ capability underneath that backend.
 
 ## Portable v2
 
-The current contract is `portable_v2`, model revision `4`. Its constants are
+The current contract is `portable_v2`, model revision `5`. Its constants are
 `mar.disk_semantic_contract` and `mar.disk_semantic_version`. Each simulated
 disk records a `disk.model` event containing the contract, version, sector
 size, tear model, reorder model, and lifecycle policy
@@ -54,7 +54,10 @@ erase a later write even without a reorder fault. Revision 3 preserves their
 issue order unless a reorder fault reverses the surviving operations.
 Revision 4 excludes the sector adapter’s internal read for a partial write
 from read-error and corrupt-read injection. Application reads still draw
-both faults. Earlier capsules replay on their original pinned builds.
+both faults. Revision 5 (0.10.1) checks room for a whole write before
+zero-filling a gap past end of file, and directory handles stat the
+directory they opened rather than whatever their path now names. Earlier
+capsules replay on their original pinned builds.
 
 ### Crash outcomes
 
@@ -190,7 +193,13 @@ not enforced.
 `setLength` extension is zero-filled by the disk authority. It is one pending
 data operation, not a series of independently fallible sector writes.
 Extension allocates like a write, so under `capacity_bytes` it fails with
-`NoSpaceLeft`; `File.setLength` reports that as `FileTooBig`.
+`NoSpaceLeft`; `File.setLength` reports that as `FileTooBig`. A write that
+starts past end of file zero-fills the gap only after checking room for the
+gap and the payload together, so a write that does not fit changes nothing.
+
+A directory handle stats the directory it opened. If that directory is
+removed and its path reused, the handle reports `AccessDenied`, as a deleted
+file's handle does, rather than the replacement.
 
 ## Faults
 

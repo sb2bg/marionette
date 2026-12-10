@@ -1512,6 +1512,14 @@ pub const Backend = struct {
         return null;
     }
 
+    /// The directory a handle opened, or null for the cwd handle.
+    pub fn directoryHandleInode(self: *Backend, dir: Io.Dir) ?u64 {
+        for (self.directory_handles.items) |handle| {
+            if (handle.handle == dir.handle) return handle.inode;
+        }
+        return null;
+    }
+
     /// Whether the directory a handle opened has been removed, so its path
     /// is gone or names a replacement. As on a host, such a handle reaches
     /// nothing by name, and changes to the directory itself affect nothing.

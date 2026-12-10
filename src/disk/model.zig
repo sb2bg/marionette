@@ -25,7 +25,9 @@ pub const DiskSemanticContract = enum {
 
 pub const disk_semantic_contract: DiskSemanticContract = .portable_v2;
 /// Revision 4 excludes internal sector fills from transient read faults.
-pub const disk_semantic_version: u32 = 4;
+/// Revision 5 checks room for a whole write before zero-filling a gap past
+/// end of file, and directory handles stat the directory they opened.
+pub const disk_semantic_version: u32 = 5;
 
 /// Errors shared by every disk implementation and control operation.
 pub const DiskError = error{
@@ -406,6 +408,11 @@ pub const DiskWrite = struct {
     /// this when a short application write is represented by a full-sector
     /// read-modify-write.
     logical_len: ?u64 = null,
+    /// Length the file must have room to reach, or the write fails with
+    /// `NoSpaceLeft` before changing anything. A write past end of file
+    /// sets this on its gap fill, so a payload that cannot fit leaves no
+    /// zeros behind. Capacity is simulated; the real disk ignores this.
+    reserve_len: ?u64 = null,
 };
 
 pub const DiskSync = struct {

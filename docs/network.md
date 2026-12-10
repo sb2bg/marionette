@@ -30,8 +30,10 @@ Model version 2 corrects typed-endpoint holds, slow faults, per-path ordering,
 full-range TCP jitter, and RTT sampling. Model version 3 preserves raw
 application deadlines when scheduler waits round up to a tick. Model version 4
 wakes all pending batch reads and writes when their local socket closes.
-Earlier candidate capsules recorded under versions 1, 2, or 3 require their
-pinned build.
+Model version 5 (0.10.1) drops a handshake's final `ACK` while the accept
+queue is full and resets a connection when data arrives after `close`.
+Capsules recorded under earlier versions, including 0.10.0's version 4,
+require their pinned build.
 
 ## Topology
 
@@ -99,7 +101,7 @@ A fault by itself produces silence. An application sees an error only from:
 | Error | Mechanism |
 | --- | --- |
 | `ConnectionRefused` | An `RST` answering a `SYN` to a port nobody listens on. |
-| `ConnectionResetByPeer` | An `RST`: the peer closed over unread data, a listener closed with the connection unaccepted, or a segment reached a socket that no longer exists. |
+| `ConnectionResetByPeer` | An `RST`: the peer closed over unread data or received data after it closed, a listener closed with the connection unaccepted, or a segment reached a socket that no longer exists. |
 | `Timeout` (connect) | SYN retries ran out (127 s under `.linux`), or the caller's own `connect` timeout. |
 | `ConnectionTimedOut` (read/write) | Data retransmissions ran out (`tcp_retries2`, 15), or window probes went unanswered as long. |
 | `HostUnreachable` | An ARP timeout, or a `reject` fault's unreachable signal (it aborts a connect at once; on an established connection it becomes the final error if retries run out). |
@@ -119,7 +121,7 @@ already-ready batch operation may complete immediately with a zero timeout.
 
 - `close` sends buffered data and a `FIN`; the kernel finishes the connection
   after the application lets go. Closing over unread data sends an `RST`
-  instead.
+  instead, and so does data that arrives after the close.
 - A process kill closes every socket that process held, the same way.
   The `FIN` crosses the fabric, so it waits behind a partition like any packet.
 - A disk crash is a machine crash: sockets vanish without sending anything.
