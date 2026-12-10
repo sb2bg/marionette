@@ -24,7 +24,7 @@ the protocol and its error mechanisms.
 | Other hostname lookup | Unsupported | Returns `error.UnknownHostName`; DNS and host files are ambient host state. |
 | `listen` mode `.stream`, protocol `.tcp` | Exact | Creates a listener in the host's own port table. |
 | Listen address scope | Exact | A host may bind the unspecified address, loopback, or its own address; any other address returns `error.AddressUnavailable`. Wildcard and exact binds conflict per host and per family. IPv4 and IPv6 are separate families (as with `IPV6_V6ONLY`). |
-| `listen.kernel_backlog` | Exact | Bounds established, unaccepted connections. A `SYN` arriving while the queue is full is dropped and the client retransmits, as on Linux. |
+| `listen.kernel_backlog` | Divergent | Intended to bound established, unaccepted connections, with a `SYN` that arrives while the queue is full dropped so the client retransmits, as on Linux. Known gap: the limit is not checked when a handshake's final `ACK` arrives, so the accept queue can exceed the backlog (see `SIMULATOR_FINDINGS.md`). |
 | `listen.reuse_address` | Abstracted | Accepted. `TIME_WAIT` never blocks a bind, as if `SO_REUSEADDR` were always set. |
 | Listen port `0` | Exact | Assigns a port from the host's ephemeral range, 32768 to 60999. |
 | `connect` mode `.stream`, protocol `.tcp` | Exact | A three-way handshake over the fabric. Refusal is an `RST` one round trip later; silence retransmits the `SYN` at 1, 2, 4, ... s and times out after 127 s under `.linux`. Unroutable addresses fail with `NetworkUnreachable` at once; absent in-subnet hosts with `HostUnreachable` after an ARP timeout. |
