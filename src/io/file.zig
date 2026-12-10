@@ -755,6 +755,7 @@ pub fn Ops(comptime Backend: type) type {
         pub fn simFileClose(userdata: ?*anyopaque, files: []const Io.File) void {
             const backend = backendFromUserdata(userdata);
             for (files) |file| {
+                if (!backend.releaseHandleHold(@intCast(file.handle), false, backend.callerPid())) continue;
                 if (backend.pipeEnd(file.handle) != null) {
                     pipe_ops.closeHandle(backend, file.handle);
                 } else {

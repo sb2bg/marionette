@@ -92,6 +92,81 @@ fn where(context: *Context) u8 {
     return 0;
 }
 
+/// Appends its handle number to the file it inherited first.
+fn append(context: *Context) u8 {
+    const file = context.inherited_files[0];
+    var buffer: [16]u8 = undefined;
+    const text = std.fmt.bufPrint(&buffer, "{d}", .{file.handle}) catch return 1;
+    file.writeStreamingAll(context.io, text) catch return 2;
+    return 0;
+}
+
+/// Creates `made` in the directory it inherited first.
+fn make(context: *Context) u8 {
+    const file = context.inherited_dirs[0].createFile(context.io, "made", .{}) catch return 1;
+    file.close(context.io);
+    return 0;
+}
+
+/// Takes an exclusive lock on `lock`, then sleeps holding it.
+fn holder(context: *Context) u8 {
+    const file = std.Io.Dir.cwd().createFile(context.io, "lock", .{ .lock = .exclusive }) catch return 1;
+    _ = file;
+    context.io.sleep(.fromSeconds(1000), .awake) catch return 0;
+    return 0;
+}
+
+var ticks: u32 = 0;
+
+fn tickForever(io: std.Io) void {
+    while (true) {
+        io.sleep(.fromSeconds(1), .awake) catch return;
+        ticks += 1;
+    }
+}
+
+/// Starts a task that ticks once a second, then sleeps without awaiting it.
+fn threads(context: *Context) u8 {
+    _ = context.io.concurrent(tickForever, .{context.io}) catch return 1;
+    context.io.sleep(.fromSeconds(1000), .awake) catch return 0;
+    return 0;
+}
+
+/// Starts a task that ticks once a second, then exits without awaiting it.
+fn quitter(context: *Context) u8 {
+    _ = context.io.concurrent(tickForever, .{context.io}) catch return 1;
+    return 0;
+}
+
+fn tickMain(context: *Context) u8 {
+    tickForever(context.io);
+    return 0;
+}
+
+/// Starts `tick` and exits without waiting for it.
+fn orphaner(context: *Context) u8 {
+    _ = std.process.spawn(context.io, .{ .argv = &.{"tick"} }) catch return 1;
+    return 0;
+}
+
+fn createMarker(io: std.Io, result: *u8) void {
+    const file = std.Io.Dir.cwd().createFile(io, "marker", .{}) catch {
+        result.* = 1;
+        return;
+    };
+    // Left open: the program's exit closes it.
+    _ = file;
+    result.* = 0;
+}
+
+/// Creates `marker` from a task it starts, in its own working directory.
+fn helper(context: *Context) u8 {
+    var result: u8 = 2;
+    var future = context.io.concurrent(createMarker, .{ context.io, &result }) catch return 1;
+    future.await(context.io);
+    return result;
+}
+
 const programs = [_]mar.process.Program{
     .{ .name = "cat", .main = cat },
     .{ .name = "exit", .main = exitWith },
@@ -105,6 +180,14 @@ const programs = [_]mar.process.Program{
     .{ .name = "parent", .main = parent },
     .{ .name = "locker", .main = locker },
     .{ .name = "where", .main = where },
+    .{ .name = "append", .main = append },
+    .{ .name = "make", .main = make },
+    .{ .name = "holder", .main = holder },
+    .{ .name = "threads", .main = threads },
+    .{ .name = "quitter", .main = quitter },
+    .{ .name = "tick", .main = tickMain },
+    .{ .name = "orphaner", .main = orphaner },
+    .{ .name = "helper", .main = helper },
     .{ .name = "two words", .main = exitWith },
 };
 
@@ -223,9 +306,7 @@ test "spawn rejects options that a simulated child cannot honor" {
 
     var child = try std.process.spawn(io, .{ .argv = &.{ "exit", "0" }, .stdout = .pipe });
     const stdin = child.stdout.?;
-    try std.testing.expectError(error.OperationUnsupported, std.process.spawn(io, .{ .argv = &.{"cat"}, .stdin = .{ .file = stdin } }));
     try std.testing.expectError(error.OperationUnsupported, std.process.spawn(io, .{ .argv = &.{"cat"}, .exe = .{ .file = stdin } }));
-    try std.testing.expectError(error.OperationUnsupported, std.process.spawn(io, .{ .argv = &.{"cat"}, .inherit_files = &.{stdin} }));
     try std.testing.expectError(error.OperationUnsupported, std.process.spawn(io, .{ .argv = &.{"cat"}, .start_suspended = true }));
     _ = try child.wait(io);
     try sim.control.checkResources();
@@ -480,4 +561,165 @@ test "strict capabilities flag an unsupported spawn option even when it is handl
     defer strict.deinit();
     try std.testing.expectEqual(mar.RunFailureKind.unsupported_operation, strict.failed.kind);
     try std.testing.expectEqualStrings("process_spawn_start_suspended", strict.failed.error_name.?);
+}
+
+test "a child reads a file passed as stdin from the parent's position" {
+    var world = try mar.World.init(std.testing.allocator, .{ .seed = 30 });
+    defer world.deinit();
+    const sim = try simulate(&world);
+    const io = sim.env.io();
+    const cwd = std.Io.Dir.cwd();
+    try cwd.writeFile(io, .{ .sub_path = "input", .data = "skip rest" });
+
+    const input = try cwd.openFile(io, "input", .{});
+    var skipped: [5]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 5), try input.readStreaming(io, &.{&skipped}));
+    var child = try std.process.spawn(io, .{ .argv = &.{"cat"}, .stdin = .{ .file = input }, .stdout = .pipe });
+    // The child holds its own reference: closing the parent's leaves it open.
+    input.close(io);
+    var buffer: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("rest", try readAll(io, child.stdout.?, &buffer));
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try child.wait(io));
+    try sim.control.checkResources();
+}
+
+test "a pipe passed between children carries a pipeline to end of stream" {
+    var world = try mar.World.init(std.testing.allocator, .{ .seed = 31 });
+    defer world.deinit();
+    const sim = try simulate(&world);
+    const io = sim.env.io();
+
+    var first = try std.process.spawn(io, .{ .argv = &.{"hello"}, .stdout = .pipe });
+    var second = try std.process.spawn(io, .{ .argv = &.{"cat"}, .stdin = .{ .file = first.stdout.? }, .stdout = .pipe });
+    // Waiting closes the parent's end of the first pipe; the second child
+    // still holds it and reads to end of stream.
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try first.wait(io));
+    var buffer: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("out ", try readAll(io, second.stdout.?, &buffer));
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try second.wait(io));
+    try sim.control.checkResources();
+}
+
+test "a child writes to an inherited file under the parent's handle" {
+    var world = try mar.World.init(std.testing.allocator, .{ .seed = 32 });
+    defer world.deinit();
+    const sim = try simulate(&world);
+    const io = sim.env.io();
+    const cwd = std.Io.Dir.cwd();
+
+    const log = try cwd.createFile(io, "log", .{});
+    var child = try std.process.spawn(io, .{ .argv = &.{"append"}, .inherit_files = &.{log} });
+    log.close(io);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try child.wait(io));
+    var buffer: [32]u8 = undefined;
+    var expected: [16]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        try std.fmt.bufPrint(&expected, "{d}", .{log.handle}),
+        try cwd.readFile(io, "log", &buffer),
+    );
+    try sim.control.checkResources();
+}
+
+test "a child creates a file in an inherited directory" {
+    var world = try mar.World.init(std.testing.allocator, .{ .seed = 33 });
+    defer world.deinit();
+    const sim = try simulate(&world);
+    const io = sim.env.io();
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, "work");
+
+    const work = try cwd.openDir(io, "work", .{});
+    var child = try std.process.spawn(io, .{ .argv = &.{"make"}, .inherit_dirs = &.{work} });
+    work.close(io);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try child.wait(io));
+    const made = try cwd.openFile(io, "work/made", .{});
+    made.close(io);
+    try sim.control.checkResources();
+}
+
+test "spawn fails on a passed handle that is not open" {
+    var world = try mar.World.init(std.testing.allocator, .{ .seed = 34 });
+    defer world.deinit();
+    const sim = try simulate(&world);
+    const io = sim.env.io();
+    const cwd = std.Io.Dir.cwd();
+
+    const closed = try cwd.createFile(io, "closed", .{});
+    closed.close(io);
+    const open = try cwd.createFile(io, "open", .{});
+    try std.testing.expectError(error.Unexpected, std.process.spawn(io, .{ .argv = &.{"cat"}, .stdin = .{ .file = closed } }));
+    try std.testing.expectError(error.Unexpected, std.process.spawn(io, .{ .argv = &.{"cat"}, .inherit_files = &.{ open, closed } }));
+    // The failed spawns left no hold behind: one close ends the file.
+    open.close(io);
+    try sim.control.checkResources();
+}
+
+test "a signal releases what a child holds before its task ends" {
+    var world = try mar.World.init(std.testing.allocator, .{ .seed = 35 });
+    defer world.deinit();
+    const sim = try simulate(&world);
+    const io = sim.env.io();
+
+    var child = try std.process.spawn(io, .{ .argv = &.{"holder"} });
+    try io.sleep(.fromMilliseconds(10), .awake);
+    const cwd = std.Io.Dir.cwd();
+    try std.testing.expectError(error.WouldBlock, cwd.createFile(io, "lock", .{ .lock = .exclusive, .lock_nonblocking = true }));
+    try sim.signal(0, .{ .process = child.id.? }, .term);
+    // The killed process's descriptors close with the signal.
+    const file = try cwd.createFile(io, "lock", .{ .lock = .exclusive, .lock_nonblocking = true });
+    file.close(io);
+    try std.testing.expectEqual(std.process.Child.Term{ .signal = .TERM }, try child.wait(io));
+    try sim.control.checkResources();
+}
+
+test "a program's tasks use its working directory and their files close with it" {
+    var world = try mar.World.init(std.testing.allocator, .{ .seed = 36 });
+    defer world.deinit();
+    const sim = try simulate(&world);
+    const io = sim.env.io();
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, "work");
+
+    var child = try std.process.spawn(io, .{ .argv = &.{"helper"}, .cwd = .{ .path = "work" } });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try child.wait(io));
+    const marker = try cwd.openFile(io, "work/marker", .{});
+    marker.close(io);
+    try sim.control.checkResources();
+}
+
+test "a signal or exit ends the tasks a program started" {
+    var world = try mar.World.init(std.testing.allocator, .{ .seed = 37 });
+    defer world.deinit();
+    const sim = try simulate(&world);
+    const io = sim.env.io();
+
+    ticks = 0;
+    var signaled = try std.process.spawn(io, .{ .argv = &.{"threads"} });
+    try io.sleep(.fromMilliseconds(2500), .awake);
+    try std.testing.expectEqual(@as(u32, 2), ticks);
+    try sim.signal(0, .{ .process = signaled.id.? }, .term);
+    try std.testing.expectEqual(std.process.Child.Term{ .signal = .TERM }, try signaled.wait(io));
+    try io.sleep(.fromSeconds(5), .awake);
+    try std.testing.expectEqual(@as(u32, 2), ticks);
+
+    ticks = 0;
+    var exited = try std.process.spawn(io, .{ .argv = &.{"quitter"} });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try exited.wait(io));
+    try io.sleep(.fromSeconds(5), .awake);
+    try std.testing.expectEqual(@as(u32, 0), ticks);
+}
+
+test "a child outlives the program that spawned it" {
+    var world = try mar.World.init(std.testing.allocator, .{ .seed = 38 });
+    defer world.deinit();
+    const sim = try simulate(&world);
+    const io = sim.env.io();
+
+    ticks = 0;
+    var parent_process = try std.process.spawn(io, .{ .argv = &.{"orphaner"} });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try parent_process.wait(io));
+    try io.sleep(.fromMilliseconds(3500), .awake);
+    try std.testing.expectEqual(@as(u32, 3), ticks);
+    // The orphan is never waited for; the node's kill ends it.
+    try sim.control.process.kill(0);
 }

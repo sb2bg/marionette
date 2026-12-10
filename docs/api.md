@@ -222,11 +222,23 @@ kill also ends its children. `Io.Dir.cwd()` in the program's own task names
 its working directory: `cwd = .{ .path = ... }` resolves against the
 spawner's, and `.inherit` keeps it. Spawn fails with `FileNotFound` or
 `NotDir` when the path names no directory. Absolute paths start at the
-node's root, and tasks the program starts resolve against the root too.
-When the program returns, the files, sockets, and directories its own task
-opened close, and their locks release.
+node's root. Tasks the program starts with `Io.async`, `Io.concurrent`, or a
+group belong to it, as threads belong to a process: they share its working
+directory and process group. When the program returns, the tasks it started
+are canceled, and the files, sockets, and directories it opened or was passed
+close and their locks release. Children it spawned are processes of their own
+and run on.
 
-Stdio are simulated pipes:
+A child shares its node's handle numbers, as a process does after `fork`.
+A file the parent passes to it keeps its handle and its open file
+description, so the parent and the child share a position. Each process that
+holds a handle closes its own reference: the handle stays open until its last
+holder closes it or ends. A close by a process that does not hold a shared
+handle does nothing, as closing a descriptor a process never had fails with
+`EBADF`. Unlike a real process, a program can name any handle on its node;
+only the ones it holds stay open for it.
+
+Stdio are simulated pipes or the parent's files:
 
 - `.pipe` connects the child to the parent. A read waits for bytes or for the
   write end to close. A write waits while the 64 KiB pipe is full, and fails
@@ -236,17 +248,27 @@ Stdio are simulated pipes:
 - `.ignore` and `.close` give the child an empty stdin and discard its output.
 - `.inherit` gives the child an empty stdin. Its stdout and stderr go to
   `sim.inheritedOutput(node)`.
-- `.file` is unsupported, as are `exe = .file`, `start_suspended`, and
-  inherited handles. They fail with `OperationUnsupported` and record
-  `io.unmodeled`, so a run with `strict_capabilities` fails.
+- `.file` passes the parent's file, pipe end, or socket. The child reads
+  or writes it under the parent's handle, and the parent may close its own
+  reference at once. A pipe end passed from one child to the next carries a
+  pipeline: the reader sees end of stream once every holder of the write end
+  has closed it.
+
+`inherit_files` and `inherit_dirs` pass more handles. The program finds them
+in `Context.inherited_files` and `Context.inherited_dirs`, in the order spawn
+received them. Passing a handle that is not open fails with `Unexpected`, as
+`dup2` fails with `EBADF`.
 
 A child spawned with `pgid = 0` leads a new process group. Otherwise it joins
 the given group, or the group of the program that spawned it. As with
 `setpgid`, joining a group that no unreaped child belongs to fails with
 `PermissionDenied`; group `1` holds every task that is not a simulated child.
 `sim.signal(node, .{ .process = pid }, signal)` or `.{ .group = pgid }` ends
-the selected children: Marionette closes their stdio and cancels their tasks.
-`Child.wait` then reports `.signal`. A program must return once an `Io` call
+the selected children. Everything a child holds closes with the signal, as
+when a kernel kills a process: its stdio, files, sockets, and directories,
+and its locks release. Marionette then cancels its tasks, which run on until
+their next `Io` call fails with `error.Canceled`. `Child.wait` then reports
+`.signal`. A program must return once an `Io` call
 fails with `error.Canceled`. `Program.ends_on_term = false` makes a program
 ignore `.term`. `Child.kill` sends `.term` and waits, as it does on a real
 system.
@@ -263,8 +285,9 @@ simulation. `sim.inheritedOutput` grows without limit, and further child
 output invalidates the slice that it returns. Do not let a program write
 without end to inherited output.
 
-Spawn fails with `OperationUnsupported` for `exe = .file`, `start_suspended`,
-and non-empty `inherit_files` or `inherit_dirs`. It ignores `uid`, `gid`,
+Spawn fails with `OperationUnsupported` for `exe = .file` and
+`start_suspended`, and records `io.unmodeled`, so a run with
+`strict_capabilities` fails. It ignores `uid`, `gid`,
 `expand_arg0`, `create_no_window`, `progress_node`, and
 `request_resource_usage_statistics`.
 

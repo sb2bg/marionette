@@ -660,6 +660,10 @@ pub const Backend = struct {
         /// Pipe ends a node stop closed while a caller that survives the
         /// stop, such as the harness, still waited on them.
         detached_pipe_ends: std.ArrayList(DetachedPipeEnd) = .empty,
+        /// Extra holders of a handle: children it was passed to as `.file`
+        /// stdio or through `inherit_files` and `inherit_dirs`. A handle
+        /// closes only once its last holder closes it.
+        handle_holds: std.ArrayList(HandleHold) = .empty,
     };
 
     /// Every column's kind, in the order each phase of `resources.zig` visits
@@ -680,6 +684,7 @@ pub const Backend = struct {
         DiscardedChildKind,
         PipeWaitKind,
         DetachedPipeEndKind,
+        HandleHoldKind,
     };
     const lifecycle = resources_module.Lifecycle(Backend, Resources, resource_kinds);
 
@@ -946,6 +951,29 @@ pub const Backend = struct {
     pub const DetachedPipeEnd = struct {
         owner: ResourceOwner,
         end: *pipe_module.End,
+    };
+
+    /// A holder of a handle besides its primary holder
+    /// (`HandleEntry.program` or `DirectoryHandle.program`).
+    pub const HandleHold = struct {
+        owner: ResourceOwner,
+        handle: u64,
+        /// Whether `handle` names a directory handle rather than a file,
+        /// pipe end, or socket.
+        directory: bool,
+        /// The child's process ID; null for code outside any program.
+        holder: ?i64,
+    };
+
+    const HandleHoldKind = struct {
+        pub const field = "handle_holds";
+        pub const Entry = HandleHold;
+        pub const scope: Scope = .process;
+
+        /// Every handle closes with the process, so its holds go too.
+        pub fn exit(_: *Backend, column: *std.ArrayList(Entry), _: Stop) void {
+            column.clearRetainingCapacity();
+        }
     };
 
     pub const BatchWaiter = struct {
@@ -1425,21 +1453,135 @@ pub const Backend = struct {
         return handle;
     }
 
-    /// Detaches a handle from the program that opened it, such as a child's
-    /// end of its stdio, which the parent created.
-    pub fn untagProgramHandle(self: *Backend, handle: Io.File.Handle) void {
-        const entry = self.findEntry(@intCast(handle)) orelse return;
-        entry.program = null;
+    /// The process ID of the simulated program whose task is calling, or
+    /// null outside any program.
+    pub fn callerPid(self: *Backend) ?i64 {
+        return child_ops.callerPid(self);
     }
 
-    /// Closes every file, socket, pipe end, and directory handle that the
-    /// program with `pid` opened, releasing their locks, as its exit does.
+    /// The program that started a task other than a program's main task,
+    /// if one did.
+    pub fn taskProgram(self: *Backend, task_id: u64) ?i64 {
+        for (self.resources.async_futures.items) |future| {
+            if (future.task_id == task_id and !future.done) return future.program;
+        }
+        for (self.resources.group_closures.items) |closure| {
+            if (closure.task_id == task_id) return closure.program;
+        }
+        return null;
+    }
+
+    /// Cancels the tasks that the program with `pid` started, as its exit
+    /// or a fatal signal ends its threads. The children it spawned are
+    /// processes of their own and run on.
+    pub fn cancelProgramTasks(self: *Backend, pid: i64) void {
+        const runtime = self.task_runtime orelse return;
+        futures: for (self.resources.async_futures.items) |future| {
+            if (future.program != pid or future.done) continue;
+            for (self.resources.children.items) |child| {
+                if (child.task_id == future.task_id) continue :futures;
+            }
+            runtime.requestCancel(future.task_id);
+        }
+        for (self.resources.group_closures.items) |closure| {
+            if (closure.program == pid and closure.task_id != std.math.maxInt(u64)) runtime.requestCancel(closure.task_id);
+        }
+    }
+
+    /// Makes the program with `pid` the primary holder of a handle, such
+    /// as a child's end of its stdio, which the parent created.
+    pub fn tagProgramHandle(self: *Backend, handle: Io.File.Handle, pid: i64) void {
+        const entry = self.findEntry(@intCast(handle)) orelse return;
+        entry.program = pid;
+    }
+
+    /// Whether a file, pipe end, socket, or (with `directory`) directory
+    /// handle is open.
+    pub fn handleOpen(self: *Backend, handle: u64, directory: bool) bool {
+        if (directory) {
+            for (self.resources.directory_handles.items) |entry| {
+                if (entry.handle == handle) return true;
+            }
+            return false;
+        }
+        return self.findEntry(@intCast(handle)) != null;
+    }
+
+    /// Adds `holder` as a holder of an open handle.
+    pub fn addHandleHold(self: *Backend, handle: u64, directory: bool, holder: ?i64) std.mem.Allocator.Error!void {
+        try self.resources.handle_holds.append(self.allocator, .{
+            .owner = self.processOwner(),
+            .handle = handle,
+            .directory = directory,
+            .holder = holder,
+        });
+    }
+
+    fn findHandleHold(self: *Backend, handle: u64, directory: bool, holder: ?i64, any_holder: bool) ?usize {
+        for (self.resources.handle_holds.items, 0..) |hold, index| {
+            if (hold.handle != handle or hold.directory != directory) continue;
+            if (any_holder or hold.holder == holder) return index;
+        }
+        return null;
+    }
+
+    fn primaryHolder(self: *Backend, handle: u64, directory: bool) ?*?i64 {
+        if (directory) {
+            for (self.resources.directory_handles.items) |*entry| {
+                if (entry.handle == handle) return &entry.program;
+            }
+            return null;
+        }
+        const entry = self.findEntry(@intCast(handle)) orelse return null;
+        return &entry.program;
+    }
+
+    /// Drops `caller`'s hold on a handle. Returns whether the handle must
+    /// now close: the caller held it last, or nobody shares it. A caller
+    /// that does not hold a shared handle drops nothing, as closing a
+    /// descriptor a process never had fails with `EBADF`.
+    pub fn releaseHandleHold(self: *Backend, handle: u64, directory: bool, caller: ?i64) bool {
+        if (self.findHandleHold(handle, directory, caller, false)) |index| {
+            _ = self.resources.handle_holds.swapRemove(index);
+            return false;
+        }
+        const shared = self.findHandleHold(handle, directory, null, true) orelse return true;
+        const primary = self.primaryHolder(handle, directory) orelse return true;
+        if (primary.* != caller) return false;
+        // The primary holder closed it; another holder becomes primary.
+        primary.* = self.resources.handle_holds.items[shared].holder;
+        _ = self.resources.handle_holds.swapRemove(shared);
+        return false;
+    }
+
+    /// Drops every hold on a handle that has closed.
+    fn dropHandleHolds(self: *Backend, handle: u64, directory: bool) void {
+        var index: usize = 0;
+        while (index < self.resources.handle_holds.items.len) {
+            const hold = self.resources.handle_holds.items[index];
+            if (hold.handle == handle and hold.directory == directory) {
+                _ = self.resources.handle_holds.swapRemove(index);
+            } else index += 1;
+        }
+    }
+
+    /// Closes what the program with `pid` held: every file, socket, pipe
+    /// end, and directory handle that it opened or was passed, releasing
+    /// their locks, as its exit does. A handle another process still holds
+    /// stays open for that process.
     pub fn closeProgramHandles(self: *Backend, pid: i64) void {
+        var hold_index: usize = 0;
+        while (hold_index < self.resources.handle_holds.items.len) {
+            if (self.resources.handle_holds.items[hold_index].holder == pid) {
+                _ = self.resources.handle_holds.swapRemove(hold_index);
+            } else hold_index += 1;
+        }
         outer: while (true) {
             for (self.resources.handles.items) |*entry| {
                 if (entry.program != pid) continue;
-                entry.program = null;
                 const handle = entry.handle;
+                if (!self.releaseHandleHold(@intCast(handle), false, pid)) continue :outer;
+                entry.program = null;
                 switch (entry.state) {
                     .file => self.retireFileHandle(@intCast(handle)),
                     .pipe => pipe_ops.closeHandle(self, @intCast(handle)),
@@ -1451,10 +1593,12 @@ pub const Backend = struct {
         }
         var index: usize = 0;
         while (index < self.resources.directory_handles.items.len) {
-            if (self.resources.directory_handles.items[index].program != pid) {
+            const entry = self.resources.directory_handles.items[index];
+            if (entry.program != pid) {
                 index += 1;
                 continue;
             }
+            if (!self.releaseHandleHold(@intCast(entry.handle), true, pid)) continue;
             var removed = self.resources.directory_handles.swapRemove(index);
             removed.deinit(self.allocator);
         }
@@ -1498,6 +1642,7 @@ pub const Backend = struct {
 
     fn retireHandleAt(self: *Backend, index: usize) void {
         const entry = self.resources.handles.swapRemove(index);
+        self.dropHandleHolds(@intCast(entry.handle), false);
         self.deinitHandleState(entry.state);
     }
 
@@ -2097,8 +2242,10 @@ pub const Backend = struct {
 
     pub fn closeDirectoryHandle(self: *Backend, dir: Io.Dir) void {
         if (dir.handle == Io.Dir.cwd().handle) return;
+        if (!self.releaseHandleHold(@intCast(dir.handle), true, child_ops.callerPid(self))) return;
         for (self.resources.directory_handles.items, 0..) |handle, index| {
             if (handle.handle != dir.handle) continue;
+            self.dropHandleHolds(@intCast(dir.handle), true);
             var removed = self.resources.directory_handles.swapRemove(index);
             removed.deinit(self.allocator);
             return;
@@ -3154,6 +3301,9 @@ const GroupClosure = struct {
     backend: *Backend,
     state: ?*GroupState,
     task_id: u64 = std.math.maxInt(u64),
+    /// The simulated program whose task started this one, which it
+    /// belongs to as a thread belongs to its process.
+    program: ?i64 = null,
     start: *const fn (context: *const anyopaque) void,
     context: AlignedStorage,
 
@@ -3211,6 +3361,8 @@ const AsyncFuture = struct {
     owner: ResourceOwner,
     backend: *Backend,
     task_id: u64 = 0,
+    /// As `GroupClosure.program`.
+    program: ?i64 = null,
     done: bool = false,
     result: AlignedStorage,
     cancel_acknowledged: bool = false,
@@ -3421,6 +3573,7 @@ fn spawnGroupTask(
         return error.ConcurrencyUnavailable;
     errdefer _ = backend.resources.group_closures.pop();
 
+    closure.program = backend.callerPid();
     closure.task_id = try runtime.spawn(GroupClosure.run, closure);
     closure.owner.task = closure.task_id;
 }
@@ -3570,6 +3723,7 @@ fn simConcurrent(
     // A cooperative task is a unit of concurrency in the deterministic
     // simulation: it makes progress whenever the caller suspends, which is
     // what `concurrent` requires of single-threaded executors.
+    future.program = backend.callerPid();
     future.task_id = try runtime.spawn(AsyncClosure.run, closure);
     closure.owner.task = future.task_id;
     return @ptrCast(future);

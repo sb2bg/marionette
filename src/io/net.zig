@@ -571,6 +571,7 @@ pub fn Ops(comptime Backend: type) type {
         pub fn simNetClose(userdata: ?*anyopaque, sockets: []const Io.net.Socket) void {
             const backend = backendFromUserdata(userdata);
             for (sockets) |socket| {
+                if (!backend.releaseHandleHold(@intCast(socket.handle), false, backend.callerPid())) continue;
                 backend.retireNetHandle(socket.handle);
             }
         }

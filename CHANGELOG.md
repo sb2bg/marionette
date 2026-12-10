@@ -13,6 +13,26 @@
   reading. A zero buffer is `InvalidUnixStreamBuffer`. Replay rejects network
   capsules recorded under version 5.
 
+- **Files passed to child processes.** `.file` stdio and `inherit_files` and
+  `inherit_dirs` work. A child shares its node's handle numbers, as after
+  `fork`, so a passed file keeps its handle and its position, and
+  `Context.inherited_files` and `Context.inherited_dirs` list what was
+  inherited. A handle stays open until every process holding it closes it or
+  ends, so a pipe end passed between two children carries a pipeline, and
+  `Child.wait` closing the parent's end no longer closes a second child's
+  stdin. Passing a handle that is not open fails with `Unexpected`.
+
+- **Stronger child termination.** A signal that ends a child closes its
+  files, sockets, and directories and releases its locks immediately, as a
+  kernel does, instead of when its task next observes the cancellation. It
+  used to close only the child's stdio.
+- **A program's tasks belong to it.** Tasks a program starts with
+  `Io.async`, `Io.concurrent`, or a group share its working directory and
+  process group, close their files with it, and are canceled when it exits
+  or is signaled, as a process's threads end with it. They used to resolve
+  paths against the root and run on after the program ended. Children it
+  spawned still outlive it.
+
 ## v0.11.0 - 2026-12-10
 
 Independent host storage: each host owns a storage namespace and a crash

@@ -2,9 +2,12 @@
 //!
 //! A program is a Zig function registered by name. `std.process.spawn` looks
 //! up `argv[0]`, or its basename, and runs the program as a task on the
-//! spawning node. Its stdio are simulated pipes. A signal ends the program by
-//! canceling its task, so a program must return once an `Io` call fails with
-//! `error.Canceled`.
+//! spawning node. Its stdio are simulated pipes, or files the parent passes.
+//! A child shares its node's handle numbers, as after `fork`: a file the
+//! parent passes keeps its number, and stays open until every process that
+//! holds it closes it. A signal closes everything the program holds and ends
+//! it by canceling its task, so a program must return once an `Io` call
+//! fails with `error.Canceled`.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -41,10 +44,16 @@ pub const Program = struct {
         /// none.
         environ: ?*const std.process.Environ.Map,
         /// The program may close these. Marionette closes the rest when the
-        /// program ends.
+        /// program ends. A `.file` stream is the parent's own file, under
+        /// the same handle.
         stdin: Io.File,
         stdout: Io.File,
         stderr: Io.File,
+        /// `inherit_files` and `inherit_dirs`, in the order spawn received
+        /// them, under the parent's handles. The child holds them until it
+        /// closes them or ends.
+        inherited_files: []const Io.File = &.{},
+        inherited_dirs: []const Io.Dir = &.{},
     };
 };
 
@@ -137,41 +146,54 @@ pub fn Ops(comptime Backend: type) type {
             return findChild(backend, @intCast(pid)) != null;
         }
 
-        /// The working directory of the calling task: its program's, or the
-        /// root outside of a program.
-        pub fn callerCwd(backend: *Backend) []const u8 {
-            const runtime = backend.task_runtime orelse return ".";
-            const task_id = runtime.currentTaskId() orelse return ".";
-            for (backend.resources.children.items) |child| {
-                if (child.task_id == task_id) return child.cwd_path;
-            }
-            return ".";
-        }
-
-        /// The process ID of the program whose own task is calling, if any.
-        pub fn callerPid(backend: *Backend) ?i64 {
+        /// The program the calling task belongs to: the program whose main
+        /// task it is, or that started it or one of its ancestors.
+        fn callerChild(backend: *Backend) ?*Child {
             const runtime = backend.task_runtime orelse return null;
             const task_id = runtime.currentTaskId() orelse return null;
             for (backend.resources.children.items) |child| {
-                if (child.task_id == task_id) return child.pid;
+                if (child.task_id == task_id) return child;
             }
-            return null;
+            const pid = backend.taskProgram(task_id) orelse return null;
+            const index = findChild(backend, @intCast(pid)) orelse return null;
+            return backend.resources.children.items[index];
+        }
+
+        /// The working directory of the calling task: its program's, or the
+        /// root outside of a program.
+        pub fn callerCwd(backend: *Backend) []const u8 {
+            const child = callerChild(backend) orelse return ".";
+            return child.cwd_path;
+        }
+
+        /// The process ID of the program the calling task belongs to, if any.
+        pub fn callerPid(backend: *Backend) ?i64 {
+            const child = callerChild(backend) orelse return null;
+            return child.pid;
         }
 
         /// The process group of the calling task: its program's group, or
         /// the root group outside of a program.
         fn callerGroup(backend: *Backend) Pid {
-            const runtime = backend.task_runtime orelse return root_group;
-            const task_id = runtime.currentTaskId() orelse return root_group;
-            for (backend.resources.children.items) |child| {
-                if (child.task_id == task_id and child.signal == null) return child.pgid;
-            }
-            return root_group;
+            const child = callerChild(backend) orelse return root_group;
+            return if (child.signal == null) child.pgid else root_group;
         }
 
         const Stdio = struct {
             parent: ?Io.File = null,
             child: Io.File,
+            /// The child's end is the parent's own file, which the child
+            /// holds rather than owns.
+            shared: bool = false,
+
+            /// Undoes `makeStdio` for a spawn that failed.
+            fn discard(self: Stdio, backend: *Backend, pid: Pid) void {
+                if (self.shared) {
+                    _ = backend.releaseHandleHold(@intCast(self.child.handle), false, pid);
+                    return;
+                }
+                closeFiles(backend, &.{ self.parent, self.child });
+            }
         };
 
         fn makeStdio(
@@ -188,29 +210,37 @@ pub fn Ops(comptime Backend: type) type {
                         .{ .parent = ends.write.?, .child = ends.read.? }
                     else
                         .{ .parent = ends.read.?, .child = ends.write.? };
-                    return childOwned(backend, result);
+                    return childOwned(backend, result, owner.pid);
                 },
                 .ignore, .inherit, .close => {
                     if (child_reads) {
                         const ends = pipe_ops.create(backend, owner, .reader, true, false) catch return error.SystemResources;
-                        return childOwned(backend, .{ .child = ends.read.? });
+                        return childOwned(backend, .{ .child = ends.read.? }, owner.pid);
                     }
                     const sink: pipe_module.Sink = if (stdio == .inherit) .inherited else .discard;
                     const ends = pipe_ops.create(backend, owner, sink, false, true) catch return error.SystemResources;
-                    return childOwned(backend, .{ .child = ends.write.? });
+                    return childOwned(backend, .{ .child = ends.write.? }, owner.pid);
                 },
-                .file => {
-                    backend.unmodeled("process_spawn_stdio_file");
-                    return error.OperationUnsupported;
+                .file => |file| {
+                    try holdHandle(backend, @intCast(file.handle), false, owner.pid);
+                    return .{ .child = file, .shared = true };
                 },
             }
         }
 
         /// The child's end closes when the child ends, not when the program
         /// that spawned it does.
-        fn childOwned(backend: *Backend, stdio: Stdio) Stdio {
-            backend.untagProgramHandle(stdio.child.handle);
+        fn childOwned(backend: *Backend, stdio: Stdio, pid: i64) Stdio {
+            backend.tagProgramHandle(stdio.child.handle, pid);
             return stdio;
+        }
+
+        /// Makes the child with `pid` a holder of an open handle of its
+        /// parent's. A handle that is not open fails as `dup2` does with
+        /// `EBADF`.
+        fn holdHandle(backend: *Backend, handle: u64, directory: bool, pid: i64) std.process.SpawnError!void {
+            if (!backend.handleOpen(handle, directory)) return error.Unexpected;
+            backend.addHandleHold(handle, directory, pid) catch return error.SystemResources;
         }
 
         /// Notes an option the simulator does not model, so strict runs fail, and
@@ -257,8 +287,13 @@ pub fn Ops(comptime Backend: type) type {
             };
         }
 
+        /// Closes pipe ends as the calling process, which keeps one that
+        /// another process still holds open for that process.
         fn closeFiles(backend: *Backend, files: []const ?Io.File) void {
-            for (files) |file| if (file) |pipe_end| pipe_ops.closeHandle(backend, pipe_end.handle);
+            for (files) |file| if (file) |pipe_end| {
+                if (!backend.releaseHandleHold(@intCast(pipe_end.handle), false, backend.callerPid())) continue;
+                pipe_ops.closeHandle(backend, pipe_end.handle);
+            };
         }
 
         pub fn spawn(userdata: ?*anyopaque, options: std.process.SpawnOptions) std.process.SpawnError!std.process.Child {
@@ -267,8 +302,6 @@ pub fn Ops(comptime Backend: type) type {
             if (options.argv.len == 0) return error.InvalidExe;
             if (options.exe == .file) return unsupported(backend, "process_spawn_exe_file");
             if (options.start_suspended) return unsupported(backend, "process_spawn_start_suspended");
-            if (options.inherit_files.len > 0 or options.inherit_dirs.len > 0)
-                return unsupported(backend, "process_spawn_inherit_handles");
             const name = switch (options.exe) {
                 .explicit => |explicit| explicit.path,
                 .detect, .search, .path, .file => options.argv[0],
@@ -323,13 +356,24 @@ pub fn Ops(comptime Backend: type) type {
                 break :environ copy;
             } else null;
 
+            const inherited_files = arena.dupe(Io.File, options.inherit_files) catch return error.SystemResources;
+            const inherited_dirs = arena.dupe(Io.Dir, options.inherit_dirs) catch return error.SystemResources;
+            // Holds of the child's pid are dropped wholesale on failure.
+            errdefer backend.closeProgramHandles(pid);
+            for (inherited_files) |file| try holdHandle(backend, @intCast(file.handle), false, pid);
+            for (inherited_dirs) |dir| {
+                // The working directory is no handle; every process has one.
+                if (dir.handle == Io.Dir.cwd().handle) continue;
+                try holdHandle(backend, @intCast(dir.handle), true, pid);
+            }
+
             const owner: pipe_module.Owner = .{ .pid = pid, .program = program.name };
             const stdin = try makeStdio(backend, owner, .read, options.stdin);
-            errdefer closeFiles(backend, &.{ stdin.parent, stdin.child });
+            errdefer stdin.discard(backend, pid);
             const stdout = try makeStdio(backend, owner, .write, options.stdout);
-            errdefer closeFiles(backend, &.{ stdout.parent, stdout.child });
+            errdefer stdout.discard(backend, pid);
             const stderr = try makeStdio(backend, owner, .write, options.stderr);
-            errdefer closeFiles(backend, &.{ stderr.parent, stderr.child });
+            errdefer stderr.discard(backend, pid);
 
             child.context = .{
                 .io = backend.io(),
@@ -340,6 +384,8 @@ pub fn Ops(comptime Backend: type) type {
                 .stdin = stdin.child,
                 .stdout = stdout.child,
                 .stderr = stderr.child,
+                .inherited_files = inherited_files,
+                .inherited_dirs = inherited_dirs,
             };
             const held = &backend.resources;
             held.children.ensureUnusedCapacity(backend.allocator, 1) catch return error.SystemResources;
@@ -373,21 +419,22 @@ pub fn Ops(comptime Backend: type) type {
             child.exited = true;
             // A node stop already closed everything the child held.
             if (child.discarded) return code;
-            closeChildStdio(backend, child);
-            // Its other files, sockets, and locks close as its exit would.
+            // Its other tasks end, and its stdio, files, sockets, and locks
+            // close, as its exit would.
+            backend.cancelProgramTasks(child.pid);
             backend.closeProgramHandles(child.pid);
             return code;
         }
 
-        fn closeChildStdio(backend: *Backend, child: *Child) void {
-            closeFiles(backend, &.{ child.context.stdin, child.context.stdout, child.context.stderr });
-        }
-
+        /// A signal that ends the program closes everything it holds at
+        /// once, as the kernel does when it kills a process, though the
+        /// program's task runs on until it observes the cancellation.
         fn deliver(backend: *Backend, child: *Child, which: Signal) void {
             if (child.exited or child.signal != null) return;
             if (which == .term and !child.program.ends_on_term) return;
             child.signal = which;
-            closeChildStdio(backend, child);
+            backend.closeProgramHandles(child.pid);
+            backend.cancelProgramTasks(child.pid);
             backend.requestFutureCancel(child.future.any_future.?);
         }
 
