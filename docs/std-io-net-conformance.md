@@ -60,17 +60,45 @@ Connections are in-memory pipes between its tasks.
 | `close` and process kill | Divergent | Reach the peer at once. |
 | `Batch` | Abstracted | Ready operations complete; waiting on an unready stream reports `ConcurrencyUnavailable`. |
 
+## Unix-Domain Streams
+
+Experimental since 0.11. Unix streams never use the packet fabric: with or
+without a network they are in-memory pipes within one host, and a socket file
+lives in the host's storage domain.
+
+| Surface | Classification | Simulated contract |
+| --- | --- | --- |
+| `listen` on a pathname | Exact | Creates the socket file. Anything already at the path, a stale socket file included, is `AddressInUse`; a missing parent is `FileNotFound`, and a file in a parent's place `NotDir`. The file stays after the listener closes, until it is unlinked. |
+| The socket file | Exact | `stat` and directory listings report `unix_domain_socket`; opening it fails with `NoDevice` (`ENXIO`). Renaming moves the binding with the file; unlinking it or replacing it at the path refuses later connects. |
+| Socket file durability | Abstracted | Binding is a namespace change made through the disk, so a crash keeps or loses the file as it would a new file. The file's socket type lives in the domain's metadata rather than on the disk. |
+| `listen` on an abstract name | Abstracted | A leading NUL binds in a per-host namespace with no file, and the name frees with its listener, as on Linux; the simulator offers it on every host OS. |
+| Empty address | Unsupported | Linux autobinding is not modeled: listen returns `AddressUnavailable` and connect `FileNotFound`, each recorded as unmodeled. |
+| `connect` | Exact | Completes at once. A missing path is `FileNotFound`. A path whose file has no listener bound to it, a stale socket, a regular file, or a directory, is `ConnectionRefused`. |
+| Hosts | Exact | A connect reaches only listeners on its own host. A host sharing a storage domain sees the socket file and is refused. |
+| `listen.kernel_backlog` | Divergent | An excess connect is refused at once, as on macOS and BSD; Linux would block it. |
+| `accept` | Exact | Returns the placeholder address `127.0.0.1:0` that `std.Io.Threaded` gives a Unix peer. |
+| Stream data | Divergent | A write lands in the peer's buffer at once. The buffer is unbounded, so a write never blocks; a host blocks the writer once its socket buffer is full. |
+| Closed peer | Exact | Reads drain buffered data, then return end of stream. Writes fail at once with `SocketUnconnected`, which is how `std.Io.Threaded` reports `EPIPE`. As on Linux, closing a socket with unread data makes the peer's next read fail with `ConnectionResetByPeer`. |
+| `shutdown` | Exact | `.send`: the peer reads end of stream. `.recv`: later reads return end of stream, and the peer's writes fail with `SocketUnconnected`. |
+| `Batch` and `operateTimeout` | Exact | Read readiness is real: data, end of stream, or an error. Writes are always ready. |
+| Ancillary data | Unsupported | Passing file descriptors is not modeled; nonempty control data returns `error.Unexpected`, as for IP streams. |
+| Process kill | Exact | The host's kernel closes each socket; the socket file stays. |
+| Disk crash | Abstracted | The domain's processes stop and their sockets vanish; the file survives only if the crash keeps it. |
+
 ## Explicit Scope
 
-UDP, Unix-domain sockets, real DNS, keepalive, congestion control, Nagle's
-algorithm, urgent data, and broader socket-option parity are unsupported. They should be added only
+UDP, real DNS, keepalive, congestion control, Nagle's algorithm, urgent data,
+and broader socket-option parity are unsupported. They should be added only
 when a pinned system under test requires them. Binding a datagram socket
-returns `ProtocolUnsupportedBySystem`, and Unix-domain listen and connect return
-`AddressFamilyUnsupported`. Sending a file to a stream returns `Unimplemented`
-to the standard writer, which then reads the file and writes its bytes.
+returns `ProtocolUnsupportedBySystem`. Sending a file to a stream returns
+`Unimplemented` to the standard writer, which then reads the file and writes
+its bytes.
 
 The no-fault differential tests run the same portable bidirectional exchange,
 accepted-peer port/family observations, send-half-close/EOF scenario, and IPv4
 wildcard-listener exchange against host `std.Io.net` and Marionette. They do
-not claim source-IP equivalence. Fault behavior remains an explicit simulator
-abstraction rather than an attempt to reproduce one host kernel.
+not claim source-IP equivalence. A Unix-socket differential runs the portable
+refusals, the socket file, a round trip, a closed peer, and the stale file
+against a real socket in a temporary directory. Fault behavior remains an
+explicit simulator abstraction rather than an attempt to reproduce one host
+kernel.

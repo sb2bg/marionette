@@ -25,12 +25,10 @@ Work for the stabilization candidates, in order:
 - **`mar.testing.Seeds`.** Added as Experimental in 0.11. Mark it a candidate
   once Jig has moved to it, which counts toward the independent-usability
   gate.
-- **Native Unix stream sockets.** Additive and Experimental, with Jig as a
-  pinned external validation. A real project now needs them, which meets
-  "Breadth Is SUT-Driven". Today these calls are rejected as unmodeled, so no
-  existing artifact replays them and adding them costs no compatibility. Not
-  a 1.0 blocker. They belong in the local IPC subsystem next to the pipes
-  that carry child process stdio.
+- **Native Unix stream sockets.** Added as Experimental in 0.11. Mark them a
+  candidate once Jig drops its TCP shim and its round-trip, refusal, and
+  closed-peer checks pass on them; the shim's closed-peer write waited out a
+  60 s `FIN_WAIT_2` that a Unix socket does not have.
 - **Allocator guidance.** Documented in 0.11 ([Choosing An
   Allocator](docs/api.md#choosing-an-allocator)). The measurements behind it
   belong to the support-and-performance gate below, with Jig as a real-world
@@ -51,8 +49,10 @@ The subsystems exist as `Ops(Backend)` files (`file.zig`, `net.zig`,
 `net_tcp.zig`, `pipe.zig`, `child.zig`, `futex.zig`), and the core is
 separate. The middle layer landed in 0.11 (`src/io/resources.zig`): each
 process keeps one owner-keyed table, and kill, power loss, leak checks, and
-deinit run over its kinds. A new resource kind, Unix sockets first, is a
-column plus one kind declaring its exit, reap, and leak behavior. The
+deinit run over its kinds. A new resource kind is a column plus one kind
+declaring its exit, reap, and leak behavior. Unix sockets, the first
+subsystem added on it, needed neither: their listeners and connections are
+handles, so kill, power loss, and leak checks covered them unchanged. The
 subsystems stay coupled where real systems couple them: they share one handle
 space, `Batch` waits across them, and a process owns resources in all of
 them.
@@ -144,7 +144,7 @@ needs UDP.
 
 UDP, Unix sockets, richer DNS, new storage profiles, extension hooks, and wider
 protocol surfaces require evidence from a pinned SUT or concrete adopter. Unix
-stream sockets now have one in Jig.
+stream sockets had one in Jig and landed in 0.11 as Experimental.
 Graphical debugging, DPOR, and scheduler rewrites wait for mature artifacts or
 measurement.
 

@@ -36,4 +36,5 @@ test {
     _ = @import("pipe.zig");
     _ = @import("resources.zig");
     _ = @import("tests.zig");
+    _ = @import("unix_tests.zig");
 }

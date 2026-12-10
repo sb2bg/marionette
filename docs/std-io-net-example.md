@@ -150,9 +150,11 @@ with `addHostName`, so an unmodified `std.http.Client` can fetch
 `http://node0:<port>/`. Real DNS, `/etc/hosts`, and search domains are host
 state and fail with `error.UnknownHostName`.
 
-The boundary does not include datagrams, Unix sockets, external host access,
-TLS, `sendmsg` / `recvmsg`, or preemptive OS-thread scheduling. Unsupported
-vtable regions fail closed rather than silently using host I/O.
+The boundary does not include datagrams, external host access, TLS,
+`sendmsg` / `recvmsg`, or preemptive OS-thread scheduling. Unix stream sockets
+are modeled within a host (see [Unix-Domain
+Streams](std-io-net-conformance.md#unix-domain-streams)). Unsupported vtable
+regions fail closed rather than silently using host I/O.
 
 Use `sim.envForNode(node).io()` to give each server or client its host
 identity; reconnect loops create new sockets on that host without consuming

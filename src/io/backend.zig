@@ -685,7 +685,12 @@ pub const Backend = struct {
                         .file => |index| backend.currentFilePath(backend.fileStore().files.items[index]),
                         .directory => |directory| directory.path,
                     },
-                    .listener => |listener_state| if (listener_state.closed) continue else "-",
+                    .listener => |listener_state| if (listener_state.closed)
+                        continue
+                    else if (listener_state.unix) |binding| switch (binding) {
+                        .path => |index| backend.currentFilePath(backend.fileStore().files.items[index]),
+                        .abstract => "-",
+                    } else "-",
                     .pipe => |end| if (end.closed or child_ops.isUnreaped(backend, end.pipe.owner.pid))
                         continue
                     else
@@ -889,6 +894,9 @@ pub const Backend = struct {
         atime: Io.Timestamp = .zero,
         mode: ?u32 = null,
         deleted: bool = false,
+        /// The file a bound Unix socket created. It stats as a socket and
+        /// cannot be opened.
+        socket: bool = false,
         /// Set when a disk crash invalidates cached state. Length, timestamps,
         /// and permissions are re-derived from disk truth on next touch.
         stale: bool = false,
@@ -936,11 +944,31 @@ pub const Backend = struct {
         state: *ListenerState,
     };
 
+    /// Where a Unix listener is bound. Unix sockets connect only within
+    /// one host, so a binding is looked up in the host's own handles.
+    pub const UnixBinding = union(enum) {
+        /// Index, in the host's storage domain, of the socket file `bind`
+        /// created. A connect resolves its path to a file and matches the
+        /// file, so an unlinked or replaced socket file refuses connections.
+        path: usize,
+        /// Abstract-namespace name, without its leading NUL. Owned.
+        abstract: []u8,
+
+        fn matches(binding: UnixBinding, other: UnixBinding) bool {
+            return switch (binding) {
+                .path => |index| other == .path and other.path == index,
+                .abstract => |name| other == .abstract and std.mem.eql(u8, name, other.abstract),
+            };
+        }
+    };
+
     pub const ListenerState = struct {
         address: Io.net.IpAddress,
         node: ?network_module.NodeId = null,
         /// Engine listener, when a network is configured.
         tcp: ?u64 = null,
+        /// Set for a Unix-domain listener, which never uses the engine.
+        unix: ?UnixBinding = null,
         backlog: u31,
         pending: std.ArrayList(SocketHandle) = .empty,
         closed: bool = false,
@@ -953,6 +981,9 @@ pub const Backend = struct {
         /// Engine connection, when a network is configured. Without one the
         /// connection is an in-memory pipe to `peer`.
         tcp: ?u64 = null,
+        /// A Unix-domain stream: always an in-memory pipe, and it reports a
+        /// closed peer as a host Unix socket does.
+        unix: bool = false,
         inbox: std.ArrayList(u8) = .empty,
         read_error: ?Io.net.Stream.Reader.Error = null,
         read_failed: bool = false,
@@ -1324,6 +1355,10 @@ pub const Backend = struct {
     fn deinitHandleState(self: *Backend, state: HandleEntry.State) void {
         switch (state) {
             .listener => |listener_state| {
+                if (listener_state.unix) |binding| switch (binding) {
+                    .abstract => |name| self.allocator.free(name),
+                    .path => {},
+                };
                 listener_state.pending.deinit(self.allocator);
                 self.allocator.destroy(listener_state);
             },
@@ -1360,8 +1395,11 @@ pub const Backend = struct {
             return;
         }
         self.wakeConnection(handle, std.math.maxInt(usize));
+        if (connection_state.unix) self.wakeBatchWaiters(@intCast(handle));
         if (connection_state.peer) |peer| {
-            if (reset_peer) {
+            // A Unix socket closed with unread data resets its peer, as
+            // Linux reports ECONNRESET to the peer's next read.
+            if (reset_peer or (connection_state.unix and connection_state.inbox.items.len > 0)) {
                 if (peer.backend.connection(peer.handle)) |peer_state| {
                     if (!peer_state.closed) {
                         if (peer_state.read_error == null) {
@@ -1372,6 +1410,7 @@ pub const Backend = struct {
                 }
             }
             peer.backend.wakeConnection(peer.handle, std.math.maxInt(usize));
+            if (connection_state.unix) peer.backend.wakeBatchWaiters(@intCast(peer.handle));
         }
     }
 
@@ -1560,6 +1599,22 @@ pub const Backend = struct {
             .listener => |listener_state| {
                 if (!listener_state.closed and
                     listenerMatchesConnect(&listener_state.address, address)) return entry;
+            },
+            .connection, .file, .pipe => {},
+        };
+        return null;
+    }
+
+    /// The open Unix listener on this host bound at `binding`.
+    pub fn findUnixListener(self: *Backend, binding: UnixBinding) ?ListenerRef {
+        for (self.resources.handles.items) |entry| switch (entry.state) {
+            .listener => |listener_state| {
+                const bound = listener_state.unix orelse continue;
+                if (!listener_state.closed and bound.matches(binding)) return .{
+                    .backend = self,
+                    .handle = entry.handle,
+                    .state = listener_state,
+                };
             },
             .connection, .file, .pipe => {},
         };
@@ -2581,33 +2636,22 @@ pub fn onProcessRuntimeDiskCrashOpaque(ptr: *anyopaque) void {
     runtime.onDiskCrash();
 }
 
-/// Zero-copy file sends are not modeled. `Unimplemented` makes the standard
-/// stream writer fall back to reading the file and writing its bytes, which
-/// the simulated stream does model; any other error would reach the caller as
-/// a failed send.
-/// Only TCP streams are modeled. Datagram sockets report an unsupported
-/// protocol and Unix-domain sockets an unsupported address family, instead
-/// of the fabricated `NetworkDown` of the standard stubs.
 fn simFileMemoryMapCreate(userdata: ?*anyopaque, _: Io.File, _: Io.File.MemoryMap.CreateOptions) Io.File.MemoryMap.CreateError!Io.File.MemoryMap {
     backendFromUserdata(userdata).unmodeled("memory_map");
     return error.AccessDenied;
 }
 
+/// Only stream sockets are modeled. Datagram sockets report an unsupported
+/// protocol instead of the fabricated `NetworkDown` of the standard stubs.
 fn simNetBindIp(userdata: ?*anyopaque, _: *const Io.net.IpAddress, _: Io.net.IpAddress.BindOptions) Io.net.IpAddress.BindError!Io.net.Socket {
     backendFromUserdata(userdata).unmodeled("net_bind_datagram");
     return error.ProtocolUnsupportedBySystem;
 }
 
-fn simNetListenUnix(userdata: ?*anyopaque, _: *const Io.net.UnixAddress, _: Io.net.UnixAddress.ListenOptions) Io.net.UnixAddress.ListenError!Io.net.Socket.Handle {
-    backendFromUserdata(userdata).unmodeled("net_listen_unix");
-    return error.AddressFamilyUnsupported;
-}
-
-fn simNetConnectUnix(userdata: ?*anyopaque, _: *const Io.net.UnixAddress) Io.net.UnixAddress.ConnectError!Io.net.Socket.Handle {
-    backendFromUserdata(userdata).unmodeled("net_connect_unix");
-    return error.AddressFamilyUnsupported;
-}
-
+/// Zero-copy file sends are not modeled. `Unimplemented` makes the standard
+/// stream writer fall back to reading the file and writing its bytes, which
+/// the simulated stream does model; any other error would reach the caller as
+/// a failed send.
 fn simNetWriteFile(
     userdata: ?*anyopaque,
     handle: Io.net.Socket.Handle,
@@ -2734,8 +2778,8 @@ const sim_vtable: Io.VTable = .{
     .netAccept = net_ops.simNetAccept,
     .netBindIp = simNetBindIp,
     .netConnectIp = net_ops.simNetConnectIp,
-    .netListenUnix = simNetListenUnix,
-    .netConnectUnix = simNetConnectUnix,
+    .netListenUnix = net_ops.simNetListenUnix,
+    .netConnectUnix = net_ops.simNetConnectUnix,
     .netSocketCreatePair = Io.failingNetSocketCreatePair,
     .netWriteFile = simNetWriteFile,
     .netClose = net_ops.simNetClose,
@@ -3406,8 +3450,10 @@ fn simOperationReady(backend: *Backend, operation: Io.Operation) bool {
                 const engine = backend.tcpEngine() orelse return true;
                 return net_tcp_ops.readReady(engine, connection);
             }
-            return connection.inbox.items.len > 0 or connection.read_error != null or
-                connection.read_failed or connection.read_shutdown;
+            if (connection.inbox.items.len > 0 or connection.read_error != null or
+                connection.read_failed or connection.read_shutdown) return true;
+            // A Unix read returns end of stream once the peer is gone.
+            return connection.unix and net_ops.peerFinished(connection);
         },
         .net_write => |write| {
             const connection = backend.connection(write.socket_handle) orelse return true;
@@ -3462,7 +3508,8 @@ fn simBatchAwait(backend: *Backend, batch: *Io.Batch, deadline: ?u64, concurrent
         if (batch.completed.head != .none or batch.submitted.head == .none) return;
         if (deadline) |at| if (at <= backend.world.now()) return error.Timeout;
         const wait_set = backend.futex_wait_set orelse return error.ConcurrencyUnavailable;
-        // In-memory streams (no network configured) never wake a batch.
+        // In-memory IP streams (no network configured) never wake a batch;
+        // Unix streams do.
         var watched = batch.submitted.head;
         while (watched != .none) {
             const storage = &batch.storage[watched.toIndex()];
@@ -3471,7 +3518,7 @@ fn simBatchAwait(backend: *Backend, batch: *Io.Batch, deadline: ?u64, concurrent
                 continue;
             };
             const connection = backend.connection(@intCast(handle)) orelse return error.ConcurrencyUnavailable;
-            if (connection.tcp == null) return error.ConcurrencyUnavailable;
+            if (connection.tcp == null and !connection.unix) return error.ConcurrencyUnavailable;
             watched = storage.submission.node.next;
         }
         const key = futex_module.waitKey(.connection, futex_module.max_wait_key_payload - backend.next_batch_key);

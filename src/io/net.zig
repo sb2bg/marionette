@@ -1,17 +1,25 @@
-//! `std.Io.net` stream operations. With a simulated network configured they
-//! run on the TCP-lite engine (`net_tcp.zig`); without one, connections are
-//! in-memory pipes between tasks of the one simulated host.
+//! `std.Io.net` stream operations. With a simulated network configured IP
+//! streams run on the TCP-lite engine (`net_tcp.zig`); without one, they are
+//! in-memory pipes between tasks of the one simulated host. Unix-domain
+//! streams are always in-memory pipes within one host.
 
 const std = @import("std");
 
+const file_module = @import("file.zig");
 const network_module = @import("../network/root.zig");
 const net_tcp = @import("net_tcp.zig");
+const traceField = @import("../world.zig").traceField;
 const Io = std.Io;
 const SocketHandle = Io.net.Socket.Handle;
 
 pub fn Ops(comptime Backend: type) type {
     return struct {
         const tcp_ops = net_tcp.Ops(Backend);
+        const file_ops = file_module.Ops(Backend);
+
+        /// Accepted Unix sockets report the placeholder address that
+        /// `std.Io.Threaded` gives any non-IP peer.
+        const unix_placeholder_address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
 
         fn backendFromUserdata(userdata: ?*anyopaque) *Backend {
             return @ptrCast(@alignCast(userdata.?));
@@ -330,7 +338,8 @@ pub fn Ops(comptime Backend: type) type {
             _ = options;
 
             const backend = backendFromUserdata(userdata);
-            if (backend.tcpEngine()) |engine| return tcp_ops.accept(backend, engine, server);
+            const unix = if (backend.listener(server)) |state| state.unix != null else false;
+            if (!unix) if (backend.tcpEngine()) |engine| return tcp_ops.accept(backend, engine, server);
             try takeCancel(backend);
             const state = backend.listener(server) orelse return error.SocketNotListening;
             if (state.closed) return error.SocketNotListening;
@@ -384,14 +393,7 @@ pub fn Ops(comptime Backend: type) type {
                     return err;
                 }
                 if (connection.read_failed) return 0;
-                const peer_closed = if (connection.peer) |peer_ref|
-                    if (peer_ref.backend.connection(peer_ref.handle)) |peer|
-                        peer.closed or peer.write_shutdown
-                    else
-                        true
-                else
-                    true;
-                if (peer_closed) return 0;
+                if (peerFinished(connection)) return 0;
                 const wait_set = backend.futex_wait_set orelse return error.ConnectionTimedOut;
                 connection.waiters += 1;
                 const wait_result = wait_set.blockUntilCancelable(backend.connectionWaitKey(src), null);
@@ -444,7 +446,11 @@ pub fn Ops(comptime Backend: type) type {
             }
             if (connection.closed or connection.write_shutdown) return error.SocketUnconnected;
             const peer_ref = connection.peer orelse return error.SocketUnconnected;
-            const peer = peer_ref.backend.connection(peer_ref.handle) orelse return error.ConnectionResetByPeer;
+            const peer = peer_ref.backend.connection(peer_ref.handle) orelse
+                return if (connection.unix) error.SocketUnconnected else error.ConnectionResetByPeer;
+            // A Unix write to a closed or read-shutdown peer fails with
+            // EPIPE, which `std.Io.Threaded` reports as `SocketUnconnected`.
+            if (connection.unix and (peer.closed or peer.read_shutdown)) return error.SocketUnconnected;
             if (peer.closed) return error.ConnectionResetByPeer;
 
             const start_len = peer.inbox.items.len;
@@ -452,6 +458,7 @@ pub fn Ops(comptime Backend: type) type {
 
             try appendWritevPayload(peer_ref.backend, &peer.inbox, header, data, splat);
             peer_ref.backend.wakeConnection(peer_ref.handle, 1);
+            if (connection.unix) peer_ref.backend.wakeBatchWaiters(@intCast(peer_ref.handle));
             return peer.inbox.items.len - start_len;
         }
 
@@ -485,9 +492,117 @@ pub fn Ops(comptime Backend: type) type {
             }
             if (connection.read_shutdown) connection.inbox.clearRetainingCapacity();
             backend.wakeConnection(handle, std.math.maxInt(usize));
+            if (connection.unix) backend.wakeBatchWaiters(@intCast(handle));
             if (connection.peer) |peer| {
                 peer.backend.wakeConnection(peer.handle, std.math.maxInt(usize));
+                if (connection.unix) peer.backend.wakeBatchWaiters(@intCast(peer.handle));
             }
+        }
+
+        /// Whether an in-memory connection's peer will send nothing more.
+        pub fn peerFinished(connection: *const Backend.ConnectionState) bool {
+            const peer_ref = connection.peer orelse return true;
+            const peer = peer_ref.backend.connection(peer_ref.handle) orelse return true;
+            return peer.closed or peer.write_shutdown;
+        }
+
+        /// Binds and listens on a Unix-domain stream socket. A pathname
+        /// creates a socket file through the host's storage domain, so the
+        /// file follows the disk's durability and crash model and stays
+        /// after the listener closes, as a host's does, until it is
+        /// unlinked. A name with a leading NUL binds in the host's abstract
+        /// namespace, which keeps no file.
+        pub fn simNetListenUnix(
+            userdata: ?*anyopaque,
+            address: *const Io.net.UnixAddress,
+            options: Io.net.UnixAddress.ListenOptions,
+        ) Io.net.UnixAddress.ListenError!SocketHandle {
+            const backend = backendFromUserdata(userdata);
+            try takeCancel(backend);
+            if (!backend.processIsAlive()) return error.NetworkDown;
+            if (address.path.len == 0) {
+                // An empty address asks Linux to autobind an abstract name.
+                backend.unmodeled("net_listen_unix_autobind");
+                return error.AddressUnavailable;
+            }
+            const binding: Backend.UnixBinding = if (address.path[0] == 0) b: {
+                const name = address.path[1..];
+                if (backend.findUnixListener(.{ .abstract = @constCast(name) }) != null) return error.AddressInUse;
+                break :b .{ .abstract = backend.allocator.dupe(u8, name) catch return error.SystemResources };
+            } else .{ .path = try file_ops.bindSocketPath(backend, address.path) };
+            errdefer switch (binding) {
+                .abstract => |name| backend.allocator.free(name),
+                .path => {},
+            };
+            // Binding can suspend on disk latency; a process killed meanwhile
+            // gets no listener.
+            if (!backend.processIsAlive()) return error.NetworkDown;
+
+            const listener = backend.allocator.create(Backend.ListenerState) catch return error.SystemResources;
+            errdefer backend.allocator.destroy(listener);
+            listener.* = .{
+                .address = unix_placeholder_address,
+                .unix = binding,
+                .backlog = options.kernel_backlog,
+            };
+            return backend.createHandle(.{ .listener = listener }) catch return error.SystemResources;
+        }
+
+        /// Connects to a Unix-domain listener on this host. A missing path
+        /// is `FileNotFound`; a path whose file has no listener bound to it,
+        /// a stale socket file included, is `ConnectionRefused`. A full
+        /// backlog also refuses, as BSD and macOS do; Linux would block.
+        pub fn simNetConnectUnix(
+            userdata: ?*anyopaque,
+            address: *const Io.net.UnixAddress,
+        ) Io.net.UnixAddress.ConnectError!SocketHandle {
+            const backend = backendFromUserdata(userdata);
+            try takeCancel(backend);
+            if (!backend.processIsAlive()) return error.NetworkDown;
+            if (address.path.len == 0) {
+                backend.unmodeled("net_connect_unix_autobind");
+                return error.FileNotFound;
+            }
+            const target: Backend.UnixBinding = if (address.path[0] == 0)
+                .{ .abstract = @constCast(address.path[1..]) }
+            else
+                .{ .path = try file_ops.socketPathTarget(backend, address.path) };
+            if (!backend.processIsAlive()) return error.NetworkDown;
+            const listener_ref = backend.findUnixListener(target) orelse return error.ConnectionRefused;
+            const listener_handle = listener_ref.handle;
+            const listener = listener_ref.state;
+            if (listener.pending.items.len >= listener.backlog) return error.ConnectionRefused;
+
+            const client = backend.allocator.create(Backend.ConnectionState) catch return error.SystemResources;
+            errdefer backend.allocator.destroy(client);
+            client.* = .{ .address = unix_placeholder_address, .unix = true };
+            errdefer client.inbox.deinit(backend.allocator);
+
+            const server = backend.allocator.create(Backend.ConnectionState) catch return error.SystemResources;
+            errdefer backend.allocator.destroy(server);
+            server.* = .{ .address = unix_placeholder_address, .unix = true };
+            errdefer server.inbox.deinit(backend.allocator);
+
+            const client_handle = backend.createHandle(.{ .connection = client }) catch return error.SystemResources;
+            errdefer _ = backend.resources.handles.pop();
+            const server_handle = backend.createHandle(.{ .connection = server }) catch return error.SystemResources;
+            errdefer _ = backend.resources.handles.pop();
+
+            client.peer = .{ .backend = backend, .handle = server_handle };
+            server.peer = .{ .backend = backend, .handle = client_handle };
+
+            listener.pending.append(backend.allocator, server_handle) catch return error.SystemResources;
+            // As in `simNetConnectIp`: unpublish on a failed record.
+            errdefer _ = listener.pending.pop();
+            backend.world.recordFields("io.net.connect_unix", &.{
+                traceField("handle", .{ .uint = @intCast(client_handle) }),
+                if (address.path[0] == 0)
+                    traceField("abstract", .{ .text = address.path[1..] })
+                else
+                    traceField("path", .{ .text = address.path }),
+            }) catch return error.SystemResources;
+            backend.wakeListener(listener_handle, 1);
+            return client_handle;
         }
     };
 }

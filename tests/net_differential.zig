@@ -187,3 +187,102 @@ test "tcp_v1 no-fault loopback exchange matches the host backend, source address
 test "tcp_v1 wildcard loopback exchange matches the host backend, source address included" {
     try expectSameOutcome(try hostWildcardOutcome(), try simulatedTcpOutcome(true));
 }
+
+/// Observations of one Unix-socket scenario: each step's result as text, so
+/// the host and the simulator are compared step by step.
+const UnixLog = struct {
+    entries: [24][]const u8 = undefined,
+    data: [24][8]u8 = undefined,
+    len: usize = 0,
+
+    fn add(log: *UnixLog, entry: []const u8) void {
+        log.entries[log.len] = entry;
+        log.len += 1;
+    }
+
+    fn addResult(log: *UnixLog, result: anytype) void {
+        if (result) |_| log.add("ok") else |err| log.add(@errorName(err));
+    }
+
+    fn addBytes(log: *UnixLog, bytes: []const u8) void {
+        const slot = &log.data[log.len];
+        @memcpy(slot[0..bytes.len], bytes);
+        log.add(slot[0..bytes.len]);
+    }
+};
+
+/// The portable part of Unix-socket behavior: refusals, the socket file, a
+/// round trip, a closed peer, and the stale file. `prefix` is the directory
+/// that `dir` names, as a path from the process's working directory.
+fn unixScenario(io: Io, dir: Io.Dir, prefix: []const u8, log: *UnixLog) !void {
+    var path_buffer: [128]u8 = undefined;
+    const socket_path = try std.fmt.bufPrint(&path_buffer, "{s}/d.sock", .{prefix});
+    const address = try Io.net.UnixAddress.init(socket_path);
+
+    log.addResult(address.connect(io));
+    var under_file_buffer: [128]u8 = undefined;
+    const plain = try dir.createFile(io, "plain", .{});
+    plain.close(io);
+    const under_file = try Io.net.UnixAddress.init(try std.fmt.bufPrint(&under_file_buffer, "{s}/plain/x.sock", .{prefix}));
+    log.addResult(under_file.listen(io, .{}));
+    var missing_parent_buffer: [128]u8 = undefined;
+    const missing_parent = try Io.net.UnixAddress.init(try std.fmt.bufPrint(&missing_parent_buffer, "{s}/absent/x.sock", .{prefix}));
+    log.addResult(missing_parent.listen(io, .{}));
+
+    var server = try address.listen(io, .{});
+    log.add(@tagName((try dir.statFile(io, "d.sock", .{})).kind));
+    const client = try address.connect(io);
+    const accepted = try server.accept(io);
+    log.add(if (accepted.socket.address.eql(&.{ .ip4 = .loopback(0) })) "placeholder" else "address");
+
+    var buffer: [8]u8 = undefined;
+    var read_buffers: [1][]u8 = .{&buffer};
+    _ = try netWrite(io, client.socket.handle, "", &.{"ping"}, 1);
+    log.addBytes(buffer[0..try netRead(io, accepted.socket.handle, &read_buffers)]);
+    _ = try netWrite(io, accepted.socket.handle, "", &.{"bye"}, 1);
+    accepted.close(io);
+    log.addBytes(buffer[0..try netRead(io, client.socket.handle, &read_buffers)]);
+    log.addBytes(buffer[0..try netRead(io, client.socket.handle, &read_buffers)]);
+    log.addResult(netWrite(io, client.socket.handle, "", &.{"x"}, 1));
+    client.close(io);
+    server.deinit(io);
+
+    log.addResult(address.connect(io));
+    log.addResult(address.listen(io, .{}));
+    try dir.deleteFile(io, "d.sock");
+    log.addResult(address.connect(io));
+}
+
+test "unix stream scenario matches the host backend" {
+    if (!Io.net.has_unix_sockets) return error.SkipZigTest;
+
+    var host_log: UnixLog = .{};
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var prefix_buffer: [64]u8 = undefined;
+        const prefix = try std.fmt.bufPrint(&prefix_buffer, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+        try unixScenario(std.testing.io, tmp.dir, prefix, &host_log);
+    }
+
+    var world = try mar.World.init(std.testing.allocator, .{ .seed = 0xD1FE, .tick_ns = 10 });
+    defer world.deinit();
+    const sim = try world.simulate(.{});
+    const io = sim.env.io();
+    try Io.Dir.cwd().createDirPath(io, "scenario");
+    const dir = try Io.Dir.cwd().openDir(io, "scenario", .{});
+    defer dir.close(io);
+    var sim_log: UnixLog = .{};
+    try unixScenario(io, dir, "scenario", &sim_log);
+
+    const expected = [_][]const u8{
+        "FileNotFound", "NotDir", "FileNotFound", // no file, a file as parent, no parent
+        "unix_domain_socket", "placeholder", // the bound file and the accepted address
+        "ping", "bye", "", "SocketUnconnected", // a round trip, then a closed peer (EPIPE)
+        "ConnectionRefused", "AddressInUse", "FileNotFound", // the stale file, then unlinked
+    };
+    for ([_]*const UnixLog{ &host_log, &sim_log }) |log| {
+        try std.testing.expectEqual(expected.len, log.len);
+        for (expected, log.entries[0..log.len]) |want, got| try std.testing.expectEqualStrings(want, got);
+    }
+}

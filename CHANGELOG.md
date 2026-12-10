@@ -48,6 +48,16 @@ domain, shared only on request.
   fails the run instead of dropping the event. See
   [Child Processes](docs/api.md#child-processes).
 
+- **Unix stream sockets.** `UnixAddress.listen` and `connect` are modeled
+  instead of rejected. A pathname bind creates a socket file through the
+  host's storage domain, so the file follows the disk's crash model and stays
+  stale after its listener closes until it is unlinked; abstract names bind
+  per host. Connects reach only the host's own listeners, and a closed peer
+  fails writes at once with `SocketUnconnected`. A Batch read on a Unix
+  stream waits for readiness. A full backlog refuses rather than blocks, and
+  writes never block. Experimental; see [Unix-Domain
+  Streams](docs/std-io-net-conformance.md#unix-domain-streams). A differential
+  test checks the portable behavior against a real socket.
 - **One owner for every simulated resource.** Internal. Each process keeps
   one table of what it owns (handles, directory handles, futures, closures,
   groups, futex keys, operation scratch, batch waits, children), and every

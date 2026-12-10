@@ -5528,12 +5528,9 @@ test "io: unsupported file and socket operations fail with honest errors" {
     try std.testing.expectError(error.OperationUnsupported, cwd.hardLink("plain", cwd, "hard", io, .{}));
     try std.testing.expectError(error.OperationUnsupported, file.hardLink(io, cwd, "hard", .{}));
 
-    // Only TCP streams are modeled.
+    // Only stream sockets are modeled.
     const udp = Io.net.IpAddress.parseIp4("127.0.0.1", 4800) catch unreachable;
     try std.testing.expectError(error.ProtocolUnsupportedBySystem, udp.bind(io, .{ .mode = .dgram }));
-    const unix = try Io.net.UnixAddress.init("socket");
-    try std.testing.expectError(error.AddressFamilyUnsupported, unix.listen(io, .{}));
-    try std.testing.expectError(error.AddressFamilyUnsupported, unix.connect(io));
 }
 
 test "io: realPath returns the absolute path of files and directories under the logical root" {

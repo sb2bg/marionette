@@ -260,9 +260,11 @@ under the same delivery contract once a pinned workload needs UDP.
 
 ## Limits
 
-The model does not provide UDP, Unix sockets, real DNS, congestion control,
+The model does not provide UDP, real DNS, congestion control,
 Nagle's algorithm, keepalive, urgent data, or socket options beyond those
 listed in [`std.Io.net` Conformance](std-io-net-conformance.md). Every host
 shares one clock; each host has its own storage domain unless sharing is
-requested. See [the client/server example](std-io-net-example.md)
-for usage.
+requested. Unix stream sockets connect only within a host and never cross the
+fabric; see [Unix-Domain
+Streams](std-io-net-conformance.md#unix-domain-streams). See [the
+client/server example](std-io-net-example.md) for usage.

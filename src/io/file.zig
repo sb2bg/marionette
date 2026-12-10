@@ -53,7 +53,7 @@ pub fn Ops(comptime Backend: type) type {
             };
         }
 
-        fn cachedFileInodeForDirEntry(backend: *Backend, base: []const u8, name: []const u8) ?Io.File.INode {
+        fn cachedFileMetaForDirEntry(backend: *Backend, base: []const u8, name: []const u8) ?*Backend.FileMeta {
             for (backend.fileStore().files.items) |file_meta| {
                 if (file_meta.deleted) continue;
                 const child_name = if (std.mem.eql(u8, base, ".")) b: {
@@ -66,7 +66,7 @@ pub fn Ops(comptime Backend: type) type {
                     if (std.mem.indexOfScalar(u8, relative, '/') != null) continue;
                     break :b relative;
                 };
-                if (std.mem.eql(u8, child_name, name)) return file_meta.inode;
+                if (std.mem.eql(u8, child_name, name)) return file_meta;
             }
             return null;
         }
@@ -233,6 +233,7 @@ pub fn Ops(comptime Backend: type) type {
             };
             const file_index = if (existing_index) |index| {
                 if (options.exclusive) return error.PathAlreadyExists;
+                if (backend.fileStore().files.items[index].socket) return error.NoDevice;
                 backend.releaseFileMutationPaths(path, null);
                 path_reserved = false;
                 const file = backend.openFileHandle(
@@ -328,6 +329,7 @@ pub fn Ops(comptime Backend: type) type {
             const file_index = (findOrDiscoverFileMeta(backend, path) catch |err| {
                 return backend.faultEffect("open", err, errors.mapDiskOpenError(err));
             }) orelse return error.FileNotFound;
+            if (backend.fileStore().files.items[file_index].socket) return error.NoDevice;
             backend.releaseFilePathLease(path);
             path_leased = false;
             const file = backend.openFileHandle(
@@ -479,16 +481,14 @@ pub fn Ops(comptime Backend: type) type {
                     break;
                 }
                 @memcpy(reader.buffer[name_offset..][0..name.len], name);
+                const cached = if (candidate.kind == .file) cachedFileMetaForDirEntry(backend, base, name) else null;
                 entries[output_count] = .{
                     .name = reader.buffer[name_offset..][0..name.len],
                     .kind = switch (candidate.kind) {
-                        .file => .file,
+                        .file => if (cached) |meta| (if (meta.socket) .unix_domain_socket else .file) else .file,
                         .directory => .directory,
                     },
-                    .inode = if (candidate.kind == .file)
-                        cachedFileInodeForDirEntry(backend, base, name) orelse candidate.inode
-                    else
-                        candidate.inode,
+                    .inode = if (cached) |meta| meta.inode else candidate.inode,
                 };
                 name_offset += name.len;
                 output_count += 1;
@@ -732,7 +732,7 @@ pub fn Ops(comptime Backend: type) type {
                 .nlink = 1,
                 .size = meta.len,
                 .permissions = permissionsOf(meta.mode, .default_file),
-                .kind = .file,
+                .kind = if (meta.socket) .unix_domain_socket else .file,
                 .atime = meta.atime,
                 .mtime = meta.mtime,
                 .ctime = .zero,
@@ -1367,6 +1367,80 @@ pub fn Ops(comptime Backend: type) type {
             meta.inode = stat_result.inode;
             backend.refreshFileMeta(meta);
             return index;
+        }
+
+        /// Create the file that a bound Unix socket's path names, as `bind`
+        /// does, and return its file index. Any existing entry at the path,
+        /// a stale socket included, is `AddressInUse`.
+        pub fn bindSocketPath(backend: *Backend, sub_path: []const u8) Io.net.UnixAddress.ListenError!usize {
+            const path = resolvePath(backend, Io.Dir.cwd(), sub_path, .file) catch |err| return switch (err) {
+                error.SystemResources => error.SystemResources,
+                error.AccessDenied => error.AccessDenied,
+                error.FileNotFound => error.FileNotFound,
+            };
+            defer backend.freeOpScratch(path);
+            backend.reserveFileMutationPaths(path, null) catch |err| return switch (err) {
+                error.Canceled => error.Canceled,
+                else => error.SystemResources,
+            };
+            defer backend.releaseFileMutationPaths(path, null);
+            if (backend.directoryExists(path) catch |err| return mapSocketPathError(err)) return error.AddressInUse;
+            try requireSocketParent(backend, path);
+            if (findOrDiscoverFileMeta(backend, path) catch |err| return mapSocketPathError(err)) |_| {
+                return error.AddressInUse;
+            }
+            backend.disk.write(.{ .path = path, .offset = 0, .bytes = &.{} }) catch |err| {
+                return backend.faultEffect("bind", err, mapSocketPathError(err));
+            };
+            const index = backend.createFileMeta(path) catch return error.SystemResources;
+            const stat_result = backend.disk.stat(.{ .path = path }) catch |err| {
+                backend.discardFileMeta(index);
+                return backend.faultEffect("bind", err, mapSocketPathError(err));
+            };
+            const meta = backend.fileStore().files.items[index];
+            meta.len = stat_result.size;
+            meta.inode = stat_result.inode;
+            meta.socket = true;
+            return index;
+        }
+
+        /// The file index that a Unix socket path names, for `connect`. A
+        /// directory names no socket, so connecting to it is refused.
+        pub fn socketPathTarget(backend: *Backend, sub_path: []const u8) Io.net.UnixAddress.ConnectError!usize {
+            const path = resolvePath(backend, Io.Dir.cwd(), sub_path, .directory) catch |err| return switch (err) {
+                error.SystemResources => error.SystemResources,
+                error.AccessDenied => error.AccessDenied,
+                error.FileNotFound => error.FileNotFound,
+            };
+            defer backend.freeOpScratch(path);
+            backend.acquireFilePathLease(path) catch |err| return switch (err) {
+                error.Canceled => error.Canceled,
+                else => error.SystemResources,
+            };
+            defer backend.releaseFilePathLease(path);
+            if (backend.directoryExists(path) catch |err| return mapSocketPathError(err)) return error.ConnectionRefused;
+            try requireSocketParent(backend, path);
+            return (findOrDiscoverFileMeta(backend, path) catch |err| return mapSocketPathError(err)) orelse
+                error.FileNotFound;
+        }
+
+        /// A missing parent is `FileNotFound`; a file in its place is `NotDir`.
+        fn requireSocketParent(backend: *Backend, path: []const u8) error{ FileNotFound, NotDir, Canceled, SystemResources, Unexpected }!void {
+            const parent = std.fs.path.dirname(path) orelse return;
+            if (std.mem.eql(u8, parent, ".")) return;
+            if (backend.directoryExists(parent) catch |err| return mapSocketPathError(err)) return;
+            const file = findOrDiscoverFileMeta(backend, parent) catch |err| return mapSocketPathError(err);
+            return if (file != null) error.NotDir else error.FileNotFound;
+        }
+
+        fn mapSocketPathError(err: disk_module.DiskError) error{ FileNotFound, NotDir, Canceled, SystemResources, Unexpected } {
+            return switch (err) {
+                error.OutOfMemory => error.SystemResources,
+                error.Canceled => error.Canceled,
+                error.FileNotFound => error.FileNotFound,
+                error.NotDir => error.NotDir,
+                else => error.Unexpected,
+            };
         }
 
         fn requireParentDirectory(backend: *Backend, path: []const u8) Io.File.OpenError!void {
