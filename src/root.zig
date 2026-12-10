@@ -17,6 +17,7 @@ const fiber_module = @import("fiber.zig");
 const io_module = @import("io/root.zig");
 const network_module = @import("network/root.zig");
 const profile_module = @import("profile.zig");
+const testing_module = @import("testing.zig");
 const run_module = @import("run.zig");
 const seed_module = @import("seed.zig");
 const trace_summary_module = @import("trace_summary.zig");
@@ -360,6 +361,7 @@ test "public roots hide internal wiring" {
 test {
     _ = @import("disk/root.zig");
     _ = @import("decision.zig");
+    _ = @import("testing.zig");
     _ = @import("record_format.zig");
     _ = @import("diagnosis.zig");
     _ = @import("env.zig");
@@ -541,6 +543,11 @@ pub const crash = struct {
     pub const point_attribute = @import("run.zig").crash_point_attribute;
 };
 
+/// Seed loops for plain `test` blocks that drive `std.Io` directly.
+pub const testing = struct {
+    pub const Seeds = testing_module.Seeds;
+};
+
 /// Logical processes: the one control surface and managed ownership.
 pub const process = struct {
     pub const Control = env_module.ProcessControl;
@@ -577,7 +584,7 @@ pub const seed = struct {
 };
 
 test "namespaces resolve every grouped declaration" {
-    inline for (.{ disk, net, replay, decision, trace, campaign, crash, process, alloc, seed }) |namespace| {
+    inline for (.{ disk, net, replay, decision, trace, campaign, crash, process, alloc, seed, testing }) |namespace| {
         inline for (comptime std.meta.declarations(namespace)) |name| {
             _ = @field(namespace, name);
         }

@@ -284,7 +284,7 @@ need it. Do not store harness authority in production application state.
 
 Root exports are grouped as `mar.disk`, `mar.net`, `mar.replay`,
 `mar.decision`, `mar.trace`, `mar.campaign`, `mar.crash`, `mar.process`,
-`mar.alloc`, and `mar.seed`, plus `mar.Harness`, `mar.cli`, and `mar.repro`.
+`mar.alloc`, `mar.seed`, and `mar.testing`, plus `mar.Harness`, `mar.cli`, and `mar.repro`.
 The flat names remain as aliases until the first stabilization candidate.
 
 ## Profiles And Metadata
@@ -311,6 +311,58 @@ differing event from trace bytes; `RunFailure.writeDiagnosis` combines them.
 run metadata, network, and fault counts. Call `Summary.deinit`.
 `faultCoverage(trace)` returns a `FaultCoverage` without allocating; see
 [Fault Coverage](run.md#fault-coverage).
+
+## Seed Loops
+
+`mar.testing.Seeds` runs a plain `test` block over many seeds when a test
+drives `std.Io` itself instead of going through `mar.Harness`:
+
+```zig
+var cases = mar.testing.Seeds.init(.{
+    .allocator = std.testing.allocator,
+    .first_seed = 0,
+    .count = 32,
+    .world = .{ .tick_ns = std.time.ns_per_ms },
+    .simulate = .{ .network = .{ .nodes = 3 } },
+});
+defer cases.deinit();
+
+while (try cases.next()) |sim| {
+    const io = try sim.io(0);
+    // Test application behavior.
+}
+```
+
+Case `k` uses seed `first_seed + k` and gets a fresh `World` and simulation,
+which `next` frees before building the following case. Each case exposes
+`seed`, `world`, `sim`, `io(node)`, and `control()`, and is valid until the
+next call to `next` or `deinit`. When the loop body fails, `deinit` prints
+the seed it stopped at; `.rerun = seed` runs only that seed, and `.shard`
+splits the cases across workers as `FuzzOptions.shard` does. Seed loops give
+no capsule, replay, or reduction; move a test to `mar.Harness` when it needs
+them.
+
+## Choosing An Allocator
+
+The allocator passed to `World.init`, `Seeds`, or a harness owns everything
+one run builds: the trace, the decision tape, disk contents, handle tables,
+and whatever application code allocates through `Env.allocator()`. All of it
+is freed when the world deinitializes.
+
+- `std.testing.allocator` is the default for tests. It reports leaks from
+  Marionette and from application code that uses `Env.allocator()`, which is
+  worth the slower allocations in ordinary test runs.
+- `std.heap.smp_allocator` suits long seed sweeps and campaigns, where many
+  short runs allocate and free the same shapes and leak checks already ran in
+  the ordinary suite.
+- An arena per run trades memory for speed: it frees nothing until the run
+  ends, so peak memory follows every byte the run ever allocated, including
+  each outgrown trace buffer and every short-lived message, rather than what
+  is live at once. It suits short cases only.
+- Allocation faults (`SimulateOptions.allocation`) apply only to
+  `Env.allocator()`, the application's allocator. The trace, tape, and
+  `control.harnessAllocator()` are never faulted, so an injected OOM cannot
+  damage the evidence of the run it fails.
 
 ## Seeds And Schedules
 

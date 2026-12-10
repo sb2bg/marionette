@@ -20,6 +20,60 @@ One item from the 0.11 plan lives outside this repository. The pinned Raft
 validation is downstream in raftz, so its independent power-loss scenarios run
 there. The replicated-service example covers the same path here.
 
+Work for the stabilization candidates, in order:
+
+- **Remove `legacy_v0` and `shared_v0`.** Deprecated since 0.9, and the
+  ledger requires deprecated surfaces gone or frozen before the first
+  candidate. Port the remaining characterization and regression tests to
+  `tcp_v1` first; most references are in `src/io/tests.zig` and
+  `src/network/tests.zig`. Capsules recorded before 0.9 then fail to load
+  instead of replaying under the legacy model. Removing the pull-based legacy
+  streams also drops a special case from `Batch` readiness and process kill.
+- **Unify resource ownership.** Internal, with no public API change. Each
+  backend keeps about a dozen separate registries (handles, directory
+  handles, futures, closures, group states, futex keys, op scratch, connect
+  probes, batch waiters, children), and process kill, deinit, and leak checks
+  tear each down by hand. Every new resource kind touches all of them, and
+  ad hoc keys let ownership leak across boundaries: a file deletion once
+  closed handles in another storage domain. Replace them with one owner-keyed
+  table whose entries carry their own exit, crash, wake, and leak behavior,
+  with owners for a process incarnation and for a storage domain. Teardown
+  order is trace-visible, so the change must keep every trace and fixture
+  byte-identical, or bump the affected semantic version. This is the
+  ownership layer of the target architecture below.
+- **`mar.testing.Seeds`.** Added as Experimental in 0.11. Mark it a candidate
+  once Jig has moved to it, which counts toward the independent-usability
+  gate.
+- **Native Unix stream sockets.** Additive and Experimental, with Jig as a
+  pinned external validation. A real project now needs them, which meets
+  "Breadth Is SUT-Driven". Today these calls are rejected as unmodeled, so no
+  existing artifact replays them and adding them costs no compatibility. Not
+  a 1.0 blocker. They belong in the local IPC subsystem next to the pipes
+  that carry child process stdio.
+- **Allocator guidance.** Documented in 0.11 ([Choosing An
+  Allocator](docs/api.md#choosing-an-allocator)). The measurements behind it
+  belong to the support-and-performance gate below, with Jig as a real-world
+  scaling workload.
+
+### Target Architecture
+
+Internally, the simulated `std.Io` should settle into three layers under the
+unchanged `std.Io` dispatch:
+
+1. Resource subsystems: filesystem, TCP/IP, local IPC (pipes, then Unix
+   sockets), processes, synchronization, and allocation.
+2. One resource ownership and lifecycle layer that every subsystem registers
+   its resource kinds with.
+3. The deterministic core: scheduler, time, decisions, and tracing.
+
+The subsystems already exist as `Ops(Backend)` files (`file.zig`, `net.zig`,
+`net_tcp.zig`, `pipe.zig`, `child.zig`, `futex.zig`). The core is already
+separate. The missing piece is the middle layer, so this lands through the
+ownership work above, one resource kind at a time, never as a rewrite. The
+subsystems stay coupled where real systems couple them: they share one handle
+space, `Batch` waits across them, and a process owns resources in all of
+them.
+
 ## Stabilization And 1.0 Acceptance
 
 1.0 commits to the documented deterministic `std.Io` subset and testing
@@ -53,8 +107,9 @@ workflow. The release-candidate phase must close these evidence gates first.
 - **Support and performance:** publish the exact OS/architecture/Zig/optimization
   matrix, enforce it in CI, and test clean package installation. Publish measured
   scaling across node, connection, task, and event counts, tracking peak memory,
-  trace/tape bytes, throughput, and reduction cost. Establish regression budgets
-  from those workloads and declare evidence-size limits and overflow behavior.
+  trace/tape bytes, throughput, and reduction cost. Include Jig as a real-world
+  scaling workload, and use the results to back the allocator guidance.
+  Establish regression budgets from those workloads and declare evidence-size limits and overflow behavior.
   Bounded or streamed capture must preserve original failure evidence, including
   nondeterminism mismatches that may not regenerate on demand.
 
@@ -77,8 +132,6 @@ workload evidence. They are not prerequisites for a narrow, dependable 1.0.
   than relying on regeneration after a nondeterminism failure.
 - Build a network nemesis, per-seed swarm fault profiles, and targeted packet
   rules on 0.9's fault handles.
-- Remove the deprecated `legacy_v0` network semantics once its
-  characterization and regression tests are ported to `tcp_v1`.
 - Model TCP keepalive, congestion control, and Nagle's algorithm in a later
   `tcp_v2` once a pinned workload depends on them.
 - Add datagrams, and rebuild `Endpoint(Message)` on them under a declared
@@ -107,7 +160,8 @@ needs UDP.
 ### Breadth Is SUT-Driven
 
 UDP, Unix sockets, richer DNS, new storage profiles, extension hooks, and wider
-protocol surfaces require evidence from a pinned SUT or concrete adopter.
+protocol surfaces require evidence from a pinned SUT or concrete adopter. Unix
+stream sockets now have one in Jig.
 Graphical debugging, DPOR, and scheduler rewrites wait for mature artifacts or
 measurement.
 

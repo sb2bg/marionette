@@ -31,6 +31,14 @@ domain, shared only on request.
   longer closes an unrelated open file on another host whose file happened to
   share its slot in its own domain, and `SimProfile.apply` sets the profile's
   disk faults on every storage domain instead of only host 0's.
+- **Seed loops for plain tests.** `mar.testing.Seeds` gives each of `count`
+  consecutive seeds a fresh world and simulation, for tests that drive
+  `std.Io` without `mar.Harness`. It supports `.shard` and `.rerun`, and
+  prints the seed a failing loop stopped at. Experimental; see
+  [Seed Loops](docs/api.md#seed-loops).
+- **Allocator guidance.** [Choosing An
+  Allocator](docs/api.md#choosing-an-allocator) covers which allocator to use
+  for tests, sweeps, and arenas, and which allocations can be faulted.
 - **Simulated child processes.** `std.process.spawn`, `Child.wait`, and
   `Child.kill` run Zig functions registered with `Sim.installPrograms` as
   child processes, with simulated pipes for stdio. `Sim.signal` signals a
