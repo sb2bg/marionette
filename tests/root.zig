@@ -74,3 +74,7 @@ test {
 test {
     if (@import("marionette").process.supported) _ = @import("processes.zig");
 }
+
+test {
+    _ = @import("fuzz_input.zig");
+}

@@ -608,6 +608,11 @@ fn appHasDeinit(comptime App: type) bool {
     };
 }
 
+/// Supplies the decisions of the next run's first execution, which records
+/// them; its second execution replays that tape. `Harness.runFuzzInput` sets
+/// it for one run. Thread-local, so runs on other threads are unaffected.
+pub threadlocal var first_execution_source: ?World.DecisionSource = null;
+
 fn runTwiceWithSimCase(
     allocator: std.mem.Allocator,
     options: RunOptions,
@@ -812,6 +817,11 @@ fn runOnceWithSimCase(
 ) RunError!RunOnceResult {
     var world_options = options.worldOptions();
     world_options.decisions = decision_mode;
+    if (decision_mode == .record) {
+        // Only the first execution draws from the source.
+        world_options.decision_source = first_execution_source;
+        first_execution_source = null;
+    }
     var world = try World.init(allocator, world_options);
     defer world.deinit();
     if (observer) |execution_observer| world.attachExecutionObserver(execution_observer);

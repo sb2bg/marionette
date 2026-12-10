@@ -157,6 +157,8 @@ pub const World = struct {
     random: seed_module.RandomState,
     /// Globally ordered semantic decisions recorded or consumed by this world.
     decisions: decision_module.Engine,
+    /// `Options.decision_source`.
+    decision_source: ?DecisionSource = null,
     /// Byte trace compared by determinism tests.
     trace_log: std.ArrayList(u8),
     /// Next event index to write into the trace.
@@ -220,6 +222,33 @@ pub const World = struct {
         tick_ns: clock_module.Duration = clock_module.default_tick_ns,
         /// Record a new decision tape or replay an existing borrowed tape.
         decisions: decision_module.Mode = .record,
+        /// While recording, supplies each choice in place of the seeded
+        /// random stream, such as from `std.testing.fuzz` input. The tape
+        /// records the supplied values, so the run replays without it.
+        decision_source: ?DecisionSource = null,
+    };
+
+    /// Supplies simulator choices: scheduling, faults, and application
+    /// random draws. Values outside a choice's alternatives wrap into them.
+    pub const DecisionSource = struct {
+        ptr: *anyopaque,
+        vtable: *const VTable,
+
+        pub const VTable = struct {
+            /// A value for a scalar choice at `site_id`.
+            scalar: *const fn (ptr: *anyopaque, site_id: []const u8, alternatives: decision_module.Alternatives) u64,
+            /// Fills `buffer` for a byte choice at `site_id`.
+            bytes: *const fn (ptr: *anyopaque, site_id: []const u8, buffer: []u8) void,
+        };
+
+        fn scalar(self: DecisionSource, site_id: []const u8, alternatives: decision_module.Alternatives) u64 {
+            const value = self.vtable.scalar(self.ptr, site_id, alternatives);
+            return switch (alternatives) {
+                .any_u64, .bytes => value,
+                .boolean => value & 1,
+                .unsigned_less_than => |bounded| value % bounded.less_than,
+            };
+        }
     };
 
     pub const InitError = std.mem.Allocator.Error || seed_module.SeedScheduleError;
@@ -239,6 +268,7 @@ pub const World = struct {
             }),
             .random = random,
             .decisions = .init(allocator, options.decisions),
+            .decision_source = options.decision_source,
             .trace_log = .empty,
             .event_index = 0,
             .simulation_created = false,
@@ -840,7 +870,10 @@ pub const World = struct {
         const checkpoint = self.transactionCheckpoint();
         errdefer self.rollbackTransaction(checkpoint);
         try self.prepareRandomDraw();
-        self.random.random().bytes(buffer);
+        if (self.recordingSource()) |source|
+            source.vtable.bytes(source.ptr, "io.random", buffer)
+        else
+            self.random.random().bytes(buffer);
         const request = try self.decisions.request("io.random", self.now(), self.precedingEventIndex(), .{ .bytes = buffer.len });
         try self.decisions.chooseBytes(request, buffer);
         const digest = std.hash.Wyhash.hash(0, buffer);
@@ -892,7 +925,7 @@ pub const World = struct {
         const checkpoint = self.transactionCheckpoint();
         errdefer self.rollbackTransaction(checkpoint);
         try self.prepareRandomDraw();
-        const generated: u64 = switch (alternatives) {
+        const generated: u64 = if (self.recordingSource()) |source| source.scalar(site_id, alternatives) else switch (alternatives) {
             .any_u64 => self.random.random().int(u64),
             .boolean => @intFromBool(self.random.random().boolean()),
             .unsigned_less_than => |bounded| @intCast(self.random.random().intRangeLessThan(T, 0, @intCast(bounded.less_than))),
@@ -908,6 +941,12 @@ pub const World = struct {
         }
         self.random.finishDraw();
         return selected;
+    }
+
+    /// The decision source, while this world records a new tape.
+    fn recordingSource(self: *const World) ?DecisionSource {
+        if (self.decisions.mode != .record) return null;
+        return self.decision_source;
     }
 
     /// A reducible harness action is enabled during exploration and controlled

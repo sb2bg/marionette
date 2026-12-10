@@ -13,6 +13,15 @@
   reading. A zero buffer is `InvalidUnixStreamBuffer`. Replay rejects network
   capsules recorded under version 5.
 
+- **Fuzzer input drives simulator decisions.** `H.runFuzzInput`,
+  `H.runFuzzInputWithArtifacts`, and `H.expectFuzzInputPass` run a case
+  whose decisions come from `std.testing.fuzz` input: scheduling, wakeups,
+  faults, and random draws, each keyed by its site id so coverage-guided
+  fuzzing can steer them. The run records them on its decision tape, so a
+  failure becomes a capsule that replays and reduces without the fuzzer.
+  `mar.testing.fuzzDecisions` and `World.Options.decision_source` expose the
+  source for hand-built worlds.
+
 - **Files passed to child processes.** `.file` stdio and `inherit_files` and
   `inherit_dirs` work. A child shares its node's handle numbers, as after
   `fork`, so a passed file keeps its handle and its position, and

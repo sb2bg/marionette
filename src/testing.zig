@@ -1,4 +1,5 @@
-//! Lightweight seed loops for plain `test` blocks.
+//! Lightweight seed loops for plain `test` blocks, and fuzz input as a
+//! decision source.
 //!
 //! `Seeds` gives each seed a fresh world and simulation, for tests that drive
 //! `std.Io` directly instead of through `mar.Harness`:
@@ -164,4 +165,36 @@ test "Seeds: a shard runs its share of the cases and a rerun runs one seed" {
     defer rerun.deinit();
     try std.testing.expectEqual(@as(u64, 99), (try rerun.next()).?.seed);
     try std.testing.expectEqual(null, try rerun.next());
+}
+
+/// A decision source that draws every simulator choice from `std.testing.fuzz`
+/// input, so coverage-guided fuzzing steers scheduling, faults, and random
+/// draws. Each choice site hashes its id, so the fuzzer tells sites apart.
+/// `Harness.runFuzzInput` uses it; the smith must outlive the run.
+pub fn fuzzDecisions(smith: *std.testing.Smith) World.DecisionSource {
+    return .{ .ptr = smith, .vtable = &smith_vtable };
+}
+
+const smith_vtable: World.DecisionSource.VTable = .{
+    .scalar = smithScalar,
+    .bytes = smithBytes,
+};
+
+fn siteHash(site_id: []const u8) u32 {
+    return @truncate(std.hash.Wyhash.hash(0x6d61_7269_6f6e, site_id));
+}
+
+fn smithScalar(ptr: *anyopaque, site_id: []const u8, alternatives: @import("decision.zig").Alternatives) u64 {
+    const smith: *std.testing.Smith = @ptrCast(@alignCast(ptr));
+    const hash = siteHash(site_id);
+    return switch (alternatives) {
+        .any_u64, .bytes => smith.valueWithHash(u64, hash),
+        .boolean => @intFromBool(smith.valueWithHash(bool, hash)),
+        .unsigned_less_than => |bounded| smith.valueRangeLessThanWithHash(u64, 0, bounded.less_than, hash),
+    };
+}
+
+fn smithBytes(ptr: *anyopaque, site_id: []const u8, buffer: []u8) void {
+    const smith: *std.testing.Smith = @ptrCast(@alignCast(ptr));
+    smith.bytesWithHash(buffer, siteHash(site_id));
 }

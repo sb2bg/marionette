@@ -549,6 +549,7 @@ pub const crash = struct {
 /// Seed loops for plain `test` blocks that drive `std.Io` directly.
 pub const testing = struct {
     pub const Seeds = testing_module.Seeds;
+    pub const fuzzDecisions = testing_module.fuzzDecisions;
 };
 
 /// Logical processes: the one control surface and managed ownership.

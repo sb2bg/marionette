@@ -19,6 +19,7 @@ const crash_points_module = @import("crash_points.zig");
 const reduce_module = @import("reduce.zig");
 const replay_module = @import("replay.zig");
 const run_module = @import("run.zig");
+const testing_module = @import("testing.zig");
 const run_types = @import("run_types.zig");
 const seed_module = @import("seed.zig");
 const World = @import("world.zig").World;
@@ -373,6 +374,51 @@ pub fn Harness(comptime spec: anytype) type {
                         return error.ExpectedRunPass;
                     },
                 }
+            }
+        }
+
+        /// Run one case whose simulator decisions come from
+        /// `std.testing.fuzz` input instead of the seeded random stream:
+        /// scheduling, faults, and random draws. The report's decision tape
+        /// records them, so a failure encodes as a replay capsule that
+        /// replays and reduces (`reduceCapsule`) without the fuzzer. The
+        /// seed does not reproduce such a run.
+        pub fn runFuzzInput(allocator: std.mem.Allocator, options: Options, smith: *std.testing.Smith) !run_types.RunReport {
+            if (options.watchdog != null) return error.FuzzInputWithWatchdog;
+            run_module.first_execution_source = testing_module.fuzzDecisions(smith);
+            defer run_module.first_execution_source = null;
+            return run(allocator, options);
+        }
+
+        /// As `runFuzzInput`, writing replayable artifacts for a failure.
+        pub fn runFuzzInputWithArtifacts(
+            allocator: std.mem.Allocator,
+            options: Options,
+            smith: *std.testing.Smith,
+            artifacts: @import("artifact.zig").Options,
+        ) !run_types.RunReport {
+            if (options.watchdog != null) return error.FuzzInputWithWatchdog;
+            run_module.first_execution_source = testing_module.fuzzDecisions(smith);
+            defer run_module.first_execution_source = null;
+            return runWithArtifacts(allocator, options, artifacts);
+        }
+
+        /// Expect a fuzz-input case to pass, for a `std.testing.fuzz` test
+        /// function. A failure prints its summary.
+        pub fn expectFuzzInputPass(allocator: std.mem.Allocator, options: Options, smith: *std.testing.Smith) !void {
+            var report = try runFuzzInput(allocator, options, smith);
+            defer report.deinit();
+            switch (report) {
+                .passed => {},
+                .failed => |failure| {
+                    std.debug.print(
+                        "marionette fuzz input failure: the fuzzer chose its decisions, so the seed does not rerun it; " ++
+                            "use runFuzzInputWithArtifacts to keep a replay capsule\n",
+                        .{},
+                    );
+                    failure.print();
+                    return error.ExpectedRunPass;
+                },
             }
         }
 

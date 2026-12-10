@@ -35,8 +35,9 @@ candidate.
 | `SimDisk`, `SimClock`, direct model operations | Simulator contracts and white-box tests. |
 | `SimProfile` | Awaits workload evidence. |
 | `mar.testing.Seeds` | Becomes a candidate once Jig has moved to it, which counts toward independent usability. |
-| Unix-domain stream sockets | Jig is the pinned validation. Writes never block and a full backlog refuses; see [Unix-Domain Streams](std-io-net-conformance.md#unix-domain-streams). |
-| Simulated child processes: `sim.installPrograms`, `sim.signal`, `sim.inheritedOutput`, `mar.process.{Program,Signal,SignalTarget,supported}` | No `.file` stdio, no Windows or WASI hosts; see [Child Processes](api.md#child-processes). |
+| Unix-domain stream sockets, `SimulateOptions.unix_stream_buffer_bytes` | Jig is the pinned validation. A full backlog refuses; see [Unix-Domain Streams](std-io-net-conformance.md#unix-domain-streams). |
+| Simulated child processes: `sim.installPrograms`, `sim.signal`, `sim.inheritedOutput`, `mar.process.{Program,Signal,SignalTarget,supported}` | No `exe = .file` or `start_suspended`, no Windows or WASI hosts; see [Child Processes](api.md#child-processes). |
+| Fuzz input: `H.runFuzzInput`, `H.runFuzzInputWithArtifacts`, `H.expectFuzzInputPass`, `mar.testing.fuzzDecisions`, `World.DecisionSource` | New in 0.12; follows `std.testing.fuzz`, which is still changing. See [Fuzz Input](run.md#fuzz-input). |
 
 ## Deprecated
 

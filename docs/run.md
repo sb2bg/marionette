@@ -320,6 +320,40 @@ Indices are zero-based; a zero worker count or an index outside the worker
 count returns `InvalidSeedShard`. Empty shards succeed without running a case.
 `FuzzOptions.rerun` still runs the requested exact seed, regardless of shard.
 
+## Fuzz Input
+
+Seeds explore at random. `std.testing.fuzz` explores with coverage feedback:
+`H.runFuzzInput` runs one case whose simulator decisions come from the
+fuzzer's input instead of the seeded random stream. Every choice on the
+decision tape draws from it: which ready task runs, which waiter wakes, which
+faults fire, and the application's random bytes. Each choice site hashes its
+id, so the fuzzer can learn which sites lead to new coverage.
+
+```zig
+fn fuzzOne(_: void, smith: *std.testing.Smith) anyerror!void {
+    try H.expectFuzzInputPass(std.testing.allocator, .{}, smith);
+}
+
+test "fuzz the service" {
+    try std.testing.fuzz({}, fuzzOne, .{});
+}
+```
+
+`zig build test` runs the corpus entries; `zig build test --fuzz` runs the
+fuzzer. In corpus mode a smith reads one little-endian `u64` per choice and
+uses the smallest alternative when the value is out of range.
+
+The first execution records the values the fuzzer chose, and the second
+replays that tape, so the determinism check still holds. The seed does not
+reproduce such a run. Keep the failure as a capsule instead: use
+`runFuzzInputWithArtifacts`, or encode the report from `runFuzzInput` with
+`mar.replay.Capsule.encode`. The capsule replays with `H.replay` and reduces
+with `H.reduceCapsule` without the fuzzer. `mar.testing.fuzzDecisions(smith)`
+returns the underlying `World.DecisionSource` for a world built by hand
+(`World.Options.decision_source`). A fuzz-input run cannot use the watchdog,
+whose worker process records out of the fuzzer's reach, and returns
+`FuzzInputWithWatchdog`.
+
 ## Fault Coverage
 
 A passing run shows fault tolerance only if the faults had an effect. A crash
