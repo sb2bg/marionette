@@ -48,6 +48,19 @@ domain, shared only on request.
   fails the run instead of dropping the event. See
   [Child Processes](docs/api.md#child-processes).
 
+- **One owner for every simulated resource.** Internal. Each process keeps
+  one table of what it owns (handles, directory handles, futures, closures,
+  groups, futex keys, operation scratch, batch waits, children), and every
+  entry records its process incarnation and, where only one task can release
+  it, that task. Each kind declares its exit, reap, leak, and release
+  behavior once, and kill, power loss, leak checks, and deinit all run over
+  the kinds in one order; a column without a kind does not compile. Kill and
+  power loss share one path, and safe builds check that a stopped
+  incarnation holds nothing a process owns. Storage domains own file
+  metadata, locks, and path leases; a domain's power loss marks its metadata
+  stale once. A task killed inside a `Batch` wait no longer leaves its wait
+  registered. Traces and fixtures are unchanged.
+
 - **Breaking: `legacy_v0` and `shared_v0` are removed.** Deprecated since
   0.9. `tcp_v1` with per-host addresses is the only network model, so
   `NetworkSemantics` and `AddressModel` each have one value. Capsules written

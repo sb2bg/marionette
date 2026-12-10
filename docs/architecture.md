@@ -78,7 +78,8 @@ and trace.
 
 ### Shared Filesystem Metadata
 
-A simulation's process registry owns one file metadata store.
+Each storage domain owns one file metadata store, lock table, and set of path
+leases, which the hosts in the domain share.
 
 - Descriptor access mode, cursor, lock ownership, and process lifetime are
   local to the descriptor.
@@ -103,6 +104,18 @@ Network and I/O handles are process-scoped.
 - Harness-owned application memory must be reset explicitly in the lifecycle
   callback.
 - A node with no registered lifecycle restarts with only its I/O revived.
+
+Each process keeps one table of what it owns (`src/io/resources.zig`): handles,
+directory handles, futures, closures, groups, futex keys, operation scratch,
+batch waits, and children. Every entry records its process incarnation and,
+for what only one task can release, that task. Each kind declares its exit,
+reap, leak, and release behavior in one place, and a column without a kind
+does not compile. Kill and power loss stop a process in the same phases:
+each kind exits in a fixed, trace-visible order; the scheduler destroys the
+process's tasks; what only those tasks could release is reaped; and safe
+builds check that the stopped incarnation holds nothing a process owns.
+Futures outlive it until collected. Leak checks and deinit run over the same
+kinds in the same order.
 
 `process.zig` owns supervision, automatic transition schedules, and managed
 volatile state. `World` constructs it and exposes it through the `Sim`

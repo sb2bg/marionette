@@ -22,18 +22,6 @@ there. The replicated-service example covers the same path here.
 
 Work for the stabilization candidates, in order:
 
-- **Unify resource ownership.** Internal, with no public API change. Each
-  backend keeps about a dozen separate registries (handles, directory
-  handles, futures, closures, group states, futex keys, op scratch, batch
-  waiters, children), and process kill, deinit, and leak checks
-  tear each down by hand. Every new resource kind touches all of them, and
-  ad hoc keys let ownership leak across boundaries: a file deletion once
-  closed handles in another storage domain. Replace them with one owner-keyed
-  table whose entries carry their own exit, crash, wake, and leak behavior,
-  with owners for a process incarnation and for a storage domain. Teardown
-  order is trace-visible, so the change must keep every trace and fixture
-  byte-identical, or bump the affected semantic version. This is the
-  ownership layer of the target architecture below.
 - **`mar.testing.Seeds`.** Added as Experimental in 0.11. Mark it a candidate
   once Jig has moved to it, which counts toward the independent-usability
   gate.
@@ -59,10 +47,12 @@ unchanged `std.Io` dispatch:
    its resource kinds with.
 3. The deterministic core: scheduler, time, decisions, and tracing.
 
-The subsystems already exist as `Ops(Backend)` files (`file.zig`, `net.zig`,
-`net_tcp.zig`, `pipe.zig`, `child.zig`, `futex.zig`). The core is already
-separate. The missing piece is the middle layer, so this lands through the
-ownership work above, one resource kind at a time, never as a rewrite. The
+The subsystems exist as `Ops(Backend)` files (`file.zig`, `net.zig`,
+`net_tcp.zig`, `pipe.zig`, `child.zig`, `futex.zig`), and the core is
+separate. The middle layer landed in 0.11 (`src/io/resources.zig`): each
+process keeps one owner-keyed table, and kill, power loss, leak checks, and
+deinit run over its kinds. A new resource kind, Unix sockets first, is a
+column plus one kind declaring its exit, reap, and leak behavior. The
 subsystems stay coupled where real systems couple them: they share one handle
 space, `Batch` waits across them, and a process owns resources in all of
 them.

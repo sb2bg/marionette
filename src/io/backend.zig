@@ -2,7 +2,9 @@
 //!
 //! This module owns shared handle state and the `std.Io.VTable`. File, network,
 //! futex, and error-translation behavior lives in focused sibling modules.
-//! Unsupported filesystem, process, and concurrency operations fail closed.
+//! What each process owns, and how it is released when the process stops,
+//! follows the ownership layer in `resources.zig`. Unsupported filesystem,
+//! process, and concurrency operations fail closed.
 
 const std = @import("std");
 
@@ -13,12 +15,16 @@ const net_module = @import("net.zig");
 const net_tcp_module = @import("net_tcp.zig");
 const pipe_module = @import("pipe.zig");
 const child_module = @import("child.zig");
+const resources_module = @import("resources.zig");
 const network_module = @import("../network/root.zig");
 const World = @import("../world.zig").World;
 const traceField = @import("../world.zig").traceField;
 
 const Io = std.Io;
 const SocketHandle = Io.net.Socket.Handle;
+const ResourceOwner = resources_module.Owner;
+const Stop = resources_module.Stop;
+const Scope = resources_module.Scope;
 
 const FileLockRegistry = struct {
     allocator: std.mem.Allocator,
@@ -595,46 +601,275 @@ pub const Backend = struct {
     next_network_node: network_module.NodeId = 0,
     futex_wait_set: ?FutexWaitSet = null,
     task_runtime: ?TaskRuntime = null,
-    /// Future result records live until their caller awaits or cancels them.
-    async_futures: std.ArrayList(*AsyncFuture) = .empty,
-    /// Task-only async contexts are retired when their task completes or is
-    /// killed, independently of the corresponding future result record.
-    async_closures: std.ArrayList(*AsyncClosure) = .empty,
-    group_closures: std.ArrayList(*GroupClosure) = .empty,
-    group_states: std.ArrayList(*GroupState) = .empty,
+    /// Everything this process owns, a column per kind.
+    resources: Resources = .{},
     next_group_id: usize = 1,
-    futex_keys: std.ArrayList(FutexKeyEntry) = .empty,
     next_futex_key: usize = 1,
-    /// The index table may grow while file operations are suspended on disk
-    /// latency, so metadata lives in separately allocated, stable storage.
-    local_files: FileStore = .{},
-    directory_handles: std.ArrayList(DirectoryHandle) = .empty,
-    handles: std.ArrayList(HandleEntry) = .empty,
+    /// File metadata, locks, and path leases of a backend that no process
+    /// registry places in a storage domain.
+    local_domain: DomainStorage,
     next_handle: SocketHandle = 1000,
     next_ephemeral_port: u16 = ephemeral_port_min,
-    locks: FileLockRegistry,
-    path_gate: PathGate,
-    /// Live operation-scoped buffers (sector scratch, path copies) held
-    /// across disk-latency suspension points. A task killed while parked
-    /// mid-operation never runs its defers, so these register here and any
-    /// killed-task survivors are swept after task retirement.
-    op_scratch: std.ArrayList(OpScratch) = .empty,
-    /// Tasks parked in a `Batch` await, keyed by the socket handles they
-    /// watch, so a readiness wake on any of them reaches the batch.
-    batch_waiters: std.ArrayList(BatchWaiter) = .empty,
     next_batch_key: usize = 1,
     /// Bytes that child processes wrote to inherited stdout and stderr.
     inherited_output: std.ArrayList(u8) = .empty,
-    children: std.ArrayList(*child_module.Child) = .empty,
     next_pid: i32 = 100,
     programs: []const child_module.Program = &.{},
 
+    /// The resources one process owns, a column per kind, each entry with its
+    /// owner (`resources.Owner`). Stopping, reaping, leak inventory, and deinit walk these
+    /// columns in fixed orders (see `resources.zig`); exit order is
+    /// trace-visible.
+    pub const Resources = struct {
+        /// Sockets, files, and pipe ends, in the shared handle space.
+        handles: std.ArrayList(HandleEntry) = .empty,
+        directory_handles: std.ArrayList(DirectoryHandle) = .empty,
+        /// Future result records live until their caller awaits or cancels
+        /// them, so they outlive a stopped process.
+        async_futures: std.ArrayList(*AsyncFuture) = .empty,
+        /// Task-only async contexts, retired when their task completes or is
+        /// killed, independently of the future result record.
+        async_closures: std.ArrayList(*AsyncClosure) = .empty,
+        group_closures: std.ArrayList(*GroupClosure) = .empty,
+        group_states: std.ArrayList(*GroupState) = .empty,
+        /// Logical keys of the futexes this process's tasks wait on.
+        futex_keys: std.ArrayList(FutexKeyEntry) = .empty,
+        /// Operation-scoped buffers (sector scratch, path copies) held across
+        /// disk-latency suspension points. A task killed while parked never
+        /// runs its defers, so the reaper frees them.
+        op_scratch: std.ArrayList(OpScratch) = .empty,
+        /// Tasks parked in a `Batch` await, keyed by the socket handles they
+        /// watch, so a readiness wake on any of them reaches the batch.
+        batch_waiters: std.ArrayList(BatchWaiter) = .empty,
+        children: std.ArrayList(*child_module.Child) = .empty,
+    };
+
+    /// Every column's kind, in the order each phase of `resources.zig` visits
+    /// them. Exit and leak order are trace-visible. A column without a kind
+    /// does not compile.
+    const resource_kinds = .{
+        HandleKind,
+        FutureKind,
+        AsyncClosureKind,
+        GroupClosureKind,
+        ChildKind,
+        GroupStateKind,
+        DirectoryKind,
+        FutexKeyKind,
+        ScratchKind,
+        BatchWaitKind,
+    };
+    const lifecycle = resources_module.Lifecycle(Backend, Resources, resource_kinds);
+
+    const HandleKind = struct {
+        pub const field = "handles";
+        pub const Entry = HandleEntry;
+        pub const scope: Scope = .process;
+
+        /// Files and pipe ends close. Listeners stop and reset their queued
+        /// connections; connections close with a reset. A socket a task
+        /// still waits on stays, closed, until `reap_stopped`.
+        pub fn exit(backend: *Backend, _: *std.ArrayList(Entry), _: Stop) void {
+            backend.exitHandles();
+        }
+
+        pub fn reap_stopped(backend: *Backend, _: *std.ArrayList(Entry)) void {
+            backend.retireClosedNetHandlesAfterTaskKill();
+        }
+
+        pub fn leaks(backend: *Backend, column: *std.ArrayList(Entry), node: usize) !bool {
+            var leaked = false;
+            for (column.items) |entry| {
+                const path: []const u8 = switch (entry.state) {
+                    .file => |file_state| switch (file_state.target) {
+                        .file => |index| backend.currentFilePath(backend.fileStore().files.items[index]),
+                        .directory => |directory| directory.path,
+                    },
+                    .listener => |listener_state| if (listener_state.closed) continue else "-",
+                    .pipe => |end| if (end.closed or child_ops.isUnreaped(backend, end.pipe.owner.pid))
+                        continue
+                    else
+                        end.pipe.owner.program,
+                    .connection => |connection_state| blk: {
+                        if (connection_state.closed) continue;
+                        // A connection waiting for accept belongs to its listener.
+                        for (column.items) |owner| switch (owner.state) {
+                            .listener => |listener_state| {
+                                for (listener_state.pending.items) |pending| {
+                                    if (pending == entry.handle) break :blk "";
+                                }
+                            },
+                            else => {},
+                        };
+                        break :blk "-";
+                    },
+                };
+                if (path.len == 0) continue;
+                leaked = true;
+                try recordLeak(backend.world, backend, node, @tagName(entry.state), entry.handle, path);
+            }
+            return leaked;
+        }
+
+        pub fn deinit_entry(backend: *Backend, entry: Entry) void {
+            backend.deinitHandleState(entry.state);
+        }
+    };
+
+    const FutureKind = struct {
+        pub const field = "async_futures";
+        pub const Entry = *AsyncFuture;
+        pub const scope: Scope = .collector;
+
+        /// Unblock awaiters with a zeroed result; the record stays until
+        /// collected.
+        pub fn exit(_: *Backend, column: *std.ArrayList(Entry), _: Stop) void {
+            for (column.items) |future| future.cancelForKill();
+        }
+
+        pub fn deinit_entry(backend: *Backend, future: Entry) void {
+            future.destroy(backend.allocator);
+        }
+    };
+
+    const AsyncClosureKind = struct {
+        pub const field = "async_closures";
+        pub const Entry = *AsyncClosure;
+        pub const scope: Scope = .task;
+
+        pub fn release(backend: *Backend, closure: Entry) void {
+            closure.destroy(backend.allocator);
+        }
+
+        pub const deinit_entry = release;
+    };
+
+    const GroupClosureKind = struct {
+        pub const field = "group_closures";
+        pub const Entry = *GroupClosure;
+        pub const scope: Scope = .task;
+
+        /// Detach every member from its group, completing the group.
+        pub fn exit(_: *Backend, column: *std.ArrayList(Entry), _: Stop) void {
+            for (column.items) |closure| closure.cancelForKill();
+        }
+
+        /// A member still attached to its group finishes on its own path.
+        pub fn reapable(closure: Entry) bool {
+            return closure.state == null;
+        }
+
+        pub fn release(backend: *Backend, closure: Entry) void {
+            closure.destroy(backend.allocator);
+        }
+
+        pub const deinit_entry = release;
+    };
+
+    const ChildKind = struct {
+        pub const field = "children";
+        pub const Entry = *child_module.Child;
+        pub const scope: Scope = .process;
+
+        /// Children die with their parent's tasks.
+        pub fn exit(backend: *Backend, _: *std.ArrayList(Entry), _: Stop) void {
+            child_ops.discardChildren(backend);
+        }
+
+        pub fn leaks(backend: *Backend, column: *std.ArrayList(Entry), node: usize) !bool {
+            for (column.items) |child| {
+                try backend.world.recordFields("resource.leak", &.{
+                    traceField("node", .{ .uint = node }),
+                    traceField("kind", .{ .text = "child" }),
+                    traceField("handle", .{ .uint = @intCast(child.pid) }),
+                    traceField("path", .{ .text = child.program.name }),
+                });
+            }
+            return column.items.len != 0;
+        }
+
+        pub fn deinit_entry(backend: *Backend, child: Entry) void {
+            child.deinit(backend.allocator);
+        }
+    };
+
+    const GroupStateKind = struct {
+        pub const field = "group_states";
+        pub const Entry = *GroupState;
+        pub const scope: Scope = .process;
+
+        /// Release completed groups while their owning task stacks are still
+        /// mapped; a task killed inside `Group.await` never resumes to
+        /// release its state itself.
+        pub fn exit(backend: *Backend, _: *std.ArrayList(Entry), _: Stop) void {
+            backend.releaseCompletedGroupStatesForKill();
+        }
+
+        pub fn deinit_entry(backend: *Backend, state: Entry) void {
+            backend.allocator.destroy(state);
+        }
+    };
+
+    const DirectoryKind = struct {
+        pub const field = "directory_handles";
+        pub const Entry = DirectoryHandle;
+        pub const scope: Scope = .process;
+
+        pub fn exit(backend: *Backend, column: *std.ArrayList(Entry), _: Stop) void {
+            for (column.items) |*handle| handle.deinit(backend.allocator);
+            column.clearRetainingCapacity();
+        }
+
+        pub fn leaks(backend: *Backend, column: *std.ArrayList(Entry), node: usize) !bool {
+            for (column.items) |dir| try recordLeak(backend.world, backend, node, "directory", dir.handle, dir.path);
+            return column.items.len != 0;
+        }
+
+        pub fn deinit_entry(backend: *Backend, entry: Entry) void {
+            var handle = entry;
+            handle.deinit(backend.allocator);
+        }
+    };
+
+    const FutexKeyKind = struct {
+        pub const field = "futex_keys";
+        pub const Entry = FutexKeyEntry;
+        pub const scope: Scope = .process;
+
+        /// Every waiter was a task of the stopped process.
+        pub fn reap_stopped(_: *Backend, column: *std.ArrayList(Entry)) void {
+            column.clearRetainingCapacity();
+        }
+    };
+
+    const ScratchKind = struct {
+        pub const field = "op_scratch";
+        pub const Entry = OpScratch;
+        pub const scope: Scope = .task;
+
+        pub fn release(backend: *Backend, entry: Entry) void {
+            backend.allocator.free(entry.buffer);
+        }
+
+        pub const deinit_entry = release;
+    };
+
+    const BatchWaitKind = struct {
+        pub const field = "batch_waiters";
+        pub const Entry = BatchWaiter;
+        pub const scope: Scope = .task;
+
+        pub fn release(_: *Backend, _: Entry) void {}
+    };
+
     pub const BatchWaiter = struct {
+        owner: ResourceOwner,
         handle: u64,
         key: usize,
     };
 
     pub const HandleEntry = struct {
+        owner: ResourceOwner,
         handle: SocketHandle,
         state: State,
 
@@ -665,6 +900,7 @@ pub const Backend = struct {
     };
 
     pub const DirectoryHandle = struct {
+        owner: ResourceOwner,
         handle: Io.Dir.Handle,
         path: []u8,
         /// The directory opened, which `path` stops naming once it is removed.
@@ -678,11 +914,12 @@ pub const Backend = struct {
     };
 
     const OpScratch = struct {
+        owner: ResourceOwner,
         buffer: []u8,
-        task_id: ?u64,
     };
 
     const FutexKeyEntry = struct {
+        owner: ResourceOwner,
         address: usize,
         key: usize,
         waiters: usize = 0,
@@ -771,8 +1008,13 @@ pub const Backend = struct {
         }
     };
 
+    /// The storage domain this process's host belongs to.
+    pub fn domainStorage(self: *Backend) *DomainStorage {
+        return if (self.process_registry) |registry| &registry.domains[self.storage_domain] else &self.local_domain;
+    }
+
     pub fn fileStore(self: *Backend) *FileStore {
-        return if (self.process_registry) |registry| &registry.domains[self.storage_domain].files else &self.local_files;
+        return &self.domainStorage().files;
     }
 
     pub fn refreshFileMeta(self: *Backend, meta: *FileMeta) void {
@@ -841,35 +1083,27 @@ pub const Backend = struct {
             .world = world,
             .disk = disk,
             .sector_size = sector_size,
-            .locks = .init(allocator),
-            .path_gate = .init(allocator),
+            .local_domain = .init(allocator),
         };
     }
 
     pub fn deinit(self: *Backend) void {
-        for (self.handles.items) |entry| self.deinitHandleState(entry.state);
-        self.handles.deinit(self.allocator);
-        self.futex_keys.deinit(self.allocator);
-        for (self.async_closures.items) |closure| closure.destroy(self.allocator);
-        self.async_closures.deinit(self.allocator);
-        for (self.async_futures.items) |future| future.destroy(self.allocator);
-        self.async_futures.deinit(self.allocator);
-        for (self.group_closures.items) |closure| closure.destroy(self.allocator);
-        self.group_closures.deinit(self.allocator);
-        for (self.group_states.items) |state| self.allocator.destroy(state);
-        self.group_states.deinit(self.allocator);
-        self.local_files.deinit(self.allocator);
-        for (self.directory_handles.items) |*handle| handle.deinit(self.allocator);
-        self.directory_handles.deinit(self.allocator);
-        self.locks.deinit();
-        self.path_gate.deinit();
-        for (self.op_scratch.items) |entry| self.allocator.free(entry.buffer);
-        self.op_scratch.deinit(self.allocator);
-        self.batch_waiters.deinit(self.allocator);
-        child_ops.discardChildren(self);
-        self.children.deinit(self.allocator);
+        // Handles close before the domain goes: closing a file releases its
+        // lock in the domain.
+        lifecycle.deinit(self, &self.resources, self.allocator);
+        self.local_domain.deinit(self.allocator);
         self.inherited_output.deinit(self.allocator);
         self.* = undefined;
+    }
+
+    /// The owner of a resource the whole process shares.
+    pub fn processOwner(self: *const Backend) ResourceOwner {
+        return .{ .incarnation = self.incarnation };
+    }
+
+    /// The owner of a resource only the calling task can release.
+    pub fn taskOwner(self: *Backend) ResourceOwner {
+        return .{ .incarnation = self.incarnation, .task = self.currentTaskId() };
     }
 
     /// Allocate an operation-scoped buffer that survives task kill without
@@ -877,9 +1111,9 @@ pub const Backend = struct {
     pub fn allocOpScratch(self: *Backend, len: usize) std.mem.Allocator.Error![]u8 {
         const buffer = try self.allocator.alloc(u8, len);
         errdefer self.allocator.free(buffer);
-        try self.op_scratch.append(self.allocator, .{
+        try self.resources.op_scratch.append(self.allocator, .{
+            .owner = self.taskOwner(),
             .buffer = buffer,
-            .task_id = self.currentTaskId(),
         });
         return buffer;
     }
@@ -887,9 +1121,9 @@ pub const Backend = struct {
     /// Register an externally allocated operation-scoped buffer for
     /// kill-safe cleanup. On failure the caller still owns the buffer.
     pub fn registerOpScratch(self: *Backend, buffer: []u8) std.mem.Allocator.Error!void {
-        try self.op_scratch.append(self.allocator, .{
+        try self.resources.op_scratch.append(self.allocator, .{
+            .owner = self.taskOwner(),
             .buffer = buffer,
-            .task_id = self.currentTaskId(),
         });
     }
 
@@ -901,9 +1135,9 @@ pub const Backend = struct {
     /// Unregister a buffer whose ownership moved elsewhere (for example into
     /// `FileMeta`) without freeing it.
     pub fn releaseOpScratch(self: *Backend, buffer: []const u8) void {
-        for (self.op_scratch.items, 0..) |candidate, index| {
+        for (self.resources.op_scratch.items, 0..) |candidate, index| {
             if (candidate.buffer.ptr == buffer.ptr) {
-                _ = self.op_scratch.swapRemove(index);
+                _ = self.resources.op_scratch.swapRemove(index);
                 return;
             }
         }
@@ -913,25 +1147,6 @@ pub const Backend = struct {
     fn currentTaskId(self: *Backend) ?u64 {
         const runtime = self.task_runtime orelse return null;
         return runtime.currentTaskId();
-    }
-
-    fn sweepInactiveOpScratch(self: *Backend, task_control: ?ProcessTaskControl) void {
-        const control = task_control orelse return;
-
-        var index: usize = 0;
-        while (index < self.op_scratch.items.len) {
-            const entry = self.op_scratch.items[index];
-            const task_id = entry.task_id orelse {
-                index += 1;
-                continue;
-            };
-            if (control.taskActive(task_id)) {
-                index += 1;
-                continue;
-            }
-            self.allocator.free(entry.buffer);
-            _ = self.op_scratch.swapRemove(index);
-        }
     }
 
     pub fn io(self: *Backend) Io {
@@ -970,36 +1185,36 @@ pub const Backend = struct {
     }
 
     fn findFutexKeyEntry(self: *Backend, address: usize) ?usize {
-        for (self.futex_keys.items, 0..) |entry, index| {
+        for (self.resources.futex_keys.items, 0..) |entry, index| {
             if (entry.address == address) return index;
         }
         return null;
     }
 
-    fn retireFutexKeyAt(self: *Backend, index: usize) void {
-        std.debug.assert(self.futex_keys.items[index].waiters == 0);
-        _ = self.futex_keys.swapRemove(index);
+    /// Keys are numbered across the world when a registry is attached, so
+    /// the keys in traces do not depend on which process waits.
+    fn allocateFutexKey(self: *Backend) usize {
+        const next = if (self.process_registry) |registry| &registry.next_futex_key else &self.next_futex_key;
+        const key = next.*;
+        next.* += 1;
+        return key;
     }
 
     pub fn beginFutexWait(self: *Backend, ptr: *const u32) usize {
-        if (self.process_registry) |registry| {
-            const key = registry.beginFutexWait(self, ptr) catch @panic("failed to allocate sim futex key");
-            return futex_module.waitKey(.futex, key);
-        }
-
         const address = @intFromPtr(ptr);
-        // Sim futexes intentionally key by pointer identity within a backend.
-        // If an allocator later reuses the address for a different futex after
-        // all old waiters are gone, a fresh logical key is also valid: no
-        // live wait can observe the old key. Raw addresses never enter traces.
+        // Sim futexes key by pointer identity within a process. If an
+        // allocator later reuses the address for a different futex after all
+        // old waiters are gone, a fresh logical key is also valid: no live
+        // wait can observe the old key. Raw addresses never enter traces.
+        const keys = &self.resources.futex_keys;
         if (self.findFutexKeyEntry(address)) |index| {
-            self.futex_keys.items[index].waiters += 1;
-            return futex_module.waitKey(.futex, self.futex_keys.items[index].key);
+            keys.items[index].waiters += 1;
+            return futex_module.waitKey(.futex, keys.items[index].key);
         }
 
-        const key = self.next_futex_key;
-        self.next_futex_key += 1;
-        self.futex_keys.append(self.allocator, .{
+        const key = self.allocateFutexKey();
+        keys.append(self.allocator, .{
+            .owner = self.processOwner(),
             .address = address,
             .key = key,
             .waiters = 1,
@@ -1008,27 +1223,16 @@ pub const Backend = struct {
     }
 
     pub fn endFutexWait(self: *Backend, ptr: *const u32) void {
-        if (self.process_registry) |registry| {
-            registry.endFutexWait(self, ptr);
-            return;
-        }
-
-        const address = @intFromPtr(ptr);
-        const index = self.findFutexKeyEntry(address) orelse unreachable;
-        std.debug.assert(self.futex_keys.items[index].waiters > 0);
-        self.futex_keys.items[index].waiters -= 1;
-        if (self.futex_keys.items[index].waiters == 0) self.retireFutexKeyAt(index);
+        const keys = &self.resources.futex_keys;
+        const index = self.findFutexKeyEntry(@intFromPtr(ptr)) orelse unreachable;
+        std.debug.assert(keys.items[index].waiters > 0);
+        keys.items[index].waiters -= 1;
+        if (keys.items[index].waiters == 0) _ = keys.swapRemove(index);
     }
 
     pub fn futexWakeKey(self: *Backend, ptr: *const u32) ?usize {
-        if (self.process_registry) |registry| {
-            const key = registry.futexWakeKey(self, ptr) orelse return null;
-            return futex_module.waitKey(.futex, key);
-        }
-
-        const address = @intFromPtr(ptr);
-        const index = self.findFutexKeyEntry(address) orelse return null;
-        return futex_module.waitKey(.futex, self.futex_keys.items[index].key);
+        const index = self.findFutexKeyEntry(@intFromPtr(ptr)) orelse return null;
+        return futex_module.waitKey(.futex, self.resources.futex_keys.items[index].key);
     }
 
     pub fn listenerWaitKey(_: *Backend, handle: SocketHandle) usize {
@@ -1047,7 +1251,7 @@ pub const Backend = struct {
     /// scheduler is attached. No-op in the bare-backend case.
     pub fn wakeBatchWaiters(self: *Backend, handle: u64) void {
         const wait_set = self.futex_wait_set orelse return;
-        for (self.batch_waiters.items) |waiter| {
+        for (self.resources.batch_waiters.items) |waiter| {
             if (waiter.handle == handle) _ = wait_set.wake(waiter.key, std.math.maxInt(usize));
         }
     }
@@ -1061,7 +1265,7 @@ pub const Backend = struct {
     /// A harness fault change (clog, unclog, fault add or heal) wakes every
     /// reader on the node so it recomputes readiness.
     pub fn wakeConnectionsForNode(self: *Backend, node: network_module.NodeId) void {
-        for (self.handles.items) |entry| switch (entry.state) {
+        for (self.resources.handles.items) |entry| switch (entry.state) {
             .connection => |connection_state| {
                 if (connection_state.node == node) {
                     self.wakeConnection(entry.handle, std.math.maxInt(usize));
@@ -1095,7 +1299,8 @@ pub const Backend = struct {
 
     pub fn createHandle(self: *Backend, state: HandleEntry.State) std.mem.Allocator.Error!SocketHandle {
         const handle = self.allocateHandle();
-        try self.handles.append(self.allocator, .{
+        try self.resources.handles.append(self.allocator, .{
+            .owner = self.processOwner(),
             .handle = handle,
             .state = state,
         });
@@ -1135,7 +1340,7 @@ pub const Backend = struct {
     }
 
     fn retireHandleAt(self: *Backend, index: usize) void {
-        const entry = self.handles.swapRemove(index);
+        const entry = self.resources.handles.swapRemove(index);
         self.deinitHandleState(entry.state);
     }
 
@@ -1173,7 +1378,7 @@ pub const Backend = struct {
     fn closePendingConnections(self: *Backend, listener_state: *ListenerState) void {
         while (listener_state.pending.items.len > 0) {
             const pending_handle = listener_state.pending.pop().?;
-            for (self.handles.items, 0..) |entry, index| {
+            for (self.resources.handles.items, 0..) |entry, index| {
                 if (entry.handle != pending_handle) continue;
                 switch (entry.state) {
                     .connection => |connection_state| {
@@ -1192,7 +1397,7 @@ pub const Backend = struct {
     /// Removes the file or pipe end with `handle` from the handle table.
     pub fn retireFileHandle(self: *Backend, handle: Io.File.Handle) void {
         const socket_handle: SocketHandle = @intCast(handle);
-        for (self.handles.items, 0..) |entry, index| switch (entry.state) {
+        for (self.resources.handles.items, 0..) |entry, index| switch (entry.state) {
             .file, .pipe => if (entry.handle == socket_handle) {
                 self.retireHandleAt(index);
                 return;
@@ -1231,7 +1436,7 @@ pub const Backend = struct {
     }
 
     pub fn retireNetHandle(self: *Backend, handle: SocketHandle) void {
-        for (self.handles.items, 0..) |entry, index| {
+        for (self.resources.handles.items, 0..) |entry, index| {
             if (entry.handle != handle) continue;
             switch (entry.state) {
                 .listener => |listener_state| {
@@ -1258,7 +1463,7 @@ pub const Backend = struct {
     }
 
     pub fn retireClosedNetHandleIfIdle(self: *Backend, handle: SocketHandle) void {
-        for (self.handles.items, 0..) |entry, index| {
+        for (self.resources.handles.items, 0..) |entry, index| {
             if (entry.handle != handle) continue;
             switch (entry.state) {
                 .listener => |listener_state| {
@@ -1276,8 +1481,8 @@ pub const Backend = struct {
 
     fn retireClosedNetHandlesAfterTaskKill(self: *Backend) void {
         var index: usize = 0;
-        while (index < self.handles.items.len) {
-            switch (self.handles.items[index].state) {
+        while (index < self.resources.handles.items.len) {
+            switch (self.resources.handles.items[index].state) {
                 .listener => |listener_state| {
                     if (listener_state.closed) {
                         self.retireHandleAt(index);
@@ -1297,7 +1502,7 @@ pub const Backend = struct {
     }
 
     pub fn findEntry(self: *Backend, handle: SocketHandle) ?*HandleEntry {
-        for (self.handles.items) |*entry| {
+        for (self.resources.handles.items) |*entry| {
             if (entry.handle == handle) return entry;
         }
         return null;
@@ -1351,7 +1556,7 @@ pub const Backend = struct {
     }
 
     pub fn findOpenListener(self: *Backend, address: *const Io.net.IpAddress) ?*HandleEntry {
-        for (self.handles.items) |*entry| switch (entry.state) {
+        for (self.resources.handles.items) |*entry| switch (entry.state) {
             .listener => |listener_state| {
                 if (!listener_state.closed and
                     listenerMatchesConnect(&listener_state.address, address)) return entry;
@@ -1373,7 +1578,7 @@ pub const Backend = struct {
 
     pub fn findConflictingListenerRef(self: *Backend, address: *const Io.net.IpAddress) ?ListenerRef {
         if (self.process_registry) |registry| return registry.findConflictingListener(address);
-        for (self.handles.items) |entry| switch (entry.state) {
+        for (self.resources.handles.items) |entry| switch (entry.state) {
             .listener => |listener_state| {
                 if (!listener_state.closed and
                     listenerAddressesConflict(&listener_state.address, address)) return .{
@@ -1462,7 +1667,7 @@ pub const Backend = struct {
 
     pub fn directoryPath(self: *Backend, dir: Io.Dir) ?[]const u8 {
         if (dir.handle == Io.Dir.cwd().handle) return ".";
-        for (self.directory_handles.items) |handle| {
+        for (self.resources.directory_handles.items) |handle| {
             if (handle.handle == dir.handle) return handle.path;
         }
         return null;
@@ -1470,7 +1675,7 @@ pub const Backend = struct {
 
     /// The directory a handle opened, or null for the cwd handle.
     pub fn directoryHandleInode(self: *Backend, dir: Io.Dir) ?u64 {
-        for (self.directory_handles.items) |handle| {
+        for (self.resources.directory_handles.items) |handle| {
             if (handle.handle == dir.handle) return handle.inode;
         }
         return null;
@@ -1480,7 +1685,7 @@ pub const Backend = struct {
     /// is gone or names a replacement. As on a host, such a handle reaches
     /// nothing by name, and changes to the directory itself affect nothing.
     pub fn directoryHandleRemoved(self: *Backend, dir: Io.Dir) bool {
-        for (self.directory_handles.items) |handle| {
+        for (self.resources.directory_handles.items) |handle| {
             if (handle.handle == dir.handle) return self.directoryRemoved(handle.path, handle.inode);
         }
         return false;
@@ -1581,7 +1786,8 @@ pub const Backend = struct {
         const owned_path = try self.allocator.dupe(u8, path);
         errdefer self.allocator.free(owned_path);
         const handle: Io.Dir.Handle = @intCast(self.allocateHandle());
-        try self.directory_handles.append(self.allocator, .{
+        try self.resources.directory_handles.append(self.allocator, .{
+            .owner = self.processOwner(),
             .handle = handle,
             .path = owned_path,
             .inode = stat.inode,
@@ -1592,16 +1798,16 @@ pub const Backend = struct {
 
     pub fn closeDirectoryHandle(self: *Backend, dir: Io.Dir) void {
         if (dir.handle == Io.Dir.cwd().handle) return;
-        for (self.directory_handles.items, 0..) |handle, index| {
+        for (self.resources.directory_handles.items, 0..) |handle, index| {
             if (handle.handle != dir.handle) continue;
-            var removed = self.directory_handles.swapRemove(index);
+            var removed = self.resources.directory_handles.swapRemove(index);
             removed.deinit(self.allocator);
             return;
         }
     }
 
     pub fn directoryHandleCanIterate(self: *const Backend, dir: Io.Dir) bool {
-        for (self.directory_handles.items) |handle| {
+        for (self.resources.directory_handles.items) |handle| {
             if (handle.handle == dir.handle) return handle.iterate;
         }
         return false;
@@ -1656,7 +1862,7 @@ pub const Backend = struct {
             // File indices name entries of one domain's file store; another
             // domain's same index is an unrelated file.
             for (registry.backends) |*backend| {
-                if (backend.storage_domain == self.storage_domain) backend.closeFileHandlesForIndex(index);
+                if (backend.domainStorage() == self.domainStorage()) backend.closeFileHandlesForIndex(index);
             }
         } else self.closeFileHandlesForIndex(index);
         self.discardFileMeta(index);
@@ -1670,27 +1876,28 @@ pub const Backend = struct {
         return Io.Timestamp.fromNanoseconds(@intCast(self.world.now()));
     }
 
-    pub const KillOptions = struct {
-        invalidate_files: bool = false,
-    };
-
-    /// Tear down process-local runtime state.
-    ///
-    /// This is shared by explicit process kill and disk crash. Both close
-    /// handles and cancel process-owned async closures; disk crash also marks
-    /// cached file metadata stale so restart re-derives it from disk truth.
-    pub fn killProcess(self: *Backend, options: KillOptions) void {
+    /// Phase 1 of `resources.zig`: stop this process. The host's TCP engine
+    /// stops first, then each kind exits in `resource_kinds` order.
+    pub fn exit(self: *Backend, how: Stop) void {
         self.process_alive = false;
         if (self.tcpEngine()) |engine| {
             // A process exit lets the kernel close its sockets (FIN, or RST
             // over unread data); a disk crash is a machine crash, and its
             // sockets vanish without a packet.
             const node = self.process_node orelse 0;
-            if (options.invalidate_files) engine.machineCrash(node) else engine.processExit(node);
+            switch (how) {
+                .exit => engine.processExit(node),
+                .crash => engine.machineCrash(node),
+            }
         }
+        lifecycle.exit(self, &self.resources, how);
+    }
+
+    fn exitHandles(self: *Backend) void {
+        const handles = &self.resources.handles;
         var index: usize = 0;
-        while (index < self.handles.items.len) {
-            const entry = &self.handles.items[index];
+        while (index < handles.items.len) {
+            const entry = &handles.items[index];
             const handle = entry.handle;
             switch (entry.state) {
                 .file, .pipe => {
@@ -1721,22 +1928,6 @@ pub const Backend = struct {
             }
             index += 1;
         }
-
-        for (self.async_futures.items) |future| future.cancelForKill();
-        for (self.group_closures.items) |closure| closure.cancelForKill();
-        child_ops.discardChildren(self);
-        self.releaseCompletedGroupStatesForKill();
-        for (self.directory_handles.items) |*handle| handle.deinit(self.allocator);
-        self.directory_handles.clearRetainingCapacity();
-
-        if (options.invalidate_files) {
-            // Tombstones go stale too: a crash can roll back an unsynced
-            // deletion, in which case the tombstoned entry must be revivable
-            // with its timestamps intact.
-            for (self.fileStore().files.items) |file_meta| {
-                file_meta.stale = true;
-            }
-        }
     }
 
     fn releaseCompletedGroupStatesForKill(self: *Backend) void {
@@ -1745,8 +1936,8 @@ pub const Backend = struct {
         // owning task stacks are still mapped; a task killed inside
         // `Group.await` will never resume to release its state itself.
         var index: usize = 0;
-        while (index < self.group_states.items.len) {
-            const state = self.group_states.items[index];
+        while (index < self.resources.group_states.items.len) {
+            const state = self.resources.group_states.items[index];
             if (!state.done) {
                 index += 1;
                 continue;
@@ -1755,20 +1946,45 @@ pub const Backend = struct {
         }
     }
 
-    /// Invalidate process-local state after a disk crash.
-    ///
-    /// A disk crash models a machine crash, which also kills the process:
-    /// every open handle dies with it. File metadata is marked stale and
-    /// re-derived from disk truth on first touch; timestamps are kept since
-    /// filesystem timestamps survive a real machine crash.
+    /// A machine crash of a backend outside a process runtime: its storage
+    /// goes stale and its process stops.
     pub fn onDiskCrash(self: *Backend) void {
-        self.killProcess(.{ .invalidate_files = true });
+        self.domainStorage().crash();
+        self.exit(.crash);
+    }
+
+    /// Phase 3, once the scheduler has destroyed the stopped process's tasks.
+    /// Retiring its lock waits and path leases can hand them to other
+    /// processes' tasks, so this runs per stopped process, in order.
+    fn reapStopped(self: *Backend, task_control: ?ProcessTaskControl) void {
+        self.fileLockRegistry().retireWaiters(self);
+        self.pathGate().retireInactive(self, task_control, self.task_runtime);
+        lifecycle.reapStopped(self, &self.resources);
+    }
+
+    /// Phase 3 for every backend. Memory only. Without task control no
+    /// scheduler runs tasks, so none can have ended holding anything.
+    fn reapEndedTasks(self: *Backend, task_control: ?ProcessTaskControl) void {
+        const control = task_control orelse return;
+        lifecycle.reapEndedTasks(self, &self.resources, control);
+    }
+
+    /// Phase 4, in safe builds: the stopped incarnation holds no entry of a
+    /// process-owned kind.
+    fn checkReaped(self: *const Backend) void {
+        if (!std.debug.runtime_safety) return;
+        std.debug.assert(lifecycle.countHeld(&self.resources, self.incarnation) == 0);
+    }
+
+    /// Record a `resource.leak` for each resource the application left open.
+    fn inventoryLeaks(self: *Backend, node: usize) !bool {
+        return lifecycle.leaks(self, &self.resources, node);
     }
 
     pub fn closeFileHandlesForIndex(self: *Backend, file_index: usize) void {
         var index: usize = 0;
-        while (index < self.handles.items.len) {
-            switch (self.handles.items[index].state) {
+        while (index < self.resources.handles.items.len) {
+            switch (self.resources.handles.items[index].state) {
                 .file => |file_state| {
                     switch (file_state.target) {
                         .file => |target_index| if (target_index == file_index) {
@@ -1782,14 +1998,6 @@ pub const Backend = struct {
             }
             index += 1;
         }
-    }
-
-    fn retireFutexKeysForBackend(self: *Backend) void {
-        if (self.process_registry) |registry| {
-            registry.retireFutexKeysForBackend(self);
-            return;
-        }
-        self.futex_keys.clearRetainingCapacity();
     }
 
     pub fn openFileHandle(
@@ -1870,13 +2078,11 @@ pub const Backend = struct {
     }
 
     fn fileLockRegistry(self: *Backend) *FileLockRegistry {
-        if (self.process_registry) |registry| return &registry.domains[self.storage_domain].locks;
-        return &self.locks;
+        return &self.domainStorage().locks;
     }
 
     fn pathGate(self: *Backend) *PathGate {
-        if (self.process_registry) |registry| return &registry.domains[self.storage_domain].path_gate;
-        return &self.path_gate;
+        return &self.domainStorage().path_gate;
     }
 
     pub fn acquireFilePathLease(self: *Backend, path: []const u8) (std.mem.Allocator.Error || error{ ProcessKilled, Canceled })!void {
@@ -1975,11 +2181,6 @@ pub const Backend = struct {
         prepared.entry = null;
     }
 
-    fn retireFileWaitersAndPathOwners(self: *Backend, task_control: ?ProcessTaskControl) void {
-        self.fileLockRegistry().retireWaiters(self);
-        self.pathGate().retireInactive(self, task_control, self.task_runtime);
-    }
-
     pub fn openDirectoryFileHandle(self: *Backend, path: []const u8, inode: u64) std.mem.Allocator.Error!Io.File {
         const owned_path = try self.allocator.dupe(u8, path);
         errdefer self.allocator.free(owned_path);
@@ -2011,6 +2212,13 @@ pub const DomainStorage = struct {
         return .{ .locks = .init(allocator), .path_gate = .init(allocator) };
     }
 
+    /// The domain lost power. Cached metadata, tombstones included, is
+    /// re-derived from disk truth on next touch: a crash can roll back an
+    /// unsynced deletion, and the revived entry keeps its timestamps.
+    pub fn crash(self: *DomainStorage) void {
+        for (self.files.files.items) |file_meta| file_meta.stale = true;
+    }
+
     fn deinit(self: *DomainStorage, allocator: std.mem.Allocator) void {
         self.files.deinit(allocator);
         self.locks.deinit();
@@ -2024,7 +2232,6 @@ pub const ProcessRegistry = struct {
     allocator: std.mem.Allocator,
     backends: []Backend = &.{},
     listeners: std.ArrayList(ListenerRegistration) = .empty,
-    futex_keys: std.ArrayList(FutexKeyRegistration) = .empty,
     next_futex_key: usize = 1,
     next_group_id: usize = 1,
     next_handle: SocketHandle = 1000,
@@ -2034,13 +2241,6 @@ pub const ProcessRegistry = struct {
         backend: *Backend,
         handle: SocketHandle,
         address: Io.net.IpAddress,
-    };
-
-    const FutexKeyRegistration = struct {
-        backend: *Backend,
-        address: usize,
-        key: usize,
-        waiters: usize = 0,
     };
 
     pub fn init(allocator: std.mem.Allocator, domain_count: usize) std.mem.Allocator.Error!ProcessRegistry {
@@ -2055,7 +2255,6 @@ pub const ProcessRegistry = struct {
     pub fn deinit(self: *ProcessRegistry) void {
         for (self.domains) |*domain| domain.deinit(self.allocator);
         self.allocator.free(self.domains);
-        self.futex_keys.deinit(self.allocator);
         self.listeners.deinit(self.allocator);
         self.* = undefined;
     }
@@ -2120,65 +2319,6 @@ pub const ProcessRegistry = struct {
             };
         }
         return null;
-    }
-
-    fn findFutexKeyRegistration(self: *ProcessRegistry, backend: *Backend, address: usize) ?usize {
-        for (self.futex_keys.items, 0..) |entry, index| {
-            if (entry.backend == backend and entry.address == address) return index;
-        }
-        return null;
-    }
-
-    fn retireFutexKeyAt(self: *ProcessRegistry, index: usize) void {
-        std.debug.assert(self.futex_keys.items[index].waiters == 0);
-        _ = self.futex_keys.swapRemove(index);
-    }
-
-    fn beginFutexWait(self: *ProcessRegistry, backend: *Backend, ptr: *const u32) std.mem.Allocator.Error!usize {
-        const address = @intFromPtr(ptr);
-        // Pointer identity is scoped by backend/process. Address reuse after a
-        // futex's lifetime gets a fresh key once all old waiters are gone.
-        // While any waiter is blocked, the old stable logical key remains
-        // registered and raw addresses stay out of deterministic traces.
-        if (self.findFutexKeyRegistration(backend, address)) |index| {
-            self.futex_keys.items[index].waiters += 1;
-            return self.futex_keys.items[index].key;
-        }
-
-        const key = self.next_futex_key;
-        self.next_futex_key += 1;
-        try self.futex_keys.append(self.allocator, .{
-            .backend = backend,
-            .address = address,
-            .key = key,
-            .waiters = 1,
-        });
-        return key;
-    }
-
-    fn endFutexWait(self: *ProcessRegistry, backend: *Backend, ptr: *const u32) void {
-        const address = @intFromPtr(ptr);
-        const index = self.findFutexKeyRegistration(backend, address) orelse unreachable;
-        std.debug.assert(self.futex_keys.items[index].waiters > 0);
-        self.futex_keys.items[index].waiters -= 1;
-        if (self.futex_keys.items[index].waiters == 0) self.retireFutexKeyAt(index);
-    }
-
-    fn futexWakeKey(self: *ProcessRegistry, backend: *Backend, ptr: *const u32) ?usize {
-        const address = @intFromPtr(ptr);
-        const index = self.findFutexKeyRegistration(backend, address) orelse return null;
-        return self.futex_keys.items[index].key;
-    }
-
-    fn retireFutexKeysForBackend(self: *ProcessRegistry, backend: *Backend) void {
-        var index: usize = 0;
-        while (index < self.futex_keys.items.len) {
-            if (self.futex_keys.items[index].backend == backend) {
-                _ = self.futex_keys.swapRemove(index);
-                continue;
-            }
-            index += 1;
-        }
     }
 };
 
@@ -2289,50 +2429,16 @@ pub const ProcessRuntime = struct {
     pub fn checkResources(self: *ProcessRuntime) !void {
         var leaked = false;
         for (self.backends, 0..) |*backend, node| {
-            for (backend.handles.items) |entry| {
-                const path: []const u8 = switch (entry.state) {
-                    .file => |file| switch (file.target) {
-                        .file => |index| backend.currentFilePath(backend.fileStore().files.items[index]),
-                        .directory => |directory| directory.path,
-                    },
-                    .listener => |listener| if (listener.closed) continue else "-",
-                    .pipe => |end| if (end.closed or child_ops.isUnreaped(backend, end.pipe.owner.pid))
-                        continue
-                    else
-                        end.pipe.owner.program,
-                    .connection => |connection| blk: {
-                        if (connection.closed) continue;
-                        // A connection waiting for accept belongs to its listener.
-                        for (backend.handles.items) |owner| switch (owner.state) {
-                            .listener => |listener| {
-                                for (listener.pending.items) |pending| {
-                                    if (pending == entry.handle) break :blk "";
-                                }
-                            },
-                            else => {},
-                        };
-                        break :blk "-";
-                    },
-                };
-                if (path.len == 0) continue;
-                leaked = true;
-                try recordLeak(self.world, backend, node, @tagName(entry.state), entry.handle, path);
-            }
-            for (backend.children.items) |child| {
-                leaked = true;
-                try self.world.recordFields("resource.leak", &.{
-                    traceField("node", .{ .uint = node }),
-                    traceField("kind", .{ .text = "child" }),
-                    traceField("handle", .{ .uint = @intCast(child.pid) }),
-                    traceField("path", .{ .text = child.program.name }),
-                });
-            }
-            for (backend.directory_handles.items) |dir| {
-                leaked = true;
-                try recordLeak(self.world, backend, node, "directory", dir.handle, dir.path);
-            }
+            if (try backend.inventoryLeaks(node)) leaked = true;
         }
         if (leaked) return error.ResourceLeak;
+    }
+
+    /// Futex keys registered across every process, for tests.
+    pub fn futexKeyCount(self: *const ProcessRuntime) usize {
+        var count: usize = 0;
+        for (self.backends) |*backend| count += backend.resources.futex_keys.items.len;
+        return count;
     }
 
     pub fn io(self: *ProcessRuntime, node: network_module.NodeId) error{ InvalidNode, ProcessKilled }!Io {
@@ -2405,35 +2511,41 @@ pub const ProcessRuntime = struct {
     }
 
     /// A power loss of one storage domain (or, with null, of every domain):
-    /// only that domain's processes stop and lose their sockets.
+    /// the domain's cached state goes stale, then only its processes stop
+    /// and lose their sockets.
     pub fn onDomainCrash(self: *ProcessRuntime, domain: ?usize) void {
+        for (self.registry.domains, 0..) |*storage, index| {
+            if (domain) |crashed| if (index != crashed) continue;
+            storage.crash();
+        }
         for (self.backends, 0..) |*backend, index| {
             if (domain) |crashed| if (backend.storage_domain != crashed) continue;
-            backend.onDiskCrash();
-            self.killProcessTasks(@intCast(index));
-            retireKilledAsyncClosures(backend, self.task_control);
-            retireKilledGroupClosures(backend, self.task_control);
-            backend.retireFileWaitersAndPathOwners(self.task_control);
-            backend.retireFutexKeysForBackend();
-            backend.retireClosedNetHandlesAfterTaskKill();
+            self.stopProcess(@intCast(index), .crash);
         }
-        self.sweepInactiveOpScratch();
+        self.reapEndedTasks();
+        for (self.backends) |*backend| {
+            if (domain) |crashed| if (backend.storage_domain != crashed) continue;
+            backend.checkReaped();
+        }
     }
 
     pub fn kill(self: *ProcessRuntime, node: network_module.NodeId) error{InvalidNode}!void {
         const backend = try self.backendForNode(node);
-        backend.killProcess(.{});
-        self.killProcessTasks(@intCast(node));
-        retireKilledAsyncClosures(backend, self.task_control);
-        retireKilledGroupClosures(backend, self.task_control);
-        backend.retireFileWaitersAndPathOwners(self.task_control);
-        self.sweepInactiveOpScratch();
-        backend.retireFutexKeysForBackend();
-        backend.retireClosedNetHandlesAfterTaskKill();
+        self.stopProcess(node, .exit);
+        self.reapEndedTasks();
+        backend.checkReaped();
     }
 
-    fn sweepInactiveOpScratch(self: *ProcessRuntime) void {
-        for (self.backends) |*backend| backend.sweepInactiveOpScratch(self.task_control);
+    /// Phases 1 to 3 of `resources.zig` for one process.
+    fn stopProcess(self: *ProcessRuntime, node: network_module.NodeId, how: Stop) void {
+        const backend = &self.backends[node];
+        backend.exit(how);
+        self.killProcessTasks(node);
+        backend.reapStopped(self.task_control);
+    }
+
+    fn reapEndedTasks(self: *ProcessRuntime) void {
+        for (self.backends) |*backend| backend.reapEndedTasks(self.task_control);
     }
 
     fn killProcessTasks(self: *ProcessRuntime, process_id: ProcessId) void {
@@ -2681,6 +2793,7 @@ const AlignedStorage = struct {
 };
 
 const GroupState = struct {
+    owner: ResourceOwner,
     backend: *Backend,
     group: *Io.Group,
     id: usize,
@@ -2708,6 +2821,8 @@ const GroupState = struct {
 };
 
 const GroupClosure = struct {
+    /// The member task, once spawned.
+    owner: ResourceOwner,
     backend: *Backend,
     state: ?*GroupState,
     task_id: u64 = std.math.maxInt(u64),
@@ -2731,6 +2846,7 @@ const GroupClosure = struct {
         errdefer context_copy.destroy(backend.allocator);
         @memcpy(context_copy.bytes, context);
         closure.* = .{
+            .owner = backend.processOwner(),
             .backend = backend,
             .state = state,
             .start = start,
@@ -2764,6 +2880,7 @@ const GroupClosure = struct {
 /// Process kill completes the record with a zero value, but it must remain
 /// valid until a caller collects it through `await` or `cancel`.
 const AsyncFuture = struct {
+    owner: ResourceOwner,
     backend: *Backend,
     task_id: u64 = 0,
     done: bool = false,
@@ -2781,6 +2898,7 @@ const AsyncFuture = struct {
         errdefer result.destroy(backend.allocator);
 
         future.* = .{
+            .owner = backend.processOwner(),
             .backend = backend,
             .result = result,
         };
@@ -2817,6 +2935,8 @@ const AsyncFuture = struct {
 /// context can therefore be reclaimed as soon as the task completes or a
 /// process kill retires the task before it resumes.
 const AsyncClosure = struct {
+    /// The task that runs it, once spawned.
+    owner: ResourceOwner,
     backend: *Backend,
     future: *AsyncFuture,
     start: *const fn (context: *const anyopaque, result: *anyopaque) void,
@@ -2835,6 +2955,7 @@ const AsyncClosure = struct {
         errdefer context_copy.destroy(backend.allocator);
         @memcpy(context_copy.bytes, context);
         closure.* = .{
+            .owner = backend.processOwner(),
             .backend = backend,
             .future = future,
             .start = start,
@@ -2897,15 +3018,16 @@ fn acquireGroupState(backend: *Backend, group: *Io.Group) error{OutOfMemory}!Acq
     const state = try backend.allocator.create(GroupState);
     errdefer backend.allocator.destroy(state);
     state.* = .{
+        .owner = backend.processOwner(),
         .backend = backend,
         .group = group,
         .id = backend.allocateGroupId(),
     };
-    try backend.group_states.append(backend.allocator, state);
-    errdefer _ = backend.group_states.pop();
+    try backend.resources.group_states.append(backend.allocator, state);
+    errdefer _ = backend.resources.group_states.pop();
 
     if (group.token.cmpxchgStrong(null, @ptrCast(state), .acq_rel, .acquire)) |token| {
-        _ = backend.group_states.pop();
+        _ = backend.resources.group_states.pop();
         backend.allocator.destroy(state);
         return .{ .state = @ptrCast(@alignCast(token)), .created = false };
     }
@@ -2915,9 +3037,9 @@ fn acquireGroupState(backend: *Backend, group: *Io.Group) error{OutOfMemory}!Acq
 fn releaseGroupState(state: *GroupState) void {
     const backend = state.backend;
     state.group.token.store(null, .release);
-    for (backend.group_states.items, 0..) |candidate, index| {
+    for (backend.resources.group_states.items, 0..) |candidate, index| {
         if (candidate == state) {
-            _ = backend.group_states.swapRemove(index);
+            _ = backend.resources.group_states.swapRemove(index);
             break;
         }
     }
@@ -2930,7 +3052,7 @@ fn releaseGroupState(state: *GroupState) void {
 /// before releasing the shared state.
 fn abandonGroupState(state: *GroupState) void {
     const backend = state.backend;
-    for (backend.group_closures.items) |closure| {
+    for (backend.resources.group_closures.items) |closure| {
         if (closure.state == state) closure.state = null;
     }
     releaseGroupState(state);
@@ -2963,11 +3085,12 @@ fn spawnGroupTask(
     ) catch return error.ConcurrencyUnavailable;
     errdefer closure.destroy(backend.allocator);
 
-    backend.group_closures.append(backend.allocator, closure) catch
+    backend.resources.group_closures.append(backend.allocator, closure) catch
         return error.ConcurrencyUnavailable;
-    errdefer _ = backend.group_closures.pop();
+    errdefer _ = backend.resources.group_closures.pop();
 
     closure.task_id = try runtime.spawn(GroupClosure.run, closure);
+    closure.owner.task = closure.task_id;
 }
 
 fn simGroupAsync(
@@ -3068,7 +3191,7 @@ fn requestGroupCancel(backend: *Backend, state: *GroupState) void {
 
     var member_ids: std.ArrayList(u64) = .empty;
     defer member_ids.deinit(backend.allocator);
-    for (backend.group_closures.items) |closure| {
+    for (backend.resources.group_closures.items) |closure| {
         if (closure.state == state) {
             member_ids.append(backend.allocator, closure.task_id) catch
                 @panic("failed to collect group members for cancellation");
@@ -3097,8 +3220,8 @@ fn simConcurrent(
     ) catch return error.ConcurrencyUnavailable;
     errdefer future.destroy(backend.allocator);
 
-    backend.async_futures.append(backend.allocator, future) catch return error.ConcurrencyUnavailable;
-    errdefer _ = backend.async_futures.pop();
+    backend.resources.async_futures.append(backend.allocator, future) catch return error.ConcurrencyUnavailable;
+    errdefer _ = backend.resources.async_futures.pop();
 
     const closure = AsyncClosure.create(
         backend,
@@ -3109,13 +3232,14 @@ fn simConcurrent(
     ) catch return error.ConcurrencyUnavailable;
     errdefer closure.destroy(backend.allocator);
 
-    backend.async_closures.append(backend.allocator, closure) catch return error.ConcurrencyUnavailable;
-    errdefer _ = backend.async_closures.pop();
+    backend.resources.async_closures.append(backend.allocator, closure) catch return error.ConcurrencyUnavailable;
+    errdefer _ = backend.resources.async_closures.pop();
 
     // A cooperative task is a unit of concurrency in the deterministic
     // simulation: it makes progress whenever the caller suspends, which is
     // what `concurrent` requires of single-threaded executors.
     future.task_id = try runtime.spawn(AsyncClosure.run, closure);
+    closure.owner.task = future.task_id;
     return @ptrCast(future);
 }
 
@@ -3201,9 +3325,9 @@ fn simCancel(
 
 fn releaseFuture(future: *AsyncFuture) void {
     const backend = future.backend;
-    for (backend.async_futures.items, 0..) |candidate, index| {
+    for (backend.resources.async_futures.items, 0..) |candidate, index| {
         if (candidate == future) {
-            _ = backend.async_futures.swapRemove(index);
+            _ = backend.resources.async_futures.swapRemove(index);
             break;
         }
     }
@@ -3212,9 +3336,9 @@ fn releaseFuture(future: *AsyncFuture) void {
 
 fn releaseAsyncClosure(closure: *AsyncClosure) void {
     const backend = closure.backend;
-    for (backend.async_closures.items, 0..) |candidate, index| {
+    for (backend.resources.async_closures.items, 0..) |candidate, index| {
         if (candidate == closure) {
-            _ = backend.async_closures.swapRemove(index);
+            _ = backend.resources.async_closures.swapRemove(index);
             closure.destroy(backend.allocator);
             return;
         }
@@ -3224,52 +3348,13 @@ fn releaseAsyncClosure(closure: *AsyncClosure) void {
 
 fn releaseGroupClosure(closure: *GroupClosure) void {
     const backend = closure.backend;
-    for (backend.group_closures.items, 0..) |candidate, index| {
+    for (backend.resources.group_closures.items, 0..) |candidate, index| {
         if (candidate == closure) {
-            _ = backend.group_closures.swapRemove(index);
+            _ = backend.resources.group_closures.swapRemove(index);
             break;
         }
     }
     closure.destroy(backend.allocator);
-}
-
-fn retireKilledGroupClosures(
-    self: *Backend,
-    task_control: ?ProcessTaskControl,
-) void {
-    var index: usize = 0;
-    while (index < self.group_closures.items.len) {
-        const closure = self.group_closures.items[index];
-        if (closure.state != null) {
-            index += 1;
-            continue;
-        }
-        if (task_control) |control| {
-            if (control.taskActive(closure.task_id)) {
-                index += 1;
-                continue;
-            }
-        }
-        _ = self.group_closures.swapRemove(index);
-        closure.destroy(self.allocator);
-    }
-}
-
-fn retireKilledAsyncClosures(
-    self: *Backend,
-    task_control: ?ProcessTaskControl,
-) void {
-    const control = task_control orelse return;
-    var index: usize = 0;
-    while (index < self.async_closures.items.len) {
-        const closure = self.async_closures.items[index];
-        if (control.taskActive(closure.future.task_id)) {
-            index += 1;
-            continue;
-        }
-        _ = self.async_closures.swapRemove(index);
-        closure.destroy(self.allocator);
-    }
 }
 
 fn simRandom(userdata: ?*anyopaque, buffer: []u8) void {
@@ -3391,13 +3476,17 @@ fn simBatchAwait(backend: *Backend, batch: *Io.Batch, deadline: ?u64, concurrent
         }
         const key = futex_module.waitKey(.connection, futex_module.max_wait_key_payload - backend.next_batch_key);
         backend.next_batch_key += 1;
-        const registered_from = backend.batch_waiters.items.len;
+        const registered_from = backend.resources.batch_waiters.items.len;
         watched = batch.submitted.head;
         while (watched != .none) {
             const storage = &batch.storage[watched.toIndex()];
             if (batchHandle(storage.submission.operation)) |handle| {
-                backend.batch_waiters.append(backend.allocator, .{ .handle = handle, .key = key }) catch {
-                    backend.batch_waiters.shrinkRetainingCapacity(registered_from);
+                backend.resources.batch_waiters.append(backend.allocator, .{
+                    .owner = backend.taskOwner(),
+                    .handle = handle,
+                    .key = key,
+                }) catch {
+                    backend.resources.batch_waiters.shrinkRetainingCapacity(registered_from);
                     return error.ConcurrencyUnavailable;
                 };
             }
@@ -3405,9 +3494,9 @@ fn simBatchAwait(backend: *Backend, batch: *Io.Batch, deadline: ?u64, concurrent
         }
         const result = wait_set.blockUntilCancelable(key, deadline);
         var cursor: usize = 0;
-        while (cursor < backend.batch_waiters.items.len) {
-            if (backend.batch_waiters.items[cursor].key == key) {
-                _ = backend.batch_waiters.swapRemove(cursor);
+        while (cursor < backend.resources.batch_waiters.items.len) {
+            if (backend.resources.batch_waiters.items[cursor].key == key) {
+                _ = backend.resources.batch_waiters.swapRemove(cursor);
             } else cursor += 1;
         }
         switch (result) {

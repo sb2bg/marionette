@@ -374,7 +374,7 @@ test "io: process kill completes owned task groups" {
     try group.await(io);
     try std.testing.expect(!completed);
     const backend = try world_module.internal.ioRuntime(sim).backendForNode(0);
-    try std.testing.expectEqual(@as(usize, 0), backend.group_closures.items.len);
+    try std.testing.expectEqual(@as(usize, 0), backend.resources.group_closures.items.len);
 }
 
 test "io: process kill retires task closures before futures are collected" {
@@ -395,18 +395,57 @@ test "io: process kill retires task closures before futures are collected" {
 
     var ran = false;
     var future = try Io.concurrent(io, Helper.neverRun, .{&ran});
-    try std.testing.expectEqual(@as(usize, 1), backend.async_closures.items.len);
-    try std.testing.expectEqual(@as(usize, 1), backend.async_futures.items.len);
+    try std.testing.expectEqual(@as(usize, 1), backend.resources.async_closures.items.len);
+    try std.testing.expectEqual(@as(usize, 1), backend.resources.async_futures.items.len);
 
     try sim.control.process.kill(0);
 
     try std.testing.expect(!ran);
-    try std.testing.expectEqual(@as(usize, 0), backend.async_closures.items.len);
+    try std.testing.expectEqual(@as(usize, 0), backend.resources.async_closures.items.len);
     // The result record follows the std.Io future lifetime and remains valid
     // until collection, even though all task-only state is already gone.
-    try std.testing.expectEqual(@as(usize, 1), backend.async_futures.items.len);
+    try std.testing.expectEqual(@as(usize, 1), backend.resources.async_futures.items.len);
     try std.testing.expectEqual(@as(u64, 0), future.await(io));
-    try std.testing.expectEqual(@as(usize, 0), backend.async_futures.items.len);
+    try std.testing.expectEqual(@as(usize, 0), backend.resources.async_futures.items.len);
+}
+
+test "io: process kill reaps the batch waits of its killed tasks" {
+    if (!fiber_supported) return error.SkipZigTest;
+
+    const Waiter = struct {
+        io: Io,
+        handle: Io.net.Socket.Handle,
+
+        fn run(self: *@This()) void {
+            var buffer: [1]u8 = undefined;
+            var data = [_][]u8{&buffer};
+            var storage: [1]Io.Operation.Storage = undefined;
+            var batch = Io.Batch.init(&storage);
+            _ = batch.add(.{ .net_read = .{ .socket_handle = self.handle, .data = &data } });
+            batch.awaitConcurrent(self.io, .none) catch {};
+        }
+    };
+
+    var world = try World.init(task_world_allocator, .{ .seed = 0xBA7, .tick_ns = 10 });
+    defer world.deinit();
+    const sim = try world.simulate(.{ .network = .{ .nodes = 2 } });
+    const client_io = (try sim.envForNode(0)).io();
+    const server_io = (try sim.envForNode(1)).io();
+    var listener = try hostIp4(1, 7000).listen(server_io, .{});
+    const client = try hostIp4(1, 7000).connect(client_io, .{ .mode = .stream });
+    defer client.close(client_io);
+    const server = try listener.accept(server_io);
+
+    var waiter: Waiter = .{ .io = server_io, .handle = server.socket.handle };
+    var future = try Io.concurrent(server_io, Waiter.run, .{&waiter});
+    try client_io.sleep(.fromMilliseconds(1), .awake);
+    const backend = try world_module.internal.ioRuntime(sim).backendForNode(1);
+    try std.testing.expectEqual(@as(usize, 1), backend.resources.batch_waiters.items.len);
+
+    try sim.control.process.kill(1);
+    try std.testing.expectEqual(@as(usize, 0), backend.resources.batch_waiters.items.len);
+    try std.testing.expectEqual(@as(usize, 0), backend.resources.handles.items.len);
+    future.await(server_io);
 }
 
 test "io: process kill sweeps disk op scratch from killed tasks" {
@@ -431,9 +470,9 @@ test "io: process kill sweeps disk op scratch from killed tasks" {
             }
             const backend = world_module.internal.ioRuntime(self.sim).backendForNode(0) catch
                 @panic("missing process backend");
-            self.scratch_before_kill = backend.op_scratch.items.len;
+            self.scratch_before_kill = backend.resources.op_scratch.items.len;
             self.sim.control.process.kill(0) catch @panic("process kill failed");
-            self.scratch_after_kill = backend.op_scratch.items.len;
+            self.scratch_after_kill = backend.resources.op_scratch.items.len;
         }
     };
 
@@ -563,9 +602,9 @@ test "io: task group completion keys are unique across processes" {
 
     const first_backend = try world_module.internal.ioRuntime(sim).backendForNode(0);
     const second_backend = try world_module.internal.ioRuntime(sim).backendForNode(1);
-    try std.testing.expectEqual(@as(usize, 1), first_backend.group_states.items.len);
-    try std.testing.expectEqual(@as(usize, 1), second_backend.group_states.items.len);
-    try std.testing.expect(first_backend.group_states.items[0].id != second_backend.group_states.items[0].id);
+    try std.testing.expectEqual(@as(usize, 1), first_backend.resources.group_states.items.len);
+    try std.testing.expectEqual(@as(usize, 1), second_backend.resources.group_states.items.len);
+    try std.testing.expect(first_backend.resources.group_states.items[0].id != second_backend.resources.group_states.items[0].id);
 
     try first.await(node_zero_io);
     try second.await(node_one_io);
@@ -1047,18 +1086,18 @@ test "io: process futex keys are namespaced by backend" {
     var future = Io.async(client_io, Helper.waitForFlag, .{ client_io, &flag });
     try std.testing.expectError(error.Deadlock, sim.control.runTasksUntilIdle());
     try std.testing.expectEqual(@as(usize, 1), sim.control.blockedTaskCount());
-    try std.testing.expectEqual(@as(usize, 1), world_module.internal.ioRuntime(sim).registry.futex_keys.items.len);
+    try std.testing.expectEqual(@as(usize, 1), world_module.internal.ioRuntime(sim).futexKeyCount());
 
     flag = 1;
     server_io.futexWake(u32, &flag, 1);
     try std.testing.expectError(error.Deadlock, sim.control.runTasksUntilIdle());
     try std.testing.expectEqual(@as(usize, 1), sim.control.blockedTaskCount());
-    try std.testing.expectEqual(@as(usize, 1), world_module.internal.ioRuntime(sim).registry.futex_keys.items.len);
+    try std.testing.expectEqual(@as(usize, 1), world_module.internal.ioRuntime(sim).futexKeyCount());
 
     client_io.futexWake(u32, &flag, 1);
     future.await(client_io);
     try std.testing.expectEqual(@as(usize, 0), sim.control.blockedTaskCount());
-    try std.testing.expectEqual(@as(usize, 0), world_module.internal.ioRuntime(sim).registry.futex_keys.items.len);
+    try std.testing.expectEqual(@as(usize, 0), world_module.internal.ioRuntime(sim).futexKeyCount());
 }
 
 test "io: completed futex waits retire process key records" {
@@ -1083,23 +1122,23 @@ test "io: completed futex waits retire process key records" {
     var second = Io.async(io, Helper.waitForFlag, .{ io, &flag });
     try std.testing.expectError(error.Deadlock, sim.control.runTasksUntilIdle());
     try std.testing.expectEqual(@as(usize, 2), sim.control.blockedTaskCount());
-    try std.testing.expectEqual(@as(usize, 1), world_module.internal.ioRuntime(sim).registry.futex_keys.items.len);
+    try std.testing.expectEqual(@as(usize, 1), world_module.internal.ioRuntime(sim).futexKeyCount());
 
     flag = 1;
     io.futexWake(u32, &flag, 1);
     try std.testing.expectError(error.Deadlock, sim.control.runTasksUntilIdle());
     try std.testing.expectEqual(@as(usize, 1), sim.control.blockedTaskCount());
-    try std.testing.expectEqual(@as(usize, 1), world_module.internal.ioRuntime(sim).registry.futex_keys.items.len);
+    try std.testing.expectEqual(@as(usize, 1), world_module.internal.ioRuntime(sim).futexKeyCount());
 
     io.futexWake(u32, &flag, 1);
     try sim.control.runTasksUntilIdle();
     first.await(io);
     second.await(io);
     try std.testing.expectEqual(@as(usize, 0), sim.control.blockedTaskCount());
-    try std.testing.expectEqual(@as(usize, 0), world_module.internal.ioRuntime(sim).registry.futex_keys.items.len);
+    try std.testing.expectEqual(@as(usize, 0), world_module.internal.ioRuntime(sim).futexKeyCount());
 
     io.futexWake(u32, &flag, 1);
-    try std.testing.expectEqual(@as(usize, 0), world_module.internal.ioRuntime(sim).registry.futex_keys.items.len);
+    try std.testing.expectEqual(@as(usize, 0), world_module.internal.ioRuntime(sim).futexKeyCount());
 }
 
 test "io: process kill retires futex keys for killed waiters" {
@@ -1123,12 +1162,12 @@ test "io: process kill retires futex keys for killed waiters" {
     var future = Io.async(io, Helper.waitForFlag, .{ io, &flag });
     try std.testing.expectError(error.Deadlock, sim.control.runTasksUntilIdle());
     try std.testing.expectEqual(@as(usize, 1), sim.control.blockedTaskCount());
-    try std.testing.expectEqual(@as(usize, 1), world_module.internal.ioRuntime(sim).registry.futex_keys.items.len);
+    try std.testing.expectEqual(@as(usize, 1), world_module.internal.ioRuntime(sim).futexKeyCount());
 
     try sim.control.process.kill(0);
     future.await(io);
     try std.testing.expectEqual(@as(usize, 0), sim.control.blockedTaskCount());
-    try std.testing.expectEqual(@as(usize, 0), world_module.internal.ioRuntime(sim).registry.futex_keys.items.len);
+    try std.testing.expectEqual(@as(usize, 0), world_module.internal.ioRuntime(sim).futexKeyCount());
 }
 
 test "io: disk crash trace failure leaves disk and process state coherent" {
@@ -1215,11 +1254,11 @@ test "io: disk crash closes process-local std.Io.net listeners" {
     const address = Io.net.IpAddress.parseIp4("127.0.0.1", 4573) catch unreachable;
     var server = try address.listen(server_io, .{});
     defer server.deinit(server_io);
-    try std.testing.expectEqual(@as(usize, 1), server_backend.handles.items.len);
+    try std.testing.expectEqual(@as(usize, 1), server_backend.resources.handles.items.len);
 
     try sim.control.disk.crash();
     try sim.control.disk.restart();
-    try std.testing.expectEqual(@as(usize, 0), server_backend.handles.items.len);
+    try std.testing.expectEqual(@as(usize, 0), server_backend.resources.handles.items.len);
 
     try std.testing.expectError(
         error.NetworkDown,
@@ -1464,8 +1503,8 @@ test "io: cross-process await releases the spawning backend closure" {
 
     const server_backend = try world_module.internal.ioRuntime(sim).backendForNode(0);
     const client_backend = try world_module.internal.ioRuntime(sim).backendForNode(1);
-    try std.testing.expectEqual(@as(usize, 0), server_backend.async_closures.items.len);
-    try std.testing.expectEqual(@as(usize, 0), client_backend.async_closures.items.len);
+    try std.testing.expectEqual(@as(usize, 0), server_backend.resources.async_closures.items.len);
+    try std.testing.expectEqual(@as(usize, 0), client_backend.resources.async_closures.items.len);
 
     try sim.control.process.kill(0);
 }
@@ -1693,7 +1732,7 @@ test "io: failed restart rolls back partial process resources" {
     try std.testing.expectError(error.RestartFailed, sim.control.process.restart(0));
 
     const backend = try world_module.internal.ioRuntime(sim).backendForNode(0);
-    try std.testing.expectEqual(@as(usize, 0), backend.handles.items.len);
+    try std.testing.expectEqual(@as(usize, 0), backend.resources.handles.items.len);
     try std.testing.expectEqual(@as(u32, 2), state.kills);
     try std.testing.expectError(error.ProcessKilled, sim.envForNode(0));
     try std.testing.expectError(
@@ -2878,13 +2917,13 @@ test "io: process kill releases a group whose awaiter is suspended" {
     var state: GroupAwaitKillState = .{};
     var outer = try Io.concurrent(io, groupAwaitKillOuter, .{ io, &state });
     try std.testing.expectError(error.Deadlock, sim.control.runTasksUntilIdle());
-    try std.testing.expectEqual(@as(usize, 1), backend.group_states.items.len);
-    try std.testing.expectEqual(@as(usize, 1), backend.group_closures.items.len);
+    try std.testing.expectEqual(@as(usize, 1), backend.resources.group_states.items.len);
+    try std.testing.expectEqual(@as(usize, 1), backend.resources.group_closures.items.len);
 
     try sim.control.process.kill(0);
 
-    try std.testing.expectEqual(@as(usize, 0), backend.group_states.items.len);
-    try std.testing.expectEqual(@as(usize, 0), backend.group_closures.items.len);
+    try std.testing.expectEqual(@as(usize, 0), backend.resources.group_states.items.len);
+    try std.testing.expectEqual(@as(usize, 0), backend.resources.group_closures.items.len);
     outer.await(io);
 }
 
@@ -3302,10 +3341,10 @@ test "io: closed file handles retire backend state" {
     const backend = try world_module.internal.ioRuntime(sim).backendForNode(0);
 
     var file = try Io.Dir.cwd().createFile(io, "retire-file.bin", .{ .read = true });
-    try std.testing.expectEqual(@as(usize, 1), backend.handles.items.len);
+    try std.testing.expectEqual(@as(usize, 1), backend.resources.handles.items.len);
 
     file.close(io);
-    try std.testing.expectEqual(@as(usize, 0), backend.handles.items.len);
+    try std.testing.expectEqual(@as(usize, 0), backend.resources.handles.items.len);
     try std.testing.expectError(error.AccessDenied, file.stat(io));
 }
 
@@ -4583,21 +4622,21 @@ test "io: closed sockets retire backend state" {
 
     const address = Io.net.IpAddress.parseIp4("127.0.0.1", 1244) catch unreachable;
     var server = try address.listen(io, .{});
-    try std.testing.expectEqual(@as(usize, 1), backend.handles.items.len);
+    try std.testing.expectEqual(@as(usize, 1), backend.resources.handles.items.len);
 
     const client = try address.connect(io, .{ .mode = .stream, .protocol = .tcp });
     const accepted = try server.accept(io);
-    try std.testing.expectEqual(@as(usize, 3), backend.handles.items.len);
+    try std.testing.expectEqual(@as(usize, 3), backend.resources.handles.items.len);
 
     client.close(io);
-    try std.testing.expectEqual(@as(usize, 2), backend.handles.items.len);
+    try std.testing.expectEqual(@as(usize, 2), backend.resources.handles.items.len);
     try std.testing.expectError(error.SocketUnconnected, netWrite(io, client.socket.handle, "", &.{""}, 1));
 
     accepted.close(io);
-    try std.testing.expectEqual(@as(usize, 1), backend.handles.items.len);
+    try std.testing.expectEqual(@as(usize, 1), backend.resources.handles.items.len);
 
     server.deinit(io);
-    try std.testing.expectEqual(@as(usize, 0), backend.handles.items.len);
+    try std.testing.expectEqual(@as(usize, 0), backend.resources.handles.items.len);
     try std.testing.expectError(error.SocketNotListening, server.accept(io));
 }
 
@@ -4612,10 +4651,10 @@ test "io: closing listener retires pending unaccepted connections" {
     const address = Io.net.IpAddress.parseIp4("127.0.0.1", 1245) catch unreachable;
     var server = try address.listen(io, .{});
     const client = try address.connect(io, .{ .mode = .stream, .protocol = .tcp });
-    try std.testing.expectEqual(@as(usize, 3), backend.handles.items.len);
+    try std.testing.expectEqual(@as(usize, 3), backend.resources.handles.items.len);
 
     server.deinit(io);
-    try std.testing.expectEqual(@as(usize, 1), backend.handles.items.len);
+    try std.testing.expectEqual(@as(usize, 1), backend.resources.handles.items.len);
     try std.testing.expectError(error.SocketNotListening, server.accept(io));
 
     const chunk: [1][]const u8 = .{"ping"};
@@ -4632,7 +4671,7 @@ test "io: closing listener retires pending unaccepted connections" {
     );
 
     client.close(io);
-    try std.testing.expectEqual(@as(usize, 0), backend.handles.items.len);
+    try std.testing.expectEqual(@as(usize, 0), backend.resources.handles.items.len);
 }
 
 test "io: simulation tcp stream fails closed for unknown addresses" {

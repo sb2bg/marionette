@@ -108,7 +108,7 @@ pub fn Ops(comptime Backend: type) type {
             errdefer listener.pending.deinit(backend.allocator);
 
             const handle = backend.createHandle(.{ .listener = listener }) catch return error.SystemResources;
-            errdefer _ = backend.handles.pop();
+            errdefer _ = backend.resources.handles.pop();
             backend.registerListener(handle, bound_address) catch return error.SystemResources;
             return .{
                 .handle = handle,
@@ -297,9 +297,9 @@ pub fn Ops(comptime Backend: type) type {
             errdefer server.inbox.deinit(listener_backend.allocator);
 
             const client_handle = backend.createHandle(.{ .connection = client }) catch return error.SystemResources;
-            errdefer _ = backend.handles.pop();
+            errdefer _ = backend.resources.handles.pop();
             const server_handle = listener_backend.createHandle(.{ .connection = server }) catch return error.SystemResources;
-            errdefer _ = listener_backend.handles.pop();
+            errdefer _ = listener_backend.resources.handles.pop();
 
             client.peer = .{ .backend = listener_backend, .handle = server_handle };
             server.peer = .{ .backend = backend, .handle = client_handle };

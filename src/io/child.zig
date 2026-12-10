@@ -11,6 +11,7 @@ const builtin = @import("builtin");
 const Io = std.Io;
 
 const pipe_module = @import("pipe.zig");
+const resources = @import("resources.zig");
 const traceField = @import("../world.zig").traceField;
 
 /// Whether the host's `std.process.Child` can describe a simulated child.
@@ -69,6 +70,7 @@ pub const SignalTarget = union(enum) {
 };
 
 pub const Child = struct {
+    owner: resources.Owner,
     arena: std.heap.ArenaAllocator,
     program: *const Program,
     pid: Pid,
@@ -79,7 +81,7 @@ pub const Child = struct {
     signal: ?Signal = null,
     exited: bool = false,
 
-    fn deinit(self: *Child, allocator: std.mem.Allocator) void {
+    pub fn deinit(self: *Child, allocator: std.mem.Allocator) void {
         self.arena.deinit();
         allocator.destroy(self);
     }
@@ -108,7 +110,7 @@ pub fn Ops(comptime Backend: type) type {
         }
 
         fn findChild(backend: *Backend, pid: Pid) ?usize {
-            for (backend.children.items, 0..) |child, index| {
+            for (backend.resources.children.items, 0..) |child, index| {
                 if (child.pid == pid) return index;
             }
             return null;
@@ -118,7 +120,7 @@ pub fn Ops(comptime Backend: type) type {
         /// has not been waited for yet.
         fn groupExists(backend: *Backend, pgid: Pid) bool {
             if (pgid == root_group) return true;
-            for (backend.children.items) |child| {
+            for (backend.resources.children.items) |child| {
                 if (child.pgid == pgid) return true;
             }
             return false;
@@ -134,7 +136,7 @@ pub fn Ops(comptime Backend: type) type {
         fn callerGroup(backend: *Backend) Pid {
             const runtime = backend.task_runtime orelse return root_group;
             const task_id = runtime.currentTaskId() orelse return root_group;
-            for (backend.children.items) |child| {
+            for (backend.resources.children.items) |child| {
                 if (child.task_id == task_id and child.signal == null) return child.pgid;
             }
             return root_group;
@@ -197,6 +199,7 @@ pub fn Ops(comptime Backend: type) type {
 
             const child = backend.allocator.create(Child) catch return error.SystemResources;
             child.* = .{
+                .owner = backend.processOwner(),
                 .arena = .init(backend.allocator),
                 .program = program,
                 .pid = pid,
@@ -239,10 +242,10 @@ pub fn Ops(comptime Backend: type) type {
                 .stdout = stdout.child,
                 .stderr = stderr.child,
             };
-            backend.children.ensureUnusedCapacity(backend.allocator, 1) catch return error.SystemResources;
+            backend.resources.children.ensureUnusedCapacity(backend.allocator, 1) catch return error.SystemResources;
             child.future = backend.io().concurrent(run, .{ backend, child }) catch return error.SystemResources;
             child.task_id = backend.futureTaskId(child.future.any_future.?);
-            backend.children.appendAssumeCapacity(child);
+            backend.resources.children.appendAssumeCapacity(child);
             backend.next_pid += 1;
             backend.world.recordFields("io.process.spawn", &.{
                 traceField("pid", .{ .uint = @intCast(pid) }),
@@ -283,7 +286,7 @@ pub fn Ops(comptime Backend: type) type {
         /// that the target matched.
         pub fn signal(backend: *Backend, target: SignalTarget, which: Signal) usize {
             var matched: usize = 0;
-            for (backend.children.items) |child| {
+            for (backend.resources.children.items) |child| {
                 const hit = switch (target) {
                     .process => |pid| child.pid == pid,
                     .group => |pgid| child.pgid == pgid,
@@ -296,7 +299,7 @@ pub fn Ops(comptime Backend: type) type {
         }
 
         fn reap(backend: *Backend, index: usize, std_child: *std.process.Child) std.process.Child.Term {
-            const child = backend.children.orderedRemove(index);
+            const child = backend.resources.children.orderedRemove(index);
             const code = child.future.await(backend.io());
             const term: std.process.Child.Term = if (child.signal) |sig|
                 .{ .signal = sig.sig() }
@@ -331,7 +334,7 @@ pub fn Ops(comptime Backend: type) type {
             const backend = backendFromUserdata(userdata);
             const pid = std_child.id.?;
             if (findChild(backend, pid)) |index| {
-                try backend.waitFutureDone(backend.children.items[index].future.any_future.?, true);
+                try backend.waitFutureDone(backend.resources.children.items[index].future.any_future.?, true);
                 if (findChild(backend, pid)) |done| return reap(backend, done, std_child);
             }
             release(backend, std_child);
@@ -343,15 +346,15 @@ pub fn Ops(comptime Backend: type) type {
             const backend = backendFromUserdata(userdata);
             const pid = std_child.id.?;
             const index = findChild(backend, pid) orelse return release(backend, std_child);
-            deliver(backend, backend.children.items[index], .term);
-            backend.waitFutureDone(backend.children.items[index].future.any_future.?, false) catch unreachable;
+            deliver(backend, backend.resources.children.items[index], .term);
+            backend.waitFutureDone(backend.resources.children.items[index].future.any_future.?, false) catch unreachable;
             _ = reap(backend, findChild(backend, pid).?, std_child);
         }
 
         /// Frees every child after its node's tasks were killed.
         pub fn discardChildren(backend: *Backend) void {
-            for (backend.children.items) |child| child.deinit(backend.allocator);
-            backend.children.clearRetainingCapacity();
+            for (backend.resources.children.items) |child| child.deinit(backend.allocator);
+            backend.resources.children.clearRetainingCapacity();
         }
     };
 }

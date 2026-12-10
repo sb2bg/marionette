@@ -59,7 +59,7 @@ pub fn Ops(comptime Backend: type) type {
             errdefer backend.allocator.destroy(listener);
             listener.* = .{ .address = address.*, .node = node, .backlog = options.kernel_backlog };
             const handle = backend.createHandle(.{ .listener = listener }) catch return error.SystemResources;
-            errdefer _ = backend.handles.pop();
+            errdefer _ = backend.resources.handles.pop();
             const bound = engine.listen(node, address.*, options.kernel_backlog, @intCast(handle)) catch |err| return switch (err) {
                 error.AddressInUse => error.AddressInUse,
                 error.AddressUnavailable => error.AddressUnavailable,
