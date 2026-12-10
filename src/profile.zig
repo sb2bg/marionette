@@ -230,10 +230,11 @@ pub const SimProfile = struct {
     }
 
     /// Apply the profile's runtime fault controls to a live simulation:
-    /// disk faults, the four network fault surfaces when a network is
-    /// configured, and process dynamics on every node.
+    /// disk faults on every storage domain, the four network fault surfaces
+    /// when a network is configured, and process dynamics on every node.
     pub fn apply(self: SimProfile, control: env_module.SimControl) !void {
-        try control.disk.setFaults(self.disk_faults);
+        const storage = control.world.storage_domains orelse return error.InvalidNode;
+        for (storage.disks) |disk| try disk.control().setFaults(self.disk_faults);
 
         if (self.simulate.network != null) {
             try control.network.setLossiness(self.network_loss);

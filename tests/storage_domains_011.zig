@@ -287,3 +287,39 @@ test "011: invalid host counts are rejected before constructing storage domains"
     const sim = try simulate(&world, .{ .nodes = 2 });
     try writeFile((try sim.envForNode(1)).io(), "healthy", "LIVE", false);
 }
+
+test "011: deleting a file on one host leaves another host's open handles alone" {
+    var world = try mar.World.init(std.testing.allocator, .{ .seed = 31 });
+    defer world.deinit();
+    const sim = try simulate(&world, .{ .nodes = 2 });
+    const a = (try sim.envForNode(0)).io();
+    const b = (try sim.envForNode(1)).io();
+
+    // Each host's first file takes the first slot in its own domain.
+    try writeFile(a, "doomed", "AAAA", false);
+    try writeFile(b, "kept", "BBBB", false);
+    var kept = try std.Io.Dir.cwd().openFile(b, "kept", .{});
+    defer kept.close(b);
+
+    try std.Io.Dir.cwd().deleteFile(a, "doomed");
+    var buffer: [4]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 4), try kept.readPositionalAll(b, &buffer, 0));
+    try std.testing.expectEqualStrings("BBBB", &buffer);
+}
+
+test "011: a profile's disk faults reach every host's storage domain" {
+    const profile: mar.SimProfile = .{
+        .kind = .baseline,
+        .simulate = .{ .network = .{ .nodes = 3 }, .disk = .{ .sector_size = 4 } },
+        .disk_faults = .{ .write_error_rate = .always() },
+    };
+    var world = try mar.World.init(std.testing.allocator, .{ .seed = 32 });
+    defer world.deinit();
+    const sim = try world.simulate(profile.simulateOptions());
+    try profile.apply(sim.control);
+    for (0..3) |node| {
+        // Creating the file is already a disk write, so it fails first.
+        const io = (try sim.envForNode(@intCast(node))).io();
+        if (writeFile(io, "f", "abcd", false)) |_| return error.TestUnexpectedResult else |_| {}
+    }
+}

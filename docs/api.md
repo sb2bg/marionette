@@ -236,8 +236,9 @@ The flat names remain as aliases until the first stabilization candidate.
 ## Profiles And Metadata
 
 `SimProfile` expands named workload profiles into simulate options, tags, and
-typed replay attributes. `runAttribute(key, value)` accepts strings, integers,
-booleans, and floats.
+typed replay attributes. `apply(control)` sets its runtime faults, with its
+disk faults on every storage domain. `runAttribute(key, value)` accepts
+strings, integers, booleans, and floats.
 
 ## Traces And Summaries
 

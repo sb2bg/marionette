@@ -27,6 +27,10 @@ domain, shared only on request.
   every storage domain and restarts each crashed domain that holds a core host
   before reviving its processes; non-core domains stay crashed. Invalid host
   counts fail before storage domains are allocated.
+- **Domains stay independent everywhere.** Deleting a file on one host no
+  longer closes an unrelated open file on another host whose file happened to
+  share its slot in its own domain, and `SimProfile.apply` sets the profile's
+  disk faults on every storage domain instead of only host 0's.
 
 - **Breaking: per-host storage by default.** With a network, every host gets
   its own simulated disk (`SimNetworkOptions.storage = .per_host`), so hosts

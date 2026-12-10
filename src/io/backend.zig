@@ -1702,7 +1702,11 @@ pub const Backend = struct {
 
     pub fn discardFileIdentity(self: *Backend, index: usize) void {
         if (self.process_registry) |registry| {
-            for (registry.backends) |*backend| backend.closeFileHandlesForIndex(index);
+            // File indices name entries of one domain's file store; another
+            // domain's same index is an unrelated file.
+            for (registry.backends) |*backend| {
+                if (backend.storage_domain == self.storage_domain) backend.closeFileHandlesForIndex(index);
+            }
         } else self.closeFileHandlesForIndex(index);
         self.discardFileMeta(index);
     }
