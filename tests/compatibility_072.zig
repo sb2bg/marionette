@@ -337,7 +337,7 @@ fn withoutClassified011Events(allocator: std.mem.Allocator, current: []const u8)
 test "0.11 compatibility: fixtures change only the disk revision and the removed legacy network" {
     inline for (.{ "process", "reduced" }) |name| {
         inline for (.{ "-trace.txt", "-replay.json", "-manifest.json" }) |suffix| {
-            const previous = @embedFile("fixtures/0.10.1/" ++ name ++ suffix);
+            const previous = @embedFile("fixtures/0.10.0-revision5/" ++ name ++ suffix);
             const current = @embedFile("fixtures/0.11.0/" ++ name ++ suffix);
             const model = try std.mem.replaceOwned(u8, std.testing.allocator, current, "contract=portable_v2 version=6", "contract=portable_v2 version=5");
             defer std.testing.allocator.free(model);
@@ -352,11 +352,11 @@ test "0.11 compatibility: fixtures change only the disk revision and the removed
     }
 }
 
-test "0.10.1 compatibility: unchanged workloads differ only in disk revision" {
+test "0.11 compatibility: disk revision 5 changes only the disk revision" {
     inline for (.{ "process", "reduced" }) |name| {
         inline for (.{ "-trace.txt", "-replay.json", "-manifest.json" }) |suffix| {
             const previous = @embedFile("fixtures/0.10.0/" ++ name ++ suffix);
-            const current = @embedFile("fixtures/0.10.1/" ++ name ++ suffix);
+            const current = @embedFile("fixtures/0.10.0-revision5/" ++ name ++ suffix);
             const model = try std.mem.replaceOwned(u8, std.testing.allocator, current, "contract=portable_v2 version=5", "contract=portable_v2 version=4");
             defer std.testing.allocator.free(model);
             const compact = try std.mem.replaceOwned(u8, std.testing.allocator, model, "\"disk_version\":5", "\"disk_version\":4");

@@ -30,7 +30,7 @@ Model version 2 corrects typed-endpoint holds, slow faults, per-path ordering,
 full-range TCP jitter, and RTT sampling. Model version 3 preserves raw
 application deadlines when scheduler waits round up to a tick. Model version 4
 wakes all pending batch reads and writes when their local socket closes.
-Model version 5 (0.10.1) drops a handshake's final `ACK` while the accept
+Model version 5 (0.11) drops a handshake's final `ACK` while the accept
 queue is full and resets a connection when data arrives after `close`.
 Capsules recorded under earlier versions, including 0.10.0's version 4,
 require their pinned build.

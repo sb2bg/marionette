@@ -67,10 +67,10 @@ erase a later write even without a reorder fault. Revision 3 preserves their
 issue order unless a reorder fault reverses the surviving operations.
 Revision 4 excludes the sector adapter’s internal read for a partial write
 from read-error and corrupt-read injection. Application reads still draw
-both faults. Revision 5 (0.10.1) checks room for a whole write before
-zero-filling a gap past end of file, and directory handles stat the
-directory they opened rather than whatever their path now names. Revision 6
-(0.11) damages every byte of a corrupt sector and tears a torn write at a
+both faults. Revisions 5 and 6 ship in 0.11. Revision 5 checks room for a
+whole write before zero-filling a gap past end of file, and directory handles
+stat the directory they opened rather than whatever their path now names.
+Revision 6 damages every byte of a corrupt sector and tears a torn write at a
 seeded sector boundary. Earlier capsules replay on their original pinned
 builds.
 

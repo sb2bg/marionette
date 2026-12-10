@@ -84,7 +84,7 @@ domain, shared only on request.
   under `tcp_v1`. The 0.11 compatibility fixtures for the process scenario
   were regenerated: its two hosts gain a `network.model` event and a
   `tcp.machine_crash` at the disk crash, and the test classifies exactly
-  those changes against 0.10.1.
+  those changes against the revision 5 fixtures.
 
 - **Breaking: per-host storage by default.** With a network, every host gets
   its own simulated disk (`SimNetworkOptions.storage = .per_host`), so hosts
@@ -112,11 +112,13 @@ domain, shared only on request.
   host among three, explicitly shared hosts failing together, layout
   validation and encoding, and sweeps aimed at one host.
 
-## v0.10.1 - Unreleased
-
-- **Disk model revision 5 and network semantic version 5.** The fixes below
-  change what the same decisions replay to, so replay and reduction reject
-  capsules recorded with 0.10.0 instead of misreplaying them.
+- **Breaking: disk model revision 5 and network semantic version 5.** The
+  fixes below, planned as 0.10.1 and folded into this release, change what
+  the same decisions replay to, so replay and reduction reject capsules
+  recorded with 0.10.0 instead of misreplaying them. Revision 6 above builds
+  on revision 5. `tests/regressions_011.zig` holds the regressions, and
+  `tests/fixtures/0.10.0-revision5` shows the 0.10.0 workloads change only
+  in their disk revision.
 - **Data that arrives after `close` resets the connection.** Under `tcp_v1`,
   a socket in `FIN_WAIT` that can no longer read (closed, or shut down in
   both directions) used to accept new data, so the peer's writes succeeded
