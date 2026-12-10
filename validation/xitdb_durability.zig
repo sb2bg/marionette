@@ -4,6 +4,7 @@
 //! input, so each run replays from its capsule.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const mar = @import("marionette");
 const xitdb = @import("xitdb");
 
@@ -12,8 +13,13 @@ const MaxReadBytes = 8 * 1024;
 const KeyCount = 8;
 const TransactionCount = 16;
 const MaxOpsPerTransaction = 4;
-const SweepSeeds = 64;
-const DataProbeSweepSeeds = 64;
+// Unoptimized xitdb and simulator code runs these sweeps about 100 times
+// slower than a release build. Debug runs a few seeds to catch mode-dependent
+// bugs; ReleaseSafe and ReleaseFast run every seed.
+const debug_build = builtin.mode == .debug;
+const SweepSeeds = if (debug_build) 8 else 64;
+const DataProbeSweepSeeds = if (debug_build) 8 else 64;
+const CrashScanSeeds = if (debug_build) 1 else 4;
 const DataProbeWarmupTransactions = 16;
 const DB = xitdb.Database(.file, HashInt);
 // xitdb writes the top-level committed file_size at
@@ -1194,7 +1200,7 @@ test "xitdb unacknowledged victim survives whole when the crash follows its comm
     // must accept that whole transaction and still reject any partial one.
     const allocator = std.testing.allocator;
     var survived: usize = 0;
-    for (0..4) |i| {
+    for (0..CrashScanSeeds) |i| {
         const seed = 0x5C0F_0000 + @as(u64, @intCast(i));
         var plan = try makeFuzzPlan(allocator, seed, 2);
         defer plan.deinit(allocator);
@@ -1223,7 +1229,7 @@ test "xitdb fuzzer rejects the former sub-field torn header artifact" {
     try std.testing.expect(committedSizeHeaderCrossesSector(7));
 
     var windows: usize = 0;
-    for (0..4) |i| {
+    for (0..CrashScanSeeds) |i| {
         const seed = 0x5421_0000 + @as(u64, @intCast(i));
         var plan = try makeFuzzPlan(allocator, seed, 2);
         defer plan.deinit(allocator);

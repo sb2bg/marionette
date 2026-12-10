@@ -629,19 +629,27 @@ test "campaign: a killed campaign's journal loads with no stop reason" {
     try std.testing.expectEqual(stopped.planned_cases, loaded.planned_cases);
 }
 
+// The sweep reruns the whole workload once per allocation, so its cost grows
+// with the square of the allocation count. This seed reaches the same shape
+// as 12 cases of the default seed in 4: the stopped run passes case 0, and the
+// resumed run reduces 3 failures with 2 distinct identities.
+const allocation_seed = 0xCA42;
+const allocation_cases = 4;
+
 fn allocationCase(allocator: std.mem.Allocator) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var stopped = try mar.runCampaign(buggyConfig(allocator), .{
+    const config: BuggyConfig = .{ .allocator = allocator, .seed = allocation_seed };
+    var stopped = try mar.runCampaign(config, .{
         .io = std.testing.io,
-        .cases = 12,
+        .cases = allocation_cases,
         .time_budget_ns = 1,
         .artifacts = artifacts(tmp.dir, "campaign", false),
     });
     stopped.deinit();
-    var resumed = try mar.runCampaign(buggyConfig(allocator), .{
+    var resumed = try mar.runCampaign(config, .{
         .io = std.testing.io,
-        .cases = 12,
+        .cases = allocation_cases,
         .reduction = .{},
         .artifacts = artifacts(tmp.dir, "campaign", true),
     });
@@ -650,6 +658,31 @@ fn allocationCase(allocator: std.mem.Allocator) !void {
     defer dir.close(std.testing.io);
     var loaded = try mar.loadCampaignSummary(allocator, std.testing.io, dir);
     loaded.deinit();
+}
+
+test "campaign: the allocation-failure workload retains and reduces distinct failures" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const config: BuggyConfig = .{ .allocator = std.testing.allocator, .seed = allocation_seed };
+    var stopped = try mar.runCampaign(config, .{
+        .io = std.testing.io,
+        .cases = allocation_cases,
+        .time_budget_ns = 1,
+        .artifacts = artifacts(tmp.dir, "campaign", false),
+    });
+    defer stopped.deinit();
+    try std.testing.expectEqual(@as(u64, 1), stopped.executed_cases);
+    try std.testing.expectEqual(@as(u64, 0), stopped.failed_cases);
+    var resumed = try mar.runCampaign(config, .{
+        .io = std.testing.io,
+        .cases = allocation_cases,
+        .reduction = .{},
+        .artifacts = artifacts(tmp.dir, "campaign", true),
+    });
+    defer resumed.deinit();
+    try std.testing.expectEqual(@as(u64, 1), resumed.start_case);
+    try std.testing.expectEqual(@as(u64, 3), resumed.failed_cases);
+    try std.testing.expectEqual(@as(usize, 2), resumed.failures.len);
 }
 
 test "campaign: allocation failure releases retained and resumed state" {
