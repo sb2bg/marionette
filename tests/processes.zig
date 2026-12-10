@@ -71,6 +71,7 @@ const programs = [_]mar.process.Program{
     .{ .name = "hello", .main = hello },
     .{ .name = "show", .main = show },
     .{ .name = "parent", .main = parent },
+    .{ .name = "two words", .main = exitWith },
 };
 
 fn readAll(io: std.Io, file: std.Io.File, buffer: []u8) ![]u8 {
@@ -300,5 +301,39 @@ test "a node kill ends the node's children" {
     try sim.control.process.restart(0);
     var restarted = try std.process.spawn(io, .{ .argv = &.{ "exit", "0" } });
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try restarted.wait(io));
+    try sim.control.checkResources();
+}
+
+test "a child may join only a process group that exists" {
+    var world = try mar.World.init(std.testing.allocator, .{ .seed = 11 });
+    defer world.deinit();
+    const sim = try simulate(&world);
+    const io = sim.env.io();
+
+    try std.testing.expectError(error.PermissionDenied, std.process.spawn(io, .{ .argv = &.{"sleep"}, .pgid = 4242 }));
+    var leader = try std.process.spawn(io, .{ .argv = &.{"sleep"}, .pgid = 0 });
+    const group = leader.id.?;
+    var member = try std.process.spawn(io, .{ .argv = &.{"sleep"}, .pgid = group });
+    try sim.signal(0, .{ .group = group }, .term);
+    _ = try leader.wait(io);
+    _ = try member.wait(io);
+    // Once every member is reaped, the group no longer exists.
+    try std.testing.expectError(error.PermissionDenied, std.process.spawn(io, .{ .argv = &.{"sleep"}, .pgid = group }));
+    try sim.control.checkResources();
+}
+
+test "process events escape program names and record how a child ended" {
+    var world = try mar.World.init(std.testing.allocator, .{ .seed = 12 });
+    defer world.deinit();
+    const sim = try simulate(&world);
+    const io = sim.env.io();
+
+    var child = try std.process.spawn(io, .{ .argv = &.{ "two words", "7" } });
+    const pid = child.id.?;
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 7 }, try child.wait(io));
+    var expected: [96]u8 = undefined;
+    try mar.expectTraceContains(world.traceBytes(), try std.fmt.bufPrint(&expected, "io.process.spawn pid={d} pgid=1 program=two%20words", .{pid}));
+    try mar.expectTraceContains(world.traceBytes(), try std.fmt.bufPrint(&expected, "io.process.exit pid={d} term=exited code=7", .{pid}));
+    try std.testing.expectEqual(null, world.recordingFailure());
     try sim.control.checkResources();
 }

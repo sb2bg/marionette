@@ -10,6 +10,13 @@ itself reported. Events follow process order and deterministic handle-table
 order. These additive events consume no random decisions. A successful
 explicit checkpoint emits no events.
 
+Simulated child processes add `io.process.spawn pid=<id> pgid=<id>
+program=<escaped-name>` when `std.process.spawn` starts one, and
+`io.process.exit pid=<id> term=exited code=<u8>` or `io.process.exit
+pid=<id> term=signal signal=<hup|int|term|kill>` when `Child.wait` or
+`Child.kill` reaps it. A child that a node kill discards records no exit.
+These additive events consume no random decisions.
+
 The trace is Marionette's human-readable explanatory artifact and a
 byte-identical replay check. The typed [decision tape](decision-tapes.md)
 controls exact choice replay; the trace verifies and explains the resulting

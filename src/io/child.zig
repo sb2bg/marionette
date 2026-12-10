@@ -11,6 +11,7 @@ const builtin = @import("builtin");
 const Io = std.Io;
 
 const pipe_module = @import("pipe.zig");
+const traceField = @import("../world.zig").traceField;
 
 /// Whether the host's `std.process.Child` can describe a simulated child.
 pub const supported = switch (builtin.os.tag) {
@@ -113,6 +114,16 @@ pub fn Ops(comptime Backend: type) type {
             return null;
         }
 
+        /// Whether `pgid` names the root group or the group of a child that
+        /// has not been waited for yet.
+        fn groupExists(backend: *Backend, pgid: Pid) bool {
+            if (pgid == root_group) return true;
+            for (backend.children.items) |child| {
+                if (child.pgid == pgid) return true;
+            }
+            return false;
+        }
+
         /// Whether a child with `pid` has not been waited for yet.
         pub fn isUnreaped(backend: *Backend, pid: i64) bool {
             return findChild(backend, @intCast(pid)) != null;
@@ -180,6 +191,9 @@ pub fn Ops(comptime Backend: type) type {
             const program = findProgram(backend, name) orelse return error.FileNotFound;
             const pid = backend.next_pid;
             const pgid = if (options.pgid) |requested| if (requested == 0) pid else requested else callerGroup(backend);
+            // As setpgid(2) fails with EPERM, a child may join only a group
+            // that exists.
+            if (pgid != pid and !groupExists(backend, pgid)) return error.PermissionDenied;
 
             const child = backend.allocator.create(Child) catch return error.SystemResources;
             child.* = .{
@@ -230,7 +244,11 @@ pub fn Ops(comptime Backend: type) type {
             child.task_id = backend.futureTaskId(child.future.any_future.?);
             backend.children.appendAssumeCapacity(child);
             backend.next_pid += 1;
-            backend.world.record("io.process.spawn pid={} pgid={} program={s}", .{ pid, pgid, program.name }) catch {};
+            backend.world.recordFields("io.process.spawn", &.{
+                traceField("pid", .{ .uint = @intCast(pid) }),
+                traceField("pgid", .{ .uint = @intCast(pgid) }),
+                traceField("program", .{ .text = program.name }),
+            }) catch |err| backend.world.latchRecordingFailure(err);
             return .{
                 .id = pid,
                 .thread_handle = {},
@@ -284,7 +302,15 @@ pub fn Ops(comptime Backend: type) type {
                 .{ .signal = sig.sig() }
             else
                 .{ .exited = code };
-            backend.world.record("io.process.exit pid={} term={s}", .{ child.pid, @tagName(term) }) catch {};
+            backend.world.recordFields("io.process.exit", &.{
+                traceField("pid", .{ .uint = @intCast(child.pid) }),
+                traceField("term", .{ .literal = @tagName(term) }),
+                switch (term) {
+                    .exited => |exit_code| traceField("code", .{ .uint = exit_code }),
+                    .signal => traceField("signal", .{ .literal = @tagName(child.signal.?) }),
+                    else => unreachable,
+                },
+            }) catch |err| backend.world.latchRecordingFailure(err);
             child.deinit(backend.allocator);
             release(backend, std_child);
             return term;

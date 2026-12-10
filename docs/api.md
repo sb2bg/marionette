@@ -231,7 +231,9 @@ Stdio are simulated pipes:
 - `.file` is unsupported.
 
 A child spawned with `pgid = 0` leads a new process group. Otherwise it joins
-the given group, or the group of the program that spawned it.
+the given group, or the group of the program that spawned it. As with
+`setpgid`, joining a group that no unreaped child belongs to fails with
+`PermissionDenied`; group `1` holds every task that is not a simulated child.
 `sim.signal(node, .{ .process = pid }, signal)` or `.{ .group = pgid }` ends
 the selected children: Marionette closes their stdio and cancels their tasks.
 `Child.wait` then reports `.signal`. A program must return once an `Io` call

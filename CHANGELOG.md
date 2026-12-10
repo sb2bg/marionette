@@ -34,7 +34,11 @@ domain, shared only on request.
 - **Simulated child processes.** `std.process.spawn`, `Child.wait`, and
   `Child.kill` run Zig functions registered with `Sim.installPrograms` as
   child processes, with simulated pipes for stdio. `Sim.signal` signals a
-  child or a process group. See [Child Processes](docs/api.md#child-processes).
+  child or a process group. Joining a process group that does not exist
+  fails with `PermissionDenied`, as `setpgid` does. Spawn and reap record
+  `io.process.spawn` and `io.process.exit`, and a failure to record them
+  fails the run instead of dropping the event. See
+  [Child Processes](docs/api.md#child-processes).
 
 - **Breaking: per-host storage by default.** With a network, every host gets
   its own simulated disk (`SimNetworkOptions.storage = .per_host`), so hosts
