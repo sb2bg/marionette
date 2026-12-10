@@ -5804,7 +5804,7 @@ test "io: closing a pipe end that a task waits on wakes the task before the end 
     const ends = try pipe_ops.create(backend, test_owner, .reader, true, true);
     var future = try Io.concurrent(io, Reader.run, .{ io, ends.read.? });
     try io.sleep(.fromMilliseconds(1), .awake);
-    try std.testing.expectEqual(@as(usize, 1), backend.pipeEnd(ends.read.?.handle).?.waiters);
+    try std.testing.expect(backend.hasPipeWait(backend.pipeEnd(ends.read.?.handle).?));
 
     ends.read.?.close(io);
     try std.testing.expect(backend.pipeEnd(ends.read.?.handle) != null);

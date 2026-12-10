@@ -220,8 +220,11 @@ no program matches. With `exe = .explicit`, the explicit path takes the place
 of `argv[0]`. The program runs as a task on the spawning node, so a node
 kill also ends its children. `Io.Dir.cwd()` in the program's own task names
 its working directory: `cwd = .{ .path = ... }` resolves against the
-spawner's, and `.inherit` keeps it. Tasks the program starts resolve against
-the node's root.
+spawner's, and `.inherit` keeps it. Spawn fails with `FileNotFound` or
+`NotDir` when the path names no directory. Absolute paths start at the
+node's root, and tasks the program starts resolve against the root too.
+When the program returns, the files, sockets, and directories its own task
+opened close, and their locks release.
 
 Stdio are simulated pipes:
 
@@ -233,7 +236,9 @@ Stdio are simulated pipes:
 - `.ignore` and `.close` give the child an empty stdin and discard its output.
 - `.inherit` gives the child an empty stdin. Its stdout and stderr go to
   `sim.inheritedOutput(node)`.
-- `.file` is unsupported.
+- `.file` is unsupported, as are `exe = .file`, `start_suspended`, and
+  inherited handles. They fail with `OperationUnsupported` and record
+  `io.unmodeled`, so a run with `strict_capabilities` fails.
 
 A child spawned with `pgid = 0` leads a new process group. Otherwise it joins
 the given group, or the group of the program that spawned it. As with
@@ -247,9 +252,11 @@ ignore `.term`. `Child.kill` sends `.term` and waits, as it does on a real
 system.
 
 `Child.wait` closes the parent's stdio and sets `id` and the stdio fields to
-null, as on a real system. After a node kill, `Child.wait` reports `.unknown`,
-and spawn on that node fails with `OperationUnsupported` until the node
-restarts.
+null, as on a real system. A node kill closes the child's pipes: a caller
+outside the node, such as the harness, that waits on one fails with
+`NotOpenForReading` or `NotOpenForWriting`. After a node kill, `Child.wait`
+reports `.unknown`, and spawn on that node fails with `OperationUnsupported`
+until the node restarts.
 
 `sim.installPrograms` keeps the slice, so the programs must outlive the
 simulation. `sim.inheritedOutput` grows without limit, and further child

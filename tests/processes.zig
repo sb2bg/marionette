@@ -75,6 +75,23 @@ fn parent(context: *Context) u8 {
     };
 }
 
+/// Takes an exclusive lock on `lock` and exits without closing it.
+fn locker(context: *Context) u8 {
+    _ = std.Io.Dir.cwd().createFile(context.io, "lock", .{ .lock = .exclusive }) catch return 1;
+    return 0;
+}
+
+/// Prints the real paths of "/" and ".".
+fn where(context: *Context) u8 {
+    var buffer: [64]u8 = undefined;
+    const root = std.Io.Dir.cwd().realPathFile(context.io, "/", &buffer) catch return 1;
+    context.stdout.writeStreamingAll(context.io, buffer[0..root]) catch return 1;
+    context.stdout.writeStreamingAll(context.io, " ") catch return 1;
+    const here = std.Io.Dir.cwd().realPathFile(context.io, ".", &buffer) catch return 2;
+    context.stdout.writeStreamingAll(context.io, buffer[0..here]) catch return 1;
+    return 0;
+}
+
 const programs = [_]mar.process.Program{
     .{ .name = "cat", .main = cat },
     .{ .name = "exit", .main = exitWith },
@@ -86,6 +103,8 @@ const programs = [_]mar.process.Program{
     .{ .name = "slow", .main = slow },
     .{ .name = "touch", .main = touch },
     .{ .name = "parent", .main = parent },
+    .{ .name = "locker", .main = locker },
+    .{ .name = "where", .main = where },
     .{ .name = "two words", .main = exitWith },
 };
 
@@ -136,6 +155,7 @@ test "a child receives its working directory and environment" {
     var environ: std.process.Environ.Map = .init(std.testing.allocator);
     defer environ.deinit();
     try environ.put("NAME", "value");
+    try std.Io.Dir.cwd().createDir(io, "work", .default_dir);
     var child = try std.process.spawn(io, .{
         .argv = &.{"show"},
         .cwd = .{ .path = "/work" },
@@ -394,4 +414,70 @@ test "process events escape program names and record how a child ended" {
     try mar.expectTraceContains(world.traceBytes(), try std.fmt.bufPrint(&expected, "io.process.exit pid={d} term=exited code=7", .{pid}));
     try std.testing.expectEqual(null, world.recordingFailure());
     try sim.control.checkResources();
+}
+
+test "a child's files and locks close when it exits" {
+    var world = try mar.World.init(std.testing.allocator, .{ .seed = 23 });
+    defer world.deinit();
+    const sim = try simulate(&world);
+    const io = sim.env.io();
+
+    var child = try std.process.spawn(io, .{ .argv = &.{"locker"} });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try child.wait(io));
+    // The parent used to get WouldBlock: the exited child still held it.
+    const file = try std.Io.Dir.cwd().createFile(io, "lock", .{ .lock = .exclusive, .lock_nonblocking = true });
+    file.close(io);
+    try sim.control.checkResources();
+}
+
+test "spawn rejects a working directory that is missing or no directory" {
+    var world = try mar.World.init(std.testing.allocator, .{ .seed = 29 });
+    defer world.deinit();
+    const sim = try simulate(&world);
+    const io = sim.env.io();
+
+    try std.testing.expectError(error.FileNotFound, std.process.spawn(io, .{ .argv = &.{"touch"}, .cwd = .{ .path = "missing" } }));
+    const file = try std.Io.Dir.cwd().createFile(io, "plain", .{});
+    file.close(io);
+    try std.testing.expectError(error.NotDir, std.process.spawn(io, .{ .argv = &.{"touch"}, .cwd = .{ .path = "plain" } }));
+    // Neither ran: no marker anywhere.
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, "marker", .{}));
+    try sim.control.checkResources();
+}
+
+test "a child's absolute real paths start at the root" {
+    var world = try mar.World.init(std.testing.allocator, .{ .seed = 31 });
+    defer world.deinit();
+    const sim = try simulate(&world);
+    const io = sim.env.io();
+
+    try std.Io.Dir.cwd().createDir(io, "work", .default_dir);
+    var child = try std.process.spawn(io, .{ .argv = &.{"where"}, .cwd = .{ .path = "/work" }, .stdout = .pipe });
+    var buffer: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("/ /work", try readAll(io, child.stdout.?, &buffer));
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try child.wait(io));
+}
+
+const SuspendedSpawn = struct {
+    fn init(sim: mar.Sim) @This() {
+        sim.installPrograms(&programs);
+        return .{};
+    }
+
+    fn scenario(case: *mar.SimCase(@This())) !void {
+        // Code that falls back when it cannot start a child suspended.
+        _ = std.process.spawn(case.env().io(), .{ .argv = &.{"sleep"}, .start_suspended = true }) catch {};
+    }
+};
+
+test "strict capabilities flag an unsupported spawn option even when it is handled" {
+    var strict = try mar.runSimCase(.{
+        .allocator = std.testing.allocator,
+        .simulate = mar.World.SimulateOptions{ .strict_capabilities = true },
+        .init = SuspendedSpawn.init,
+        .scenario = SuspendedSpawn.scenario,
+    });
+    defer strict.deinit();
+    try std.testing.expectEqual(mar.RunFailureKind.unsupported_operation, strict.failed.kind);
+    try std.testing.expectEqualStrings("process_spawn_start_suspended", strict.failed.error_name.?);
 }

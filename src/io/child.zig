@@ -83,6 +83,9 @@ pub const Child = struct {
     cwd_path: []const u8,
     signal: ?Signal = null,
     exited: bool = false,
+    /// A node stop discarded it. Its program may still be running on the
+    /// task that triggered the stop, so it must not touch the node.
+    discarded: bool = false,
 
     pub fn deinit(self: *Child, allocator: std.mem.Allocator) void {
         self.arena.deinit();
@@ -145,6 +148,16 @@ pub fn Ops(comptime Backend: type) type {
             return ".";
         }
 
+        /// The process ID of the program whose own task is calling, if any.
+        pub fn callerPid(backend: *Backend) ?i64 {
+            const runtime = backend.task_runtime orelse return null;
+            const task_id = runtime.currentTaskId() orelse return null;
+            for (backend.resources.children.items) |child| {
+                if (child.task_id == task_id) return child.pid;
+            }
+            return null;
+        }
+
         /// The process group of the calling task: its program's group, or
         /// the root group outside of a program.
         fn callerGroup(backend: *Backend) Pid {
@@ -171,22 +184,77 @@ pub fn Ops(comptime Backend: type) type {
             switch (stdio) {
                 .pipe => {
                     const ends = pipe_ops.create(backend, owner, .reader, true, true) catch return error.SystemResources;
-                    return if (child_reads)
+                    const result: Stdio = if (child_reads)
                         .{ .parent = ends.write.?, .child = ends.read.? }
                     else
                         .{ .parent = ends.read.?, .child = ends.write.? };
+                    return childOwned(backend, result);
                 },
                 .ignore, .inherit, .close => {
                     if (child_reads) {
                         const ends = pipe_ops.create(backend, owner, .reader, true, false) catch return error.SystemResources;
-                        return .{ .child = ends.read.? };
+                        return childOwned(backend, .{ .child = ends.read.? });
                     }
                     const sink: pipe_module.Sink = if (stdio == .inherit) .inherited else .discard;
                     const ends = pipe_ops.create(backend, owner, sink, false, true) catch return error.SystemResources;
-                    return .{ .child = ends.write.? };
+                    return childOwned(backend, .{ .child = ends.write.? });
                 },
-                .file => return error.OperationUnsupported,
+                .file => {
+                    backend.unmodeled("process_spawn_stdio_file");
+                    return error.OperationUnsupported;
+                },
             }
+        }
+
+        /// The child's end closes when the child ends, not when the program
+        /// that spawned it does.
+        fn childOwned(backend: *Backend, stdio: Stdio) Stdio {
+            backend.untagProgramHandle(stdio.child.handle);
+            return stdio;
+        }
+
+        /// Notes an option the simulator does not model, so strict runs fail, and
+        /// rejects it.
+        fn unsupported(backend: *Backend, comptime operation: []const u8) std.process.SpawnError {
+            backend.unmodeled(operation);
+            return error.OperationUnsupported;
+        }
+
+        /// Resolves `path` against the caller's working directory into
+        /// operation scratch, and checks that it names a directory.
+        fn checkedCwd(backend: *Backend, path: []const u8) std.process.SpawnError![]u8 {
+            const resolved = backend.resolvePathAlloc(Io.Dir.cwd(), path, .directory) catch |err| return switch (err) {
+                error.OutOfMemory => error.SystemResources,
+                error.InvalidPath, error.DirectoryRemoved => error.FileNotFound,
+                error.InvalidDirHandle => error.NotDir,
+            };
+            defer backend.allocator.free(resolved);
+            const scratch = backend.allocOpScratch(resolved.len) catch return error.SystemResources;
+            errdefer backend.freeOpScratch(scratch);
+            @memcpy(scratch, resolved);
+            // Spawn is no cancellation point, as on a real system.
+            const io = backend.io();
+            const protection = Io.swapCancelProtection(io, .blocked);
+            defer _ = Io.swapCancelProtection(io, protection);
+            if (backend.statDirectory(scratch)) |stat| {
+                if (stat != null) return scratch;
+            } else |err| return diskSpawnError(err);
+            // A path that exists but is no directory is NotDir.
+            _ = backend.disk.stat(.{ .path = scratch }) catch |err| return switch (err) {
+                error.FileNotFound => error.FileNotFound,
+                else => diskSpawnError(err),
+            };
+            return error.NotDir;
+        }
+
+        fn diskSpawnError(err: anyerror) std.process.SpawnError {
+            return switch (err) {
+                error.FileNotFound => error.FileNotFound,
+                error.NotDir => error.NotDir,
+                error.AccessDenied => error.AccessDenied,
+                error.OutOfMemory => error.SystemResources,
+                else => error.FileSystem,
+            };
         }
 
         fn closeFiles(backend: *Backend, files: []const ?Io.File) void {
@@ -197,9 +265,10 @@ pub fn Ops(comptime Backend: type) type {
             const backend = backendFromUserdata(userdata);
             if (!backend.processIsAlive()) return error.OperationUnsupported;
             if (options.argv.len == 0) return error.InvalidExe;
-            if (options.exe == .file or options.start_suspended or
-                options.inherit_files.len > 0 or options.inherit_dirs.len > 0)
-                return error.OperationUnsupported;
+            if (options.exe == .file) return unsupported(backend, "process_spawn_exe_file");
+            if (options.start_suspended) return unsupported(backend, "process_spawn_start_suspended");
+            if (options.inherit_files.len > 0 or options.inherit_dirs.len > 0)
+                return unsupported(backend, "process_spawn_inherit_handles");
             const name = switch (options.exe) {
                 .explicit => |explicit| explicit.path,
                 .detect, .search, .path, .file => options.argv[0],
@@ -210,6 +279,16 @@ pub fn Ops(comptime Backend: type) type {
             // As setpgid(2) fails with EPERM, a child may join only a group
             // that exists.
             if (pgid != pid and !groupExists(backend, pgid)) return error.PermissionDenied;
+
+            // Relative to the spawner's own working directory, as chdir in
+            // the forked child resolves it. Checking that it exists can wait
+            // on the disk, so the path lives in operation scratch, which the
+            // reaper frees if a node stop kills the spawner meanwhile.
+            const cwd_scratch: ?[]u8 = switch (options.cwd) {
+                .path => |path| try checkedCwd(backend, path),
+                .inherit, .dir => null,
+            };
+            defer if (cwd_scratch) |scratch| backend.freeOpScratch(scratch);
 
             const child = backend.allocator.create(Child) catch return error.SystemResources;
             child.* = .{
@@ -233,19 +312,9 @@ pub fn Ops(comptime Backend: type) type {
                 .dir => |dir| arena.dupe(u8, backend.directoryPath(dir) orelse return error.NotDir) catch
                     return error.SystemResources,
             };
-            // Relative to the spawner's own working directory, as chdir in
-            // the forked child resolves it.
             child.cwd_path = switch (options.cwd) {
                 .inherit => arena.dupe(u8, callerCwd(backend)) catch return error.SystemResources,
-                .path => |path| resolved: {
-                    const resolved = backend.resolvePathAlloc(Io.Dir.cwd(), path, .directory) catch |err| return switch (err) {
-                        error.OutOfMemory => error.SystemResources,
-                        error.InvalidPath, error.DirectoryRemoved => error.FileNotFound,
-                        error.InvalidDirHandle => error.NotDir,
-                    };
-                    defer backend.allocator.free(resolved);
-                    break :resolved arena.dupe(u8, resolved) catch return error.SystemResources;
-                },
+                .path => arena.dupe(u8, cwd_scratch.?) catch return error.SystemResources,
                 .dir => cwd.?,
             };
             const environ: ?*const std.process.Environ.Map = if (options.environ_map) |map| environ: {
@@ -272,7 +341,14 @@ pub fn Ops(comptime Backend: type) type {
                 .stdout = stdout.child,
                 .stderr = stderr.child,
             };
-            backend.resources.children.ensureUnusedCapacity(backend.allocator, 1) catch return error.SystemResources;
+            const held = &backend.resources;
+            held.children.ensureUnusedCapacity(backend.allocator, 1) catch return error.SystemResources;
+            // A node stop moves every child to `discarded_children` and must
+            // not fail, so room for this one is reserved now.
+            held.discarded_children.ensureTotalCapacity(
+                backend.allocator,
+                held.discarded_children.items.len + held.children.items.len + 1,
+            ) catch return error.SystemResources;
             child.future = backend.io().concurrent(run, .{ backend, child }) catch return error.SystemResources;
             child.task_id = backend.futureTaskId(child.future.any_future.?);
             backend.resources.children.appendAssumeCapacity(child);
@@ -295,7 +371,11 @@ pub fn Ops(comptime Backend: type) type {
         fn run(backend: *Backend, child: *Child) u8 {
             const code = child.program.main(&child.context);
             child.exited = true;
+            // A node stop already closed everything the child held.
+            if (child.discarded) return code;
             closeChildStdio(backend, child);
+            // Its other files, sockets, and locks close as its exit would.
+            backend.closeProgramHandles(child.pid);
             return code;
         }
 
@@ -383,13 +463,16 @@ pub fn Ops(comptime Backend: type) type {
             _ = reap(backend, done, std_child);
         }
 
-        /// Frees every child as its node stops. No one can collect a
-        /// child's future after this, so the backend frees it once it is
-        /// done and no wait still reads it.
+        /// Discards every child as its node stops. A child's task may be
+        /// the one running the stop, so the child, and its future, stay
+        /// until that task ends (`DiscardedChildKind`).
         pub fn discardChildren(backend: *Backend) void {
+            const discarded = &backend.resources.discarded_children;
             for (backend.resources.children.items) |child| {
-                backend.orphanFuture(child.future.any_future.?);
-                child.deinit(backend.allocator);
+                child.discarded = true;
+                child.owner.task = child.task_id;
+                // Spawn reserved the room.
+                discarded.appendAssumeCapacity(child);
             }
             backend.resources.children.clearRetainingCapacity();
         }

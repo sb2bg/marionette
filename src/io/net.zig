@@ -426,6 +426,8 @@ pub fn Ops(comptime Backend: type) type {
             }
 
             connection.inbox.replaceRangeAssumeCapacity(0, total_read, &.{});
+            // A write wakes one reader. Hand what this read left to the next.
+            if (connection.inbox.items.len > 0 and connection.waiters > 0) backend.wakeConnection(src, 1);
             return total_read;
         }
 

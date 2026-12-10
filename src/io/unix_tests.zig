@@ -398,3 +398,44 @@ test "unix: a leaked listener reports its socket path" {
     server.deinit(io);
     try sim.control.checkResources();
 }
+
+test "unix: one write wakes every reader its bytes satisfy" {
+    if (!fiber_supported) return error.SkipZigTest;
+
+    const Reader = struct {
+        io: Io,
+        stream: Io.net.Stream,
+        len: ?usize = null,
+
+        fn run(self: *@This()) void {
+            var buffer: [1]u8 = undefined;
+            self.len = read(self.io, self.stream, &buffer) catch @panic("read failed");
+        }
+    };
+
+    var world = try World.init(std.testing.allocator, .{ .seed = 0x5C0C, .tick_ns = 10 });
+    defer world.deinit();
+    const sim = try world.simulate(.{});
+    const io = sim.env.io();
+    const address = try Io.net.UnixAddress.init("app.sock");
+    var server = try address.listen(io, .{});
+    defer server.deinit(io);
+    const client = try address.connect(io);
+    defer client.close(io);
+    const accepted = try server.accept(io);
+    defer accepted.close(io);
+
+    var readers = [_]Reader{ .{ .io = io, .stream = accepted }, .{ .io = io, .stream = accepted } };
+    var first = try Io.concurrent(io, Reader.run, .{&readers[0]});
+    var second = try Io.concurrent(io, Reader.run, .{&readers[1]});
+    try io.sleep(.fromMilliseconds(10), .awake);
+    _ = try write(io, client, "ab");
+    try io.sleep(.fromMilliseconds(10), .awake);
+    // The second byte used to wait, buffered, until something else woke it.
+    try std.testing.expectEqual(@as(?usize, 1), readers[0].len);
+    try std.testing.expectEqual(@as(?usize, 1), readers[1].len);
+    // Releases a reader the bug left parked, so the test fails cleanly.
+    try accepted.shutdown(io, .recv);
+    first.await(io);
+    second.await(io);
+}

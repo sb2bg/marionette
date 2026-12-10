@@ -226,7 +226,7 @@ pub fn Ops(comptime Backend: type) type {
             };
             var path_reserved = true;
             defer if (path_reserved) backend.releaseFileMutationPaths(path, null);
-            if (backend.directoryExists(path) catch |err| return mapDiskOpenError(err)) return error.IsDir;
+            if (backend.directoryExists(path) catch |err| return backend.faultEffect("open", err, mapDiskOpenError(err))) return error.IsDir;
             try requireParentDirectory(backend, path);
             const existing_index = findOrDiscoverFileMeta(backend, path) catch |err| {
                 return backend.faultEffect("open", err, errors.mapDiskOpenError(err));
@@ -1061,9 +1061,11 @@ pub fn Ops(comptime Backend: type) type {
             const backend = backendFromUserdata(userdata);
             if (!backend.processIsAlive()) return error.AccessDenied;
             if (sub_path.len == 0) return error.FileNotFound;
-            const start_dir = if (sub_path[0] == '/') Io.Dir.cwd() else dir;
-            const base = backend.directoryPath(start_dir) orelse return error.AccessDenied;
-            if (backend.directoryHandleRemoved(start_dir)) return error.FileNotFound;
+            // An absolute path starts at the simulated root, not at the
+            // working directory `Io.Dir.cwd()` names inside a program.
+            const absolute = sub_path[0] == '/';
+            const base = if (absolute) "." else backend.directoryPath(dir) orelse return error.AccessDenied;
+            if (!absolute and backend.directoryHandleRemoved(dir)) return error.FileNotFound;
 
             // A prefix can be longer than the result (e.g. "long/..").
             // Keep it in operation scratch across disk-latency waits.
@@ -1087,7 +1089,7 @@ pub fn Ops(comptime Backend: type) type {
                 try checkRealPathEntry(backend, logical_path, require_dir);
                 component = components.next() orelse break;
             }
-            if (backend.directoryHandleRemoved(start_dir)) return error.FileNotFound;
+            if (!absolute and backend.directoryHandleRemoved(dir)) return error.FileNotFound;
             return writeRealPath(path.items, buffer);
         }
 
@@ -1447,7 +1449,7 @@ pub fn Ops(comptime Backend: type) type {
         fn requireParentDirectory(backend: *Backend, path: []const u8) Io.File.OpenError!void {
             const parent = std.fs.path.dirname(path) orelse ".";
             if (std.mem.eql(u8, parent, ".")) return;
-            if (!(backend.directoryExists(parent) catch |err| return mapDiskOpenError(err))) {
+            if (!(backend.directoryExists(parent) catch |err| return backend.faultEffect("open", err, mapDiskOpenError(err)))) {
                 return error.FileNotFound;
             }
         }

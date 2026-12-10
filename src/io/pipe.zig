@@ -44,11 +44,13 @@ pub const Pipe = struct {
     ends: u2 = 0,
 };
 
+/// A pipe end. Tasks waiting on it are tracked by the backend (`PipeWait`),
+/// so an end closed by a node stop outlives its handle until every caller
+/// that survived the stop has stopped waiting.
 pub const End = struct {
     pipe: *Pipe,
     side: Side,
     closed: bool = false,
-    waiters: usize = 0,
 };
 
 /// Whether a read on `end` completes without waiting: bytes are buffered,
@@ -146,26 +148,32 @@ pub fn Ops(comptime Backend: type) type {
             backend.wakeBatchWaiters(@intCast(handle));
         }
 
-        /// Closes the end with `handle`. Does nothing if no end has it.
-        pub fn closeHandle(backend: *Backend, handle: Io.File.Handle) void {
-            const end = backend.pipeEnd(handle) orelse return;
+        /// Closes `end` and wakes everything waiting on either side of its pipe.
+        pub fn close(backend: *Backend, end: *End) void {
             if (end.closed) return;
             end.closed = true;
             const pipe = end.pipe;
             markClosed(pipe, end.side);
             wakeSide(backend, pipe, .read);
             wakeSide(backend, pipe, .write);
-            if (end.waiters == 0) backend.retireFileHandle(handle);
+        }
+
+        /// Closes the end with `handle`. Does nothing if no end has it.
+        pub fn closeHandle(backend: *Backend, handle: Io.File.Handle) void {
+            const end = backend.pipeEnd(handle) orelse return;
+            if (end.closed) return;
+            close(backend, end);
+            if (!backend.hasPipeWait(end)) backend.retireFileHandle(handle);
         }
 
         /// Waits until the other side or a close wakes `end`. The end stays
-        /// in the handle table while a task waits on it.
-        fn park(backend: *Backend, handle: Io.File.Handle, end: *End) Io.Cancelable!void {
+        /// alive while a task waits on it, even past a node stop that
+        /// removes its handle; callers must look the handle up again after.
+        fn park(backend: *Backend, handle: Io.File.Handle, end: *End) (Io.Cancelable || error{SystemResources})!void {
             const wait_set = backend.futex_wait_set orelse unreachable;
-            end.waiters += 1;
+            const wait = backend.beginPipeWait(end) catch return error.SystemResources;
             const result = wait_set.blockUntilCancelable(waitKey(handle), null);
-            end.waiters -= 1;
-            if (end.closed and end.waiters == 0) backend.retireFileHandle(handle);
+            backend.endPipeWait(wait);
             switch (result) {
                 .woken => {},
                 .timed_out => unreachable,

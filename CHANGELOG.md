@@ -30,7 +30,9 @@ domain, shared only on request.
 - **Domains stay independent everywhere.** Deleting a file on one host no
   longer closes an unrelated open file on another host whose file happened to
   share its slot in its own domain, and `SimProfile.apply` sets the profile's
-  disk faults on every storage domain instead of only host 0's.
+  disk faults on every storage domain instead of only host 0's. A crashed
+  disk's errors name its own domain's crash in `io.fault_effect`, not another
+  domain's later one.
 - **Seed loops for plain tests.** `mar.testing.Seeds` gives each of `count`
   consecutive seeds a fresh world and simulation, for tests that drive
   `std.Io` without `mar.Harness`. It supports `.shard` and `.rerun`, and
@@ -44,8 +46,12 @@ domain, shared only on request.
   child processes, with simulated pipes for stdio. `Sim.signal` signals a
   child or a process group. Joining a process group that does not exist
   fails with `PermissionDenied`, as `setpgid` does. A program resolves
-  relative paths against its working directory, and pipes wait for
-  readiness in a `Batch`, so `std.process.run` honors its timeout. Spawn and
+  relative paths against its working directory, which must exist, and the
+  files, sockets, and locks it opened close when it exits. Pipes wait for
+  readiness in a `Batch`, so `std.process.run` honors its timeout. A node
+  stop wakes a caller outside the node that waits on a child's pipe, such as
+  the harness. Spawn options the simulator does not model record
+  `io.unmodeled`, so strict runs flag them. Spawn and
   reap record `io.process.spawn` and `io.process.exit`, and a failure to
   record them fails the run instead of dropping the event. See
   [Child Processes](docs/api.md#child-processes).
@@ -55,8 +61,9 @@ domain, shared only on request.
   host's storage domain, so the file follows the disk's crash model and stays
   stale after its listener closes until it is unlinked; abstract names bind
   per host. Connects reach only the host's own listeners, and a closed peer
-  fails writes at once with `SocketUnconnected`. A Batch read on a Unix
-  stream waits for readiness. A full backlog refuses rather than blocks, and
+  fails writes at once with `SocketUnconnected`. One write wakes as many
+  waiting readers as its bytes satisfy. A Batch read on a Unix stream waits
+  for readiness. A full backlog refuses rather than blocks, and
   writes never block. Experimental; see [Unix-Domain
   Streams](docs/std-io-net-conformance.md#unix-domain-streams). A differential
   test checks the portable behavior against a real socket.
@@ -71,7 +78,9 @@ domain, shared only on request.
   incarnation holds nothing a process owns. Storage domains own file
   metadata, locks, and path leases; a domain's power loss marks its metadata
   stale once. A task killed inside a `Batch` wait no longer leaves its wait
-  registered. Traces and fixtures are unchanged.
+  registered. A stop that a child's own I/O triggers keeps that child until
+  its task returns, and keeps a pipe end until every surviving caller stops
+  waiting on it. Traces and fixtures are unchanged.
 
 - **Breaking: `legacy_v0` and `shared_v0` are removed.** Deprecated since
   0.9. `tcp_v1` with per-host addresses is the only network model, so

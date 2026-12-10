@@ -651,6 +651,15 @@ pub const Backend = struct {
         /// future is freed only once none remain.
         future_waits: std.ArrayList(FutureWait) = .empty,
         children: std.ArrayList(*child_module.Child) = .empty,
+        /// Children a node stop discarded, kept until their own task ends:
+        /// the task that triggered the stop runs on until it suspends or
+        /// returns, and its program still writes to its `Child`.
+        discarded_children: std.ArrayList(*child_module.Child) = .empty,
+        /// Tasks parked on a pipe end. An end is freed only once none remain.
+        pipe_waits: std.ArrayList(PipeWait) = .empty,
+        /// Pipe ends a node stop closed while a caller that survives the
+        /// stop, such as the harness, still waited on them.
+        detached_pipe_ends: std.ArrayList(DetachedPipeEnd) = .empty,
     };
 
     /// Every column's kind, in the order each phase of `resources.zig` visits
@@ -668,6 +677,9 @@ pub const Backend = struct {
         ScratchKind,
         BatchWaitKind,
         FutureWaitKind,
+        DiscardedChildKind,
+        PipeWaitKind,
+        DetachedPipeEndKind,
     };
     const lifecycle = resources_module.Lifecycle(Backend, Resources, resource_kinds);
 
@@ -890,6 +902,52 @@ pub const Backend = struct {
         future: *AsyncFuture,
     };
 
+    const DiscardedChildKind = struct {
+        pub const field = "discarded_children";
+        pub const Entry = *child_module.Child;
+        pub const scope: Scope = .task;
+
+        /// Its task ended: nothing reads the child or its future's result
+        /// slot from that side any more.
+        pub fn release(backend: *Backend, child: Entry) void {
+            backend.orphanFuture(child.future.any_future.?);
+            child.deinit(backend.allocator);
+        }
+
+        pub fn deinit_entry(backend: *Backend, child: Entry) void {
+            child.deinit(backend.allocator);
+        }
+    };
+
+    const PipeWaitKind = struct {
+        pub const field = "pipe_waits";
+        pub const Entry = PipeWait;
+        pub const scope: Scope = .task;
+
+        /// `reapEndedTasks` frees the ends left idle afterwards.
+        pub fn release(_: *Backend, _: Entry) void {}
+    };
+
+    pub const PipeWait = struct {
+        owner: ResourceOwner,
+        end: *pipe_module.End,
+    };
+
+    const DetachedPipeEndKind = struct {
+        pub const field = "detached_pipe_ends";
+        pub const Entry = DetachedPipeEnd;
+        pub const scope: Scope = .collector;
+
+        pub fn deinit_entry(backend: *Backend, entry: Entry) void {
+            pipe_ops.destroyEnd(backend.allocator, entry.end);
+        }
+    };
+
+    pub const DetachedPipeEnd = struct {
+        owner: ResourceOwner,
+        end: *pipe_module.End,
+    };
+
     pub const BatchWaiter = struct {
         owner: ResourceOwner,
         handle: u64,
@@ -900,6 +958,9 @@ pub const Backend = struct {
         owner: ResourceOwner,
         handle: SocketHandle,
         state: State,
+        /// The simulated program whose own task opened it; the handle
+        /// closes when that program exits.
+        program: ?i64 = null,
 
         pub const State = union(enum) {
             listener: *ListenerState,
@@ -934,6 +995,8 @@ pub const Backend = struct {
         /// The directory opened, which `path` stops naming once it is removed.
         inode: u64,
         iterate: bool,
+        /// As `HandleEntry.program`.
+        program: ?i64 = null,
 
         fn deinit(self: *DirectoryHandle, allocator: std.mem.Allocator) void {
             allocator.free(self.path);
@@ -1109,8 +1172,11 @@ pub const Backend = struct {
             error.ReadError, error.WriteError, error.DiskCrashed => {},
             else => return mapped,
         }
+        // A crashed disk names its own domain's crash, not whichever fault
+        // fired last anywhere in the world.
+        const domain_crash = if (cause == error.DiskCrashed) self.domainStorage().crash_fault else null;
         // An error with no fired fault behind it is not a fault effect.
-        const fault = self.world.last_fault orelse return mapped;
+        const fault = domain_crash orelse self.world.last_fault orelse return mapped;
         self.world.recordFields("io.fault_effect", &.{
             traceField("node", .{ .uint = self.process_node orelse 0 }),
             traceField("incarnation", .{ .uint = self.incarnation }),
@@ -1354,8 +1420,44 @@ pub const Backend = struct {
             .owner = self.processOwner(),
             .handle = handle,
             .state = state,
+            .program = child_ops.callerPid(self),
         });
         return handle;
+    }
+
+    /// Detaches a handle from the program that opened it, such as a child's
+    /// end of its stdio, which the parent created.
+    pub fn untagProgramHandle(self: *Backend, handle: Io.File.Handle) void {
+        const entry = self.findEntry(@intCast(handle)) orelse return;
+        entry.program = null;
+    }
+
+    /// Closes every file, socket, pipe end, and directory handle that the
+    /// program with `pid` opened, releasing their locks, as its exit does.
+    pub fn closeProgramHandles(self: *Backend, pid: i64) void {
+        outer: while (true) {
+            for (self.resources.handles.items) |*entry| {
+                if (entry.program != pid) continue;
+                entry.program = null;
+                const handle = entry.handle;
+                switch (entry.state) {
+                    .file => self.retireFileHandle(@intCast(handle)),
+                    .pipe => pipe_ops.closeHandle(self, @intCast(handle)),
+                    .listener, .connection => self.retireNetHandle(handle),
+                }
+                continue :outer;
+            }
+            break;
+        }
+        var index: usize = 0;
+        while (index < self.resources.directory_handles.items.len) {
+            if (self.resources.directory_handles.items[index].program != pid) {
+                index += 1;
+                continue;
+            }
+            var removed = self.resources.directory_handles.swapRemove(index);
+            removed.deinit(self.allocator);
+        }
     }
 
     fn allocateHandle(self: *Backend) SocketHandle {
@@ -1508,6 +1610,82 @@ pub const Backend = struct {
             self.reclaimOrphanedFutures();
         }
         try waitDone(future, if (cancelable) .cancelable else .uncancelable);
+    }
+
+    /// Records that the calling task waits on `end`, and returns the wait
+    /// for `endPipeWait`. Reserves room to detach every waited-on end, so a
+    /// node stop never fails to keep one.
+    pub fn beginPipeWait(self: *Backend, end: *pipe_module.End) std.mem.Allocator.Error!PipeWait {
+        const wait: PipeWait = .{ .owner = self.taskOwner(), .end = end };
+        try self.resources.pipe_waits.append(self.allocator, wait);
+        errdefer _ = self.resources.pipe_waits.pop();
+        try self.resources.detached_pipe_ends.ensureTotalCapacity(
+            self.allocator,
+            self.resources.detached_pipe_ends.items.len + self.resources.pipe_waits.items.len,
+        );
+        return wait;
+    }
+
+    /// Ends `wait`, and frees its end if it closed and this was the last
+    /// wait on it. The wait keeps the owner it began with: a restart while
+    /// a caller outside the node waits changes the node's incarnation.
+    pub fn endPipeWait(self: *Backend, wait: PipeWait) void {
+        const end = wait.end;
+        for (self.resources.pipe_waits.items, 0..) |candidate, index| {
+            if (std.meta.eql(candidate, wait)) {
+                _ = self.resources.pipe_waits.swapRemove(index);
+                break;
+            }
+        }
+        self.releaseIdlePipeEnd(end);
+    }
+
+    pub fn hasPipeWait(self: *const Backend, end: *const pipe_module.End) bool {
+        for (self.resources.pipe_waits.items) |wait| {
+            if (wait.end == end) return true;
+        }
+        return false;
+    }
+
+    /// Frees `end` once it is closed and nothing waits on it, from the
+    /// handle table or from the ends a node stop detached.
+    fn releaseIdlePipeEnd(self: *Backend, end: *pipe_module.End) void {
+        if (!end.closed or self.hasPipeWait(end)) return;
+        for (self.resources.handles.items, 0..) |entry, index| switch (entry.state) {
+            .pipe => |candidate| if (candidate == end) return self.retireHandleAt(index),
+            .listener, .connection, .file => {},
+        };
+        for (self.resources.detached_pipe_ends.items, 0..) |entry, index| {
+            if (entry.end != end) continue;
+            _ = self.resources.detached_pipe_ends.swapRemove(index);
+            pipe_ops.destroyEnd(self.allocator, end);
+            return;
+        }
+    }
+
+    /// Frees the closed pipe ends whose last waits belonged to killed tasks.
+    fn reclaimIdlePipeEnds(self: *Backend) void {
+        var index: usize = 0;
+        while (index < self.resources.handles.items.len) {
+            switch (self.resources.handles.items[index].state) {
+                .pipe => |end| if (end.closed and !self.hasPipeWait(end)) {
+                    self.retireHandleAt(index);
+                    continue;
+                },
+                .listener, .connection, .file => {},
+            }
+            index += 1;
+        }
+        index = 0;
+        while (index < self.resources.detached_pipe_ends.items.len) {
+            const end = self.resources.detached_pipe_ends.items[index].end;
+            if (self.hasPipeWait(end)) {
+                index += 1;
+                continue;
+            }
+            _ = self.resources.detached_pipe_ends.swapRemove(index);
+            pipe_ops.destroyEnd(self.allocator, end);
+        }
     }
 
     /// Marks a future whose collector is gone, such as the future of a
@@ -1912,6 +2090,7 @@ pub const Backend = struct {
             .path = owned_path,
             .inode = stat.inode,
             .iterate = iterate,
+            .program = child_ops.callerPid(self),
         });
         return .{ .handle = handle };
     }
@@ -2037,8 +2216,21 @@ pub const Backend = struct {
             const entry = &handles.items[index];
             const handle = entry.handle;
             switch (entry.state) {
-                .file, .pipe => {
+                .file => {
                     self.retireHandleAt(index);
+                    continue;
+                },
+                .pipe => |end| {
+                    // A caller outside this process, such as the harness,
+                    // may wait on the end and survive the stop. Wake it, and
+                    // keep the end until it has stopped waiting.
+                    _ = handles.swapRemove(index);
+                    pipe_ops.close(self, end);
+                    if (self.hasPipeWait(end)) {
+                        self.resources.detached_pipe_ends.appendAssumeCapacity(.{ .owner = self.processOwner(), .end = end });
+                    } else {
+                        pipe_ops.destroyEnd(self.allocator, end);
+                    }
                     continue;
                 },
                 .listener => |listener_state| {
@@ -2086,7 +2278,8 @@ pub const Backend = struct {
     /// A machine crash of a backend outside a process runtime: its storage
     /// goes stale and its process stops.
     pub fn onDiskCrash(self: *Backend) void {
-        self.domainStorage().crash();
+        // The disk recorded its crash as the world's last fault just before.
+        self.domainStorage().crash(self.world.last_fault);
         self.exit(.crash);
     }
 
@@ -2104,8 +2297,10 @@ pub const Backend = struct {
     fn reapEndedTasks(self: *Backend, task_control: ?ProcessTaskControl) void {
         const control = task_control orelse return;
         lifecycle.reapEndedTasks(self, &self.resources, control);
-        // Killed waiters are gone now, so a discarded child's future may be.
+        // Killed waiters are gone now, so a discarded child's future, and a
+        // pipe end they waited on, may be.
         self.reclaimOrphanedFutures();
+        self.reclaimIdlePipeEnds();
     }
 
     /// Phase 4, in safe builds: the stopped incarnation holds no entry of a
@@ -2346,6 +2541,9 @@ pub const DomainStorage = struct {
     files: FileStore = .{},
     locks: FileLockRegistry,
     path_gate: PathGate,
+    /// The fault event of this domain's last power loss, which its later
+    /// `DiskCrashed` errors are effects of.
+    crash_fault: ?World.FaultRef = null,
 
     fn init(allocator: std.mem.Allocator) DomainStorage {
         return .{ .locks = .init(allocator), .path_gate = .init(allocator) };
@@ -2354,8 +2552,9 @@ pub const DomainStorage = struct {
     /// The domain lost power. Cached metadata, tombstones included, is
     /// re-derived from disk truth on next touch: a crash can roll back an
     /// unsynced deletion, and the revived entry keeps its timestamps.
-    pub fn crash(self: *DomainStorage) void {
+    pub fn crash(self: *DomainStorage, fault: ?World.FaultRef) void {
         for (self.files.files.items) |file_meta| file_meta.stale = true;
+        self.crash_fault = fault;
     }
 
     fn deinit(self: *DomainStorage, allocator: std.mem.Allocator) void {
@@ -2655,7 +2854,8 @@ pub const ProcessRuntime = struct {
     pub fn onDomainCrash(self: *ProcessRuntime, domain: ?usize) void {
         for (self.registry.domains, 0..) |*storage, index| {
             if (domain) |crashed| if (index != crashed) continue;
-            storage.crash();
+            // The domain's disk recorded its crash as the last fault.
+            storage.crash(self.world.last_fault);
         }
         for (self.backends, 0..) |*backend, index| {
             if (domain) |crashed| if (backend.storage_domain != crashed) continue;

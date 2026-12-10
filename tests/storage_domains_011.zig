@@ -323,3 +323,35 @@ test "011: a profile's disk faults reach every host's storage domain" {
         if (writeFile(io, "f", "abcd", false)) |_| return error.TestUnexpectedResult else |_| {}
     }
 }
+
+/// The event index of the first trace line containing `needle`.
+fn eventOf(trace: []const u8, needle: []const u8) !u64 {
+    const at = std.mem.indexOf(u8, trace, needle) orelse return error.TestUnexpectedResult;
+    const line_start = (std.mem.lastIndexOfScalar(u8, trace[0..at], '\n') orelse 0) + 1;
+    const line = trace[line_start..at];
+    const prefix = "event=";
+    const start = (std.mem.indexOf(u8, line, prefix) orelse return error.TestUnexpectedResult) + prefix.len;
+    const end = std.mem.indexOfScalarPos(u8, line, start, ' ') orelse return error.TestUnexpectedResult;
+    return std.fmt.parseInt(u64, line[start..end], 10);
+}
+
+test "011: a crashed disk's errors name its own domain's crash" {
+    var world = try mar.World.init(std.testing.allocator, .{ .seed = 11 });
+    defer world.deinit();
+    const sim = try simulate(&world, .{ .nodes = 2 });
+
+    try (try sim.control.diskFor(0)).crashWith(.lost_write);
+    try (try sim.control.diskFor(1)).crashWith(.lost_write);
+    const trace = world.traceBytes();
+    const first = try eventOf(trace, "disk.crash domain=0 ");
+    const second = try eventOf(trace, "disk.crash domain=1 ");
+    try std.testing.expect(first < second);
+
+    // Host 0 runs again on its still-crashed disk.
+    try sim.control.process.restart(0);
+    try std.testing.expectError(error.Unexpected, writeFile((try sim.envForNode(0)).io(), "after", "DATA", false));
+    var expected: [64]u8 = undefined;
+    const needle = try std.fmt.bufPrint(&expected, "cause=DiskCrashed error=Unexpected fault_event={d} ", .{first});
+    // It used to cite the other domain's later crash.
+    try mar.expectTraceContains(world.traceBytes(), needle);
+}
