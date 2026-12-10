@@ -55,6 +55,53 @@ by a fuzzer, and hosts that disagree about time.
 - **Windows build.** Close the open Windows compile finding in
   `SIMULATOR_FINDINGS.md`, or narrow the supported targets explicitly.
 
+## Later: Fidelity
+
+In this order. Each keeps the deterministic core and the decision tape, so
+replay and reduction keep working.
+
+1. **Schedule search.** Scheduling stays cooperative: deterministic
+   preemption needs hardware counters, as in rr, or a deterministic
+   hypervisor, as in Antithesis, which is too heavy and too tied to one
+   platform for a library. Instead, choose better at the existing switch
+   points and add more of them.
+   - PCT scheduling: random task priorities with a few priority-change
+     points, which carries a probability guarantee for bugs that need a few
+     specific orderings.
+   - Preemption-bounded exploration: every schedule with at most k forced
+     switches, for small tests.
+   - Opt-in schedule points: application code marks where a switch may
+     happen, with an explicit yield point or a wrapper around atomics in
+     code it owns, as Loom does in Rust. This reaches races between plain
+     memory accesses where the user marks them.
+   - 0.12's fuzzer-driven decisions steer scheduling choices too.
+
+   Races between unmarked memory accesses stay a documented boundary;
+   ThreadSanitizer and real threads cover them.
+2. **`tcp_v2`: behavior an application can see.** Add each piece when a
+   pinned workload depends on it. Throughput realism, including congestion
+   control, stays a delay distribution, since it changes timing rather than
+   outcomes.
+   - Send-buffer limits and backpressure: writes that block or return
+     partial counts.
+   - Close as a process: data in flight after a close, `RST` on close with
+     unread data, and lingering.
+   - Keepalive and dead-peer detection timing.
+   - Connect retries and timeouts, and port reuse: SYN retransmission and
+     `TIME_WAIT` producing `AddressInUse`.
+   - Nagle's algorithm and delayed ACKs, for the latency stalls they cause.
+3. **Real filesystem profiles, after 1.0.** `portable_v2` stays the default
+   lower bound. Named profiles, starting with ext4 in `data=ordered` mode,
+   swap in a filesystem's durability rules: which writes are atomic, which
+   operations commit unsynced data, and which metadata operations are
+   ordered. The profile is part of the disk model identity in capsules.
+   - First use is triage: whether a crash state that failed under
+     `portable_v2` is one the named filesystem could produce.
+   - Then teams that ship on one filesystem can test against it.
+   - Each profile needs host-differential crash tests against the real
+     filesystem, since real semantics vary with mount options and kernel
+     versions. APFS needs its `fsync` and `F_FULLFSYNC` distinction modeled.
+
 ## Stabilization Candidates
 
 The candidates run alongside 0.12 and 0.13: their remaining gates are
@@ -145,10 +192,10 @@ workflow. The release-candidate phase must close these evidence gates first.
   Bounded or streamed capture must preserve original failure evidence, including
   nondeterminism mismatches that may not regenerate on demand.
 
-PCT, bounded schedule exploration, linearizability checking, semantic coverage,
-network nemesis and swarm profiles, targeted packet rules, and new transports
-require concrete workload evidence. They, and the 0.12 and 0.13 features, are
-not prerequisites for a narrow, dependable 1.0.
+Linearizability checking, semantic coverage, network nemesis and swarm
+profiles, targeted packet rules, and new transports require concrete workload
+evidence. They, the 0.12 and 0.13 features, and the fidelity work are not
+prerequisites for a narrow, dependable 1.0.
 
 ## Deferred Harness Work
 
@@ -162,8 +209,6 @@ not prerequisites for a narrow, dependable 1.0.
   than relying on regeneration after a nondeterminism failure.
 - Build a network nemesis, per-seed swarm fault profiles, and targeted packet
   rules on 0.9's fault handles.
-- Model TCP keepalive, congestion control, and Nagle's algorithm in a later
-  `tcp_v2` once a pinned workload depends on them.
 
 ## Standing Decisions
 
