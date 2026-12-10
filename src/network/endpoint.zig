@@ -39,8 +39,7 @@ pub fn requireValuePayload(comptime Message: type) void {
 /// down destination, a disabled link, a dropping or rejecting fault); every
 /// loss records `network.drop` with its reason. Ready messages are delivered
 /// in order of delivery time, then send order, so latency can reorder
-/// messages on different paths but, under `tcp_v1`, never on one path.
-/// `legacy_v0` retains its older delivery-time ordering. Clogs and holding
+/// messages on different paths but never on one path. Clogs and holding
 /// faults delay without dropping. A full directed path returns
 /// `error.EventQueueFull` from `send`; there is no other backpressure.
 ///

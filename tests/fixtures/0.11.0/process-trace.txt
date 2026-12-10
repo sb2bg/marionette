@@ -7,70 +7,73 @@ event=4 run.tag value=compatibility
 event=5 run.tag value=process
 event=6 run.attribute key=version value=uint:1
 event=7 disk.model contract=portable_v2 version=6 sector_size=4096 torn_write=sector_prefix reorder=crash_global_reverse lifecycle=identity_pending
-event=8 world.run_for start_ns=0 duration_ns=1 end_ns=1
-event=9 disk.stat_dir op=0 path=state status=not_found latency_ns=1
-event=10 world.run_for start_ns=1 duration_ns=1 end_ns=2
-event=11 disk.stat op=1 path=state status=not_found latency_ns=1
-event=12 world.run_for start_ns=2 duration_ns=1 end_ns=3
-event=13 disk.write op=2 path=state offset=0 len=0 status=ok latency_ns=1
-event=14 world.run_for start_ns=3 duration_ns=1 end_ns=4
-event=15 disk.stat op=3 path=state status=ok size=0 latency_ns=1 inode=2
-event=16 scheduler.wake_empty key=4611686018427387919 max=18446744073709551615
-event=17 world.run_for start_ns=4 duration_ns=1 end_ns=5
-event=18 disk.stat_dir op=4 path=state status=not_found latency_ns=1
-event=19 scheduler.wake_empty key=4611686018427387927 max=18446744073709551615
-event=20 process.kill node=0 reason=manual
-event=21 world.run_for start_ns=5 duration_ns=1 end_ns=6
-event=22 disk.stat_dir op=5 path=state status=not_found latency_ns=1
-event=23 scheduler.wake_empty key=4611686018427387935 max=18446744073709551615
-event=24 process.restart node=0 automatic=false
-event=25 disk.crash_metadata op=2 dir=. kind=create result=kept
-event=26 disk.crash pending_writes=0 landed=0 lost=0 torn=0 reordered=0 orphaned=0 pending_metadata=1 metadata_kept=1 metadata_lost=0
-event=27 process.kill node=0 reason=disk_crash
-event=28 process.kill node=1 reason=disk_crash
-event=29 disk.restart status=ok
-event=30 world.run_for start_ns=6 duration_ns=1 end_ns=7
-event=31 disk.stat_dir op=6 path=state status=not_found latency_ns=1
-event=32 world.run_for start_ns=7 duration_ns=1 end_ns=8
-event=33 disk.stat op=7 path=state status=ok size=0 latency_ns=1 inode=2
-event=34 scheduler.wake_empty key=4611686018427387943 max=18446744073709551615
-event=35 process.restart node=0 automatic=false
-event=36 world.run_for start_ns=8 duration_ns=1 end_ns=9
-event=37 disk.stat_dir op=8 path=state status=not_found latency_ns=1
-event=38 scheduler.wake_empty key=4611686018427387951 max=18446744073709551615
-event=39 process.restart node=1 automatic=false
-event=40 process.dynamics node=1 crash_rate=1/2 restart_rate=1/1 crash_stability_min_ns=0 restart_stability_min_ns=0
-event=41 fault_evolution.boundary now_ns=9
-event=42 world.seed_cutover at_ns=3 microstep=0 applied_ns=9 applied_microstep=0 seed=71
-event=43 world.random_int_less_than site=process.crash_schedule type=u64 less_than=9007199254740992 value=5371621318264484
-event=44 world.run_for start_ns=9 duration_ns=1 end_ns=10
-event=45 fault_evolution.boundary now_ns=10
-event=46 process.kill node=1 reason=auto_crash
-event=47 world.run_for start_ns=10 duration_ns=1 end_ns=11
-event=48 fault_evolution.boundary now_ns=11
-event=49 world.run_for start_ns=11 duration_ns=1 end_ns=12
-event=50 disk.stat_dir op=9 path=state status=not_found latency_ns=1
-event=51 scheduler.wake_empty key=4611686018427387959 max=18446744073709551615
-event=52 process.restart node=1 automatic=true
-event=53 world.random_int_less_than site=process.crash_schedule type=u64 less_than=9007199254740992 value=2355155562316406
-event=54 world.run_for start_ns=12 duration_ns=2 end_ns=14
-event=55 fault_evolution.boundary now_ns=14
-event=56 process.kill node=1 reason=auto_crash
-event=57 world.run_for start_ns=14 duration_ns=1 end_ns=15
-event=58 fault_evolution.boundary now_ns=15
-event=59 world.run_for start_ns=15 duration_ns=1 end_ns=16
-event=60 disk.stat_dir op=10 path=state status=not_found latency_ns=1
-event=61 scheduler.wake_empty key=4611686018427387967 max=18446744073709551615
-event=62 process.restart node=1 automatic=true
-event=63 world.random_int_less_than site=process.crash_schedule type=u64 less_than=9007199254740992 value=2648204441076845
-event=64 world.run_for start_ns=16 duration_ns=1 end_ns=17
-event=65 fault_evolution.boundary now_ns=17
-event=66 liveness.transition core_count=2
-event=67 process.dynamics node=0 crash_rate=0/1 restart_rate=0/1 crash_stability_min_ns=0 restart_stability_min_ns=0
-event=68 process.dynamics node=1 crash_rate=0/1 restart_rate=0/1 crash_stability_min_ns=0 restart_stability_min_ns=0
-event=69 network.lossiness drop_rate=0/1
-event=70 network.clog_faults path_clog_rate=0/1 path_clog_duration_ns=0
-event=71 network.partition_dynamics partition_rate=0/1 unpartition_rate=0/1 partition_stability_min_ns=0 unpartition_stability_min_ns=0
-event=72 network.liveness_restore core_count=2 restored_links=0 cleared_clogs=0 revived_nodes=0
-event=73 process.kill node=0 reason=run_end
-event=74 process.kill node=1 reason=run_end
+event=8 network.model semantics=tcp_v1 address_model=per_host_v1 timing=linux mss=1460 send_buffer=65536 receive_buffer=65536
+event=9 world.run_for start_ns=0 duration_ns=1 end_ns=1
+event=10 disk.stat_dir op=0 path=state status=not_found latency_ns=1
+event=11 world.run_for start_ns=1 duration_ns=1 end_ns=2
+event=12 disk.stat op=1 path=state status=not_found latency_ns=1
+event=13 world.run_for start_ns=2 duration_ns=1 end_ns=3
+event=14 disk.write op=2 path=state offset=0 len=0 status=ok latency_ns=1
+event=15 world.run_for start_ns=3 duration_ns=1 end_ns=4
+event=16 disk.stat op=3 path=state status=ok size=0 latency_ns=1 inode=2
+event=17 scheduler.wake_empty key=4611686018427387919 max=18446744073709551615
+event=18 world.run_for start_ns=4 duration_ns=1 end_ns=5
+event=19 disk.stat_dir op=4 path=state status=not_found latency_ns=1
+event=20 scheduler.wake_empty key=4611686018427387927 max=18446744073709551615
+event=21 process.kill node=0 reason=manual
+event=22 world.run_for start_ns=5 duration_ns=1 end_ns=6
+event=23 disk.stat_dir op=5 path=state status=not_found latency_ns=1
+event=24 scheduler.wake_empty key=4611686018427387935 max=18446744073709551615
+event=25 process.restart node=0 automatic=false
+event=26 disk.crash_metadata op=2 dir=. kind=create result=kept
+event=27 disk.crash pending_writes=0 landed=0 lost=0 torn=0 reordered=0 orphaned=0 pending_metadata=1 metadata_kept=1 metadata_lost=0
+event=28 process.kill node=0 reason=disk_crash
+event=29 process.kill node=1 reason=disk_crash
+event=30 tcp.machine_crash host=0
+event=31 tcp.machine_crash host=1
+event=32 disk.restart status=ok
+event=33 world.run_for start_ns=6 duration_ns=1 end_ns=7
+event=34 disk.stat_dir op=6 path=state status=not_found latency_ns=1
+event=35 world.run_for start_ns=7 duration_ns=1 end_ns=8
+event=36 disk.stat op=7 path=state status=ok size=0 latency_ns=1 inode=2
+event=37 scheduler.wake_empty key=4611686018427387943 max=18446744073709551615
+event=38 process.restart node=0 automatic=false
+event=39 world.run_for start_ns=8 duration_ns=1 end_ns=9
+event=40 disk.stat_dir op=8 path=state status=not_found latency_ns=1
+event=41 scheduler.wake_empty key=4611686018427387951 max=18446744073709551615
+event=42 process.restart node=1 automatic=false
+event=43 process.dynamics node=1 crash_rate=1/2 restart_rate=1/1 crash_stability_min_ns=0 restart_stability_min_ns=0
+event=44 fault_evolution.boundary now_ns=9
+event=45 world.seed_cutover at_ns=3 microstep=0 applied_ns=9 applied_microstep=0 seed=71
+event=46 world.random_int_less_than site=process.crash_schedule type=u64 less_than=9007199254740992 value=5371621318264484
+event=47 world.run_for start_ns=9 duration_ns=1 end_ns=10
+event=48 fault_evolution.boundary now_ns=10
+event=49 process.kill node=1 reason=auto_crash
+event=50 world.run_for start_ns=10 duration_ns=1 end_ns=11
+event=51 fault_evolution.boundary now_ns=11
+event=52 world.run_for start_ns=11 duration_ns=1 end_ns=12
+event=53 disk.stat_dir op=9 path=state status=not_found latency_ns=1
+event=54 scheduler.wake_empty key=4611686018427387959 max=18446744073709551615
+event=55 process.restart node=1 automatic=true
+event=56 world.random_int_less_than site=process.crash_schedule type=u64 less_than=9007199254740992 value=2355155562316406
+event=57 world.run_for start_ns=12 duration_ns=2 end_ns=14
+event=58 fault_evolution.boundary now_ns=14
+event=59 process.kill node=1 reason=auto_crash
+event=60 world.run_for start_ns=14 duration_ns=1 end_ns=15
+event=61 fault_evolution.boundary now_ns=15
+event=62 world.run_for start_ns=15 duration_ns=1 end_ns=16
+event=63 disk.stat_dir op=10 path=state status=not_found latency_ns=1
+event=64 scheduler.wake_empty key=4611686018427387967 max=18446744073709551615
+event=65 process.restart node=1 automatic=true
+event=66 world.random_int_less_than site=process.crash_schedule type=u64 less_than=9007199254740992 value=2648204441076845
+event=67 world.run_for start_ns=16 duration_ns=1 end_ns=17
+event=68 fault_evolution.boundary now_ns=17
+event=69 liveness.transition core_count=2
+event=70 process.dynamics node=0 crash_rate=0/1 restart_rate=0/1 crash_stability_min_ns=0 restart_stability_min_ns=0
+event=71 process.dynamics node=1 crash_rate=0/1 restart_rate=0/1 crash_stability_min_ns=0 restart_stability_min_ns=0
+event=72 network.lossiness drop_rate=0/1
+event=73 network.clog_faults path_clog_rate=0/1 path_clog_duration_ns=0
+event=74 network.partition_dynamics partition_rate=0/1 unpartition_rate=0/1 partition_stability_min_ns=0 unpartition_stability_min_ns=0
+event=75 network.liveness_restore core_count=2 restored_links=0 cleared_clogs=0 revived_nodes=0
+event=76 process.kill node=0 reason=run_end
+event=77 process.kill node=1 reason=run_end

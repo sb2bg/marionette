@@ -15,15 +15,15 @@ provide a production endpoint bus.
 `World.SimulateOptions.network.semantics` selects the network model. Capsules
 record it, so a run always replays under the model it was recorded with.
 
-| Semantics | Default | What it models |
+| Semantics | Since | What it models |
 | --- | --- | --- |
-| `tcp_v1` | yes, since 0.9 | TCP-lite over a push-based packet fabric. Faults produce silence; errors come from Linux-shaped mechanisms. |
-| `legacy_v0` | before 0.9 | The pull model: delivery waits for readers, faults become immediate errors, and close and kill reach peers through shared state. |
+| `tcp_v1` | 0.9 | TCP-lite over a push-based packet fabric. Faults produce silence; errors come from Linux-shaped mechanisms. |
 
-`legacy_v0` is deprecated. It is retained so recorded evidence and its
-characterization tests keep running; it will be removed once those are
-ported to `tcp_v1`. Capsules written before 0.9 name no model and decode as `legacy_v0`.
-A `tcp_v1` capsule carries `model_version`
+`tcp_v1` is the only model. The pre-0.9 pull model, `legacy_v0`, and its
+`shared_v0` address model were removed in 0.11. Capsules written before 0.9
+name no model, and decode rejects them with `error.UnsupportedReplayVersion`;
+they replay only on their pinned build.
+A capsule carries `model_version`
 (`network_semantic_version`); replay rejects a capsule from another version with
 `error.IncompatibleNetworkModel`.
 Model version 2 corrects typed-endpoint holds, slow faults, per-path ordering,
@@ -44,8 +44,7 @@ require their pinned build.
   the liveness transition;
 - `semantics`, `address_model`, and `timing` (see below);
 - `tcp`: per-socket send and receive buffer sizes and the segment size;
-- `path_capacity`: queued capacity per directed path for `legacy_v0` streams
-  and typed endpoints;
+- `path_capacity`: queued capacity per directed path for typed endpoints;
 - `storage` and `shared_storage_hosts`: the hosts' storage domains (see
   [Storage Domains](disk-fault-model.md#storage-domains)).
 
@@ -54,7 +53,7 @@ not cut `B -> A`.
 
 ## Hosts Own Addresses
 
-Under `address_model = .per_host_v1` (the `tcp_v1` default) each host owns:
+Under `address_model = .per_host_v1`, the only address model, each host owns:
 
 - IPv4 `10.0.0.0/8` offset by `node + 1`, so node 0 is `10.0.0.1`;
 - IPv6 `fd00::/8` offset by `node + 1`, so node 0 is `fd00::1`;
@@ -75,10 +74,10 @@ Connecting to an address outside the simulated subnets fails at once with
 `error.NetworkUnreachable`, as with no route. An address inside them that no
 host owns fails with `error.HostUnreachable` after an ARP timeout.
 
-`address_model = .shared_v0` keeps one port namespace for the whole world,
-where any node may bind any address and `127.0.0.1` reaches whichever node
-listens there. `tcp_v1` supports it as a migration step: port the semantics
-first, then the addresses. `legacy_v0` supports only `shared_v0`.
+Without a `network` option there is no fabric and no TCP: `std.Io.net`
+connects tasks of the one simulated host through in-memory pipes, as
+[the conformance ledger](std-io-net-conformance.md#ip-streams-without-a-network)
+describes.
 
 ## TCP-Lite
 
@@ -189,8 +188,7 @@ returns `error.FaultNotActive` once it has healed or expired.
 
 Today's calls map onto handles: `setLink(from, to, false)` is a `cut`,
 `clog` is a `hold` cut with a duration, automatic partitions are `isolate`
-faults, and automatic clogs are timed `hold` cuts. `legacy_v0` supports only
-`drop` handles.
+faults, and automatic clogs are timed `hold` cuts.
 
 `setLossiness` and `setLatency` set the defaults every link applies, and
 `setNode(node, false)` takes a host's interface down: packets from or to it
@@ -237,8 +235,7 @@ happen at send (configured loss, a down source) or when the message becomes due
 (a down destination, a disabled link, a dropping or rejecting fault), and every
 loss records `network.drop` with its reason. Ready messages are delivered by
 delivery time, then send order, so latency can reorder messages on different
-paths but, under `tcp_v1`, never on one path. `legacy_v0` keeps its earlier
-delivery-time ordering. A full path returns `error.EventQueueFull`.
+paths but never on one path. A full path returns `error.EventQueueFull`.
 
 Ownership: `send` copies the message by value and the receiver owns its copy.
 `sim.endpoint(Message, node)` rejects at compile time a `Message` containing

@@ -1,35 +1,17 @@
-//! `std.Io.net` stream operations backed by Marionette network faults.
+//! `std.Io.net` stream operations. With a simulated network configured they
+//! run on the TCP-lite engine (`net_tcp.zig`); without one, connections are
+//! in-memory pipes between tasks of the one simulated host.
 
 const std = @import("std");
 
-const errors = @import("errors.zig");
-const futex_module = @import("futex.zig");
 const network_module = @import("../network/root.zig");
 const net_tcp = @import("net_tcp.zig");
 const Io = std.Io;
 const SocketHandle = Io.net.Socket.Handle;
-const stream_frame_handle_size = @sizeOf(u64);
-
-/// Maximum stream payload carried by one simulated network frame. Larger
-/// writes are segmented like a real transport instead of rejected by the
-/// byte pool's fixed per-message capacity; per-link `(deliver_at,
-/// packet_id)` ordering keeps segments in order for inbox reassembly.
-const max_stream_segment_len = 16 * 1024;
-
-/// See `futex.stream_backpressure_wait_key`: writers parked on shared
-/// backpressure wait world-globally, and both frame drains (here) and
-/// connection teardown (`Backend.closeConnectionState`) must wake them.
-const stream_backpressure_wait_key = futex_module.stream_backpressure_wait_key;
 
 pub fn Ops(comptime Backend: type) type {
     return struct {
         const tcp_ops = net_tcp.Ops(Backend);
-
-        const StreamTarget = struct {
-            handle: SocketHandle,
-            connection: *Backend.ConnectionState,
-            payload: []const u8,
-        };
 
         fn backendFromUserdata(userdata: ?*anyopaque) *Backend {
             return @ptrCast(@alignCast(userdata.?));
@@ -95,160 +77,6 @@ pub fn Ops(comptime Backend: type) type {
             }
         }
 
-        fn appendStreamFrame(
-            backend: *Backend,
-            frame: *std.ArrayList(u8),
-            target: SocketHandle,
-            header: []const u8,
-            data: []const []const u8,
-            splat: usize,
-        ) Io.net.Stream.Writer.Error!usize {
-            frame.appendNTimes(backend.allocator, 0, stream_frame_handle_size) catch return error.SystemResources;
-            std.mem.writeInt(u64, frame.items[0..stream_frame_handle_size], @intCast(target), .little);
-
-            try appendWritevPayload(backend, frame, header, data, splat);
-            return frame.items.len - stream_frame_handle_size;
-        }
-
-        fn drainNetworkReady(backend: *Backend, node: network_module.NodeId) Io.net.Stream.Reader.Error!void {
-            while (true) {
-                const ready = network_module.internal.peekReadyStreamEventFromControl(backend.network_control, node) catch |err| {
-                    return errors.mapNetworkReadError(err);
-                } orelse return;
-
-                switch (ready) {
-                    .delivered => |borrowed| {
-                        const target = streamTarget(backend, borrowed.message.bytes()) orelse {
-                            try discardReadyStreamEvent(backend, node, ready.id());
-                            continue;
-                        };
-
-                        target.connection.inbox.ensureUnusedCapacity(backend.allocator, target.payload.len) catch
-                            return error.SystemResources;
-
-                        const message = network_module.internal.commitReadyStreamEventFromControl(
-                            backend.network_control,
-                            node,
-                            ready.id(),
-                            .{ .delivered = .{ .target = @intCast(target.handle), .len = target.payload.len } },
-                        ) catch |err| return errors.mapNetworkReadError(err);
-                        // Draining releases the pooled message and frees a
-                        // path-queue slot even when the frame's target is
-                        // gone or closed; the pool and queues are shared,
-                        // so wake every backpressured writer in the world
-                        // for every drained frame.
-                        defer wakeBackpressuredWriters(backend);
-                        defer message.release();
-
-                        target.connection.inbox.appendSliceAssumeCapacity(target.payload);
-
-                        backend.wakeConnection(target.handle, 1);
-                    },
-                    .dropped => |borrowed| {
-                        const target = streamTarget(backend, borrowed.message.bytes()) orelse {
-                            try discardReadyStreamEvent(backend, node, ready.id());
-                            continue;
-                        };
-
-                        const read_error: Io.net.Stream.Reader.Error = switch (borrowed.reason) {
-                            .destination_down => error.NetworkDown,
-                            .link_disabled => error.ConnectionTimedOut,
-                        };
-                        const message = network_module.internal.commitReadyStreamEventFromControl(
-                            backend.network_control,
-                            node,
-                            ready.id(),
-                            .{ .delivery_error = .{
-                                .target = @intCast(target.handle),
-                                .error_name = @errorName(read_error),
-                            } },
-                        ) catch |err| return errors.mapNetworkReadError(err);
-                        // A dropped envelope also releases its pooled
-                        // message; same rule as `.delivered`.
-                        defer wakeBackpressuredWriters(backend);
-                        defer message.release();
-                        if (target.connection.read_error == null) target.connection.read_error = read_error;
-                        target.connection.read_failed = true;
-                        _ = network_module.internal.discardStreamFramesFromControl(
-                            backend.network_control,
-                            node,
-                            @intCast(target.handle),
-                        );
-
-                        backend.wakeConnection(target.handle, 1);
-                    },
-                }
-            }
-        }
-
-        /// Pull ready legacy frames into inboxes so a batch can see them.
-        pub fn drainNetworkReadyForBatch(backend: *Backend, node: network_module.NodeId) void {
-            drainNetworkReady(backend, node) catch {};
-        }
-
-        fn streamTarget(backend: *Backend, bytes: []const u8) ?StreamTarget {
-            if (bytes.len < stream_frame_handle_size) return null;
-            const raw = std.mem.readInt(u64, bytes[0..stream_frame_handle_size], .little);
-            const handle = std.math.cast(SocketHandle, raw) orelse return null;
-            const connection = backend.connection(handle) orelse return null;
-            if (connection.closed or
-                connection.read_shutdown or
-                connection.read_error != null or
-                connection.read_failed) return null;
-            return .{
-                .handle = handle,
-                .connection = connection,
-                .payload = bytes[stream_frame_handle_size..],
-            };
-        }
-
-        fn discardReadyStreamEvent(backend: *Backend, node: network_module.NodeId, id: u64) Io.net.Stream.Reader.Error!void {
-            const message = network_module.internal.commitReadyStreamEventFromControl(
-                backend.network_control,
-                node,
-                id,
-                .none,
-            ) catch |err| return errors.mapNetworkReadError(err);
-            defer wakeBackpressuredWriters(backend);
-            message.release();
-        }
-
-        fn wakeBackpressuredWriters(backend: *Backend) void {
-            if (backend.futex_wait_set) |wait_set| {
-                _ = wait_set.wake(stream_backpressure_wait_key, std.math.maxInt(usize));
-            }
-        }
-
-        fn discardConnectProbe(
-            backend: *Backend,
-            destination_backend: *Backend,
-            destination_node: network_module.NodeId,
-            id: u64,
-        ) void {
-            if (!network_module.internal.discardStreamPacketFromControl(
-                backend.network_control,
-                id,
-            )) return;
-            wakeBackpressuredWriters(backend);
-            backend.wakeConnectProbes();
-            destination_backend.wakeConnectionsForNode(destination_node);
-        }
-
-        fn wakeAfterConnectProbeRemoval(
-            backend: *Backend,
-            destination_backend: *Backend,
-            destination_node: network_module.NodeId,
-        ) void {
-            wakeBackpressuredWriters(backend);
-            backend.wakeConnectProbes();
-            destination_backend.wakeConnectionsForNode(destination_node);
-        }
-
-        fn nextNetworkDeliveryAt(backend: *Backend, node: network_module.NodeId) Io.net.Stream.Reader.Error!?u64 {
-            return network_module.internal.nextStreamDeliveryAtForControl(backend.network_control, node) catch |err| {
-                return errors.mapNetworkReadError(err);
-            };
-        }
         pub fn simNetListenIp(
             userdata: ?*anyopaque,
             address: *const Io.net.IpAddress,
@@ -271,12 +99,10 @@ pub fn Ops(comptime Backend: type) type {
                 return error.AddressInUse;
             }
 
-            const node = backend.allocateNetworkNode() catch return error.NetworkDown;
             const listener = backend.allocator.create(Backend.ListenerState) catch return error.SystemResources;
             errdefer backend.allocator.destroy(listener);
             listener.* = .{
                 .address = bound_address,
-                .node = node,
                 .backlog = options.kernel_backlog,
             };
             errdefer listener.pending.deinit(backend.allocator);
@@ -450,153 +276,10 @@ pub fn Ops(comptime Backend: type) type {
                 if (deadline <= backend.world.now()) return error.Timeout;
             }
 
-            const initial_listener_ref = backend.findOpenListenerRef(address) orelse return error.ConnectionRefused;
-            const listener_backend = initial_listener_ref.backend;
-            const listener_handle = initial_listener_ref.handle;
-            const listener_node = initial_listener_ref.state.node;
-            if (initial_listener_ref.state.pending.items.len >= initial_listener_ref.state.backlog)
-                return error.ConnectionRefused;
-            const client_node = backend.allocateNetworkNode() catch return error.NetworkDown;
-            if (client_node) |from_node| {
-                if (listener_node) |to_node| {
-                    const path_state = network_module.internal.streamPathStateFromControl(
-                        backend.network_control,
-                        from_node,
-                        to_node,
-                    ) catch return error.NetworkDown;
-                    switch (path_state) {
-                        .available => {},
-                        .source_down => return error.NetworkDown,
-                        .destination_down, .link_disabled => return error.HostUnreachable,
-                    }
-
-                    const send_result = network_module.internal.sendStreamProbeFromControl(
-                        backend.network_control,
-                        from_node,
-                        to_node,
-                    ) catch |err| return errors.mapNetworkConnectError(err);
-                    switch (send_result) {
-                        .dropped => return error.NetworkDown,
-                        .queued => |queued| {
-                            backend.registerConnectProbe(
-                                queued.id,
-                                listener_backend,
-                                to_node,
-                            ) catch {
-                                discardConnectProbe(
-                                    backend,
-                                    listener_backend,
-                                    to_node,
-                                    queued.id,
-                                );
-                                return error.SystemResources;
-                            };
-                            defer backend.releaseConnectProbe(queued.id);
-                            var probe_pending = true;
-                            defer if (probe_pending) {
-                                discardConnectProbe(
-                                    backend,
-                                    listener_backend,
-                                    to_node,
-                                    queued.id,
-                                );
-                            };
-
-                            probe_wait: while (true) {
-                                const ready_at = network_module.internal.streamProbeReadyAtFromControl(
-                                    backend.network_control,
-                                    queued.id,
-                                ) catch return error.NetworkDown;
-                                const wait_until = if (timeout_at) |deadline|
-                                    @min(deadline, ready_at)
-                                else
-                                    ready_at;
-                                if (wait_until > backend.world.now()) {
-                                    if (backend.futex_wait_set) |wait_set| {
-                                        const wait_result = wait_set.blockUntilCancelable(
-                                            backend.connectProbeWaitKey(queued.id),
-                                            wait_until,
-                                        );
-                                        switch (wait_result) {
-                                            .woken => {},
-                                            .timed_out => {},
-                                            .canceled, .failed => return error.Canceled,
-                                        }
-                                    } else {
-                                        backend.world.runFor(wait_until - backend.world.now()) catch
-                                            return error.NetworkDown;
-                                    }
-                                    if (!backend.processIsAlive()) return error.NetworkDown;
-                                    // Explicit wakes are spurious for probes,
-                                    // and clogs may have changed while time
-                                    // advanced. Recompute readiness and timeout
-                                    // ordering before committing anything.
-                                    continue;
-                                }
-                                if (!backend.processIsAlive()) return error.NetworkDown;
-                                if (timeout_at) |deadline| {
-                                    // Scheduler deadlines round up to the world
-                                    // tick. Preserve the requested ordering
-                                    // even when a sub-tick timeout and probe
-                                    // readiness become runnable together.
-                                    if (deadline < ready_at and deadline <= backend.world.now())
-                                        return error.Timeout;
-                                }
-                                if (ready_at > backend.world.now()) continue;
-
-                                const probe_result = network_module.internal.commitReadyStreamProbeFromControl(
-                                    backend.network_control,
-                                    to_node,
-                                    queued.id,
-                                ) catch |err| switch (err) {
-                                    error.ProbeOrderBlocked => {
-                                        const wait_set = backend.futex_wait_set orelse
-                                            return error.NetworkDown;
-                                        // This probe has already won its
-                                        // readiness-versus-timeout comparison
-                                        // above. An earlier ready probe must
-                                        // commit first, but reapplying the raw
-                                        // deadline here would turn equality
-                                        // into a timeout solely because this
-                                        // task ran first at the shared
-                                        // timestamp. Park until the earlier
-                                        // probe is removed; that path wakes
-                                        // every registered follower.
-                                        const wait_result = wait_set.blockUntilCancelable(
-                                            backend.connectProbeWaitKey(queued.id),
-                                            null,
-                                        );
-                                        switch (wait_result) {
-                                            .woken => {},
-                                            .timed_out => unreachable,
-                                            .canceled, .failed => return error.Canceled,
-                                        }
-                                        if (!backend.processIsAlive()) return error.NetworkDown;
-                                        continue :probe_wait;
-                                    },
-                                    else => return error.NetworkDown,
-                                };
-                                probe_pending = false;
-                                wakeAfterConnectProbeRemoval(
-                                    backend,
-                                    listener_backend,
-                                    to_node,
-                                );
-                                switch (probe_result) {
-                                    .delivered => break :probe_wait,
-                                    .dropped => |reason| switch (reason) {
-                                        .source_down => return error.NetworkDown,
-                                        .destination_down, .link_disabled => return error.HostUnreachable,
-                                    },
-                                }
-                            }
-                        },
-                    }
-                }
-            }
-
-            const listener = listener_backend.listener(listener_handle) orelse return error.ConnectionRefused;
-            if (listener.closed) return error.ConnectionRefused;
+            const listener_ref = backend.findOpenListenerRef(address) orelse return error.ConnectionRefused;
+            const listener_backend = listener_ref.backend;
+            const listener_handle = listener_ref.handle;
+            const listener = listener_ref.state;
             if (listener.pending.items.len >= listener.backlog) return error.ConnectionRefused;
 
             const client = backend.allocator.create(Backend.ConnectionState) catch return error.SystemResources;
@@ -605,12 +288,12 @@ pub fn Ops(comptime Backend: type) type {
             client_address.setPort(
                 backend.allocateEphemeralPort(&client_address) catch return error.AddressUnavailable,
             );
-            client.* = .{ .address = address.*, .node = client_node };
+            client.* = .{ .address = address.* };
             errdefer client.inbox.deinit(backend.allocator);
 
             const server = listener_backend.allocator.create(Backend.ConnectionState) catch return error.SystemResources;
             errdefer listener_backend.allocator.destroy(server);
-            server.* = .{ .address = client_address, .node = listener.node };
+            server.* = .{ .address = client_address };
             errdefer server.inbox.deinit(listener_backend.allocator);
 
             const client_handle = backend.createHandle(.{ .connection = client }) catch return error.SystemResources;
@@ -695,9 +378,7 @@ pub fn Ops(comptime Backend: type) type {
                 };
             }
             if (connection.read_shutdown) return 0;
-            if (connection.node) |node| try drainNetworkReady(backend, node);
             while (connection.inbox.items.len == 0) {
-                const deadline_ns = if (connection.node) |node| try nextNetworkDeliveryAt(backend, node) else null;
                 if (connection.read_error) |err| {
                     connection.read_error = null;
                     return err;
@@ -710,10 +391,10 @@ pub fn Ops(comptime Backend: type) type {
                         true
                 else
                     true;
-                if (peer_closed and deadline_ns == null) return 0;
+                if (peer_closed) return 0;
                 const wait_set = backend.futex_wait_set orelse return error.ConnectionTimedOut;
                 connection.waiters += 1;
-                const wait_result = wait_set.blockUntilCancelable(backend.connectionWaitKey(src), deadline_ns);
+                const wait_result = wait_set.blockUntilCancelable(backend.connectionWaitKey(src), null);
                 connection.waiters -= 1;
                 switch (wait_result) {
                     .woken => {},
@@ -729,7 +410,6 @@ pub fn Ops(comptime Backend: type) type {
                     backend.retireClosedNetHandleIfIdle(src);
                     return error.SocketUnconnected;
                 }
-                if (connection.node) |node| try drainNetworkReady(backend, node);
             }
 
             var total_read: usize = 0;
@@ -767,138 +447,6 @@ pub fn Ops(comptime Backend: type) type {
             const peer = peer_ref.backend.connection(peer_ref.handle) orelse return error.ConnectionResetByPeer;
             if (peer.closed) return error.ConnectionResetByPeer;
 
-            if (connection.node) |from_node| {
-                if (peer.node) |to_node| {
-                    var frame: std.ArrayList(u8) = .empty;
-                    defer frame.deinit(backend.allocator);
-
-                    const payload_len = try appendStreamFrame(backend, &frame, peer_ref.handle, header, data, splat);
-                    if (payload_len == 0) return 0;
-
-                    const payload = frame.items[stream_frame_handle_size..];
-                    var segment: std.ArrayList(u8) = .empty;
-                    defer segment.deinit(backend.allocator);
-
-                    var offset: usize = 0;
-                    while (offset < payload.len) {
-                        const segment_len = @min(max_stream_segment_len, payload.len - offset);
-                        const bytes = if (offset == 0 and segment_len == payload.len)
-                            frame.items
-                        else blk: {
-                            segment.clearRetainingCapacity();
-                            segment.appendNTimes(backend.allocator, 0, stream_frame_handle_size) catch {
-                                if (offset > 0) return offset;
-                                return error.SystemResources;
-                            };
-                            std.mem.writeInt(
-                                u64,
-                                segment.items[0..stream_frame_handle_size],
-                                @intCast(peer_ref.handle),
-                                .little,
-                            );
-                            segment.appendSlice(backend.allocator, payload[offset..][0..segment_len]) catch {
-                                if (offset > 0) return offset;
-                                return error.SystemResources;
-                            };
-                            break :blk segment.items;
-                        };
-
-                        while (true) {
-                            // The peer can close or die while this writer is
-                            // parked on backpressure; re-resolve and validate
-                            // it before every attempt so a stale pointer is
-                            // never dereferenced and a dead peer surfaces as
-                            // a reset instead of a silent retry.
-                            const live_peer = peer_ref.backend.connection(peer_ref.handle) orelse {
-                                if (offset > 0) return offset;
-                                return error.ConnectionResetByPeer;
-                            };
-                            if (live_peer.closed or
-                                live_peer.read_shutdown or
-                                live_peer.read_error != null or
-                                live_peer.read_failed)
-                            {
-                                if (offset > 0) return offset;
-                                return error.ConnectionResetByPeer;
-                            }
-
-                            const send_result = network_module.internal.sendStreamBytesFromControl(
-                                backend.network_control,
-                                from_node,
-                                to_node,
-                                @intCast(peer_ref.handle),
-                                bytes,
-                                connection.delivery_floor_ns,
-                            ) catch |err| switch (err) {
-                                // Backpressure: a real transport blocks the
-                                // writer when the in-flight window is full,
-                                // whether the byte pool or the directed path
-                                // queue is what filled up. Park on the
-                                // world-global backpressure key until any
-                                // receiver drains a frame, then retry. Two
-                                // peers both blocked writing at each other
-                                // is a real deadlock, exactly as it is on
-                                // TCP, and surfaces through deadlock
-                                // detection.
-                                error.PoolExhausted, error.EventQueueFull => {
-                                    const wait_set = backend.futex_wait_set orelse {
-                                        if (offset > 0) return offset;
-                                        return errors.mapNetworkWriteError(err);
-                                    };
-                                    connection.waiters += 1;
-                                    const wait_result = wait_set.blockUntilCancelable(
-                                        stream_backpressure_wait_key,
-                                        null,
-                                    );
-                                    connection.waiters -= 1;
-                                    switch (wait_result) {
-                                        .woken, .timed_out => {},
-                                        .canceled, .failed => {
-                                            // Same closed-while-canceled race
-                                            // as the read park: never skip
-                                            // retiring a closed idle handle.
-                                            if (connection.closed) backend.retireClosedNetHandleIfIdle(dest);
-                                            if (offset > 0) return offset;
-                                            return error.Canceled;
-                                        },
-                                    }
-                                    if (connection.closed) {
-                                        backend.retireClosedNetHandleIfIdle(dest);
-                                        if (offset > 0) return offset;
-                                        return error.SocketUnconnected;
-                                    }
-                                    continue;
-                                },
-                                else => {
-                                    if (offset > 0) return offset;
-                                    return errors.mapNetworkWriteError(err);
-                                },
-                            };
-
-                            switch (send_result) {
-                                .queued => |queued| {
-                                    connection.delivery_floor_ns = queued.deliver_at;
-                                    peer_ref.backend.wakeConnection(peer_ref.handle, 1);
-                                    offset += segment_len;
-                                },
-                                .dropped => {
-                                    if (live_peer.read_error == null) live_peer.read_error = error.ConnectionTimedOut;
-                                    live_peer.read_failed = true;
-                                    peer_ref.backend.wakeConnection(peer_ref.handle, 1);
-                                    // The transport accepted this segment but
-                                    // cannot preserve a reliable byte stream.
-                                    // Stop before any suffix can be exposed.
-                                    offset += segment_len;
-                                    return offset;
-                                },
-                            }
-                            break;
-                        }
-                    }
-                    return payload_len;
-                }
-            }
-
             const start_len = peer.inbox.items.len;
             errdefer peer.inbox.shrinkRetainingCapacity(start_len);
 
@@ -935,21 +483,11 @@ pub fn Ops(comptime Backend: type) type {
                     connection.write_shutdown = true;
                 },
             }
-            if (connection.read_shutdown) {
-                connection.inbox.clearRetainingCapacity();
-                if (connection.node) |node| {
-                    _ = network_module.internal.discardStreamFramesFromControl(
-                        backend.network_control,
-                        node,
-                        @intCast(handle),
-                    );
-                }
-            }
+            if (connection.read_shutdown) connection.inbox.clearRetainingCapacity();
             backend.wakeConnection(handle, std.math.maxInt(usize));
             if (connection.peer) |peer| {
                 peer.backend.wakeConnection(peer.handle, std.math.maxInt(usize));
             }
-            wakeBackpressuredWriters(backend);
         }
     };
 }

@@ -115,7 +115,7 @@ test "011: storage layouts are validated and capsules record them" {
     } }));
 
     // Options from before 0.11 carry no layout and mean one shared domain.
-    const parsed = try std.json.parseFromSlice(mar.SimNetworkOptions, std.testing.allocator, "{\"nodes\":3}", .{});
+    const parsed = try std.json.parseFromSlice(mar.SimNetworkOptions, std.testing.allocator, "{\"nodes\":3,\"semantics\":\"tcp_v1\"}", .{});
     defer parsed.deinit();
     try std.testing.expectEqual(mar.StorageLayout.shared, parsed.value.storage);
     const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, mar.SimNetworkOptions{ .nodes = 3 }, .{});

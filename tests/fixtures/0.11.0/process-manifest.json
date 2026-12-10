@@ -57,7 +57,15 @@
     "network": {
       "nodes": 2,
       "service_nodes": 0,
-      "path_capacity": 64
+      "path_capacity": 64,
+      "semantics": "tcp_v1",
+      "timing": "linux",
+      "tcp": {
+        "send_buffer_bytes": 65536,
+        "receive_buffer_bytes": 65536,
+        "mss": 1460
+      },
+      "model_version": 5
     },
     "task_stack_size": 1048576,
     "task_start_jitter_ns": 0,

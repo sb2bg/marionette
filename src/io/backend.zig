@@ -619,9 +619,6 @@ pub const Backend = struct {
     /// mid-operation never runs its defers, so these register here and any
     /// killed-task survivors are swept after task retirement.
     op_scratch: std.ArrayList(OpScratch) = .empty,
-    /// Queued connect probes owned by suspended tasks. Process kill destroys
-    /// fibers without running defers, so probe ownership must also live here.
-    connect_probes: std.ArrayList(ConnectProbe) = .empty,
     /// Tasks parked in a `Batch` await, keyed by the socket handles they
     /// watch, so a readiness wake on any of them reaches the batch.
     batch_waiters: std.ArrayList(BatchWaiter) = .empty,
@@ -685,12 +682,6 @@ pub const Backend = struct {
         task_id: ?u64,
     };
 
-    const ConnectProbe = struct {
-        id: u64,
-        destination_backend: *Backend,
-        destination_node: network_module.NodeId,
-    };
-
     const FutexKeyEntry = struct {
         address: usize,
         key: usize,
@@ -711,7 +702,7 @@ pub const Backend = struct {
     pub const ListenerState = struct {
         address: Io.net.IpAddress,
         node: ?network_module.NodeId = null,
-        /// Engine listener under `tcp_v1`.
+        /// Engine listener, when a network is configured.
         tcp: ?u64 = null,
         backlog: u31,
         pending: std.ArrayList(SocketHandle) = .empty,
@@ -722,13 +713,13 @@ pub const Backend = struct {
     pub const ConnectionState = struct {
         address: Io.net.IpAddress,
         node: ?network_module.NodeId = null,
-        /// Engine connection under `tcp_v1`.
+        /// Engine connection, when a network is configured. Without one the
+        /// connection is an in-memory pipe to `peer`.
         tcp: ?u64 = null,
         inbox: std.ArrayList(u8) = .empty,
         read_error: ?Io.net.Stream.Reader.Error = null,
         read_failed: bool = false,
         peer: ?SocketRef = null,
-        delivery_floor_ns: u64 = 0,
         read_shutdown: bool = false,
         write_shutdown: bool = false,
         closed: bool = false,
@@ -874,11 +865,6 @@ pub const Backend = struct {
         self.path_gate.deinit();
         for (self.op_scratch.items) |entry| self.allocator.free(entry.buffer);
         self.op_scratch.deinit(self.allocator);
-        // The shared byte runtime owns queued packets and is registered after
-        // the process runtime when first used, so world teardown destroys it
-        // first. Kill paths discard probes while the network is live; ordinary
-        // teardown only releases this process-local ownership ledger.
-        self.connect_probes.deinit(self.allocator);
         self.batch_waiters.deinit(self.allocator);
         child_ops.discardChildren(self);
         self.children.deinit(self.allocator);
@@ -927,41 +913,6 @@ pub const Backend = struct {
     fn currentTaskId(self: *Backend) ?u64 {
         const runtime = self.task_runtime orelse return null;
         return runtime.currentTaskId();
-    }
-
-    pub fn registerConnectProbe(
-        self: *Backend,
-        id: u64,
-        destination_backend: *Backend,
-        destination_node: network_module.NodeId,
-    ) std.mem.Allocator.Error!void {
-        try self.connect_probes.append(self.allocator, .{
-            .id = id,
-            .destination_backend = destination_backend,
-            .destination_node = destination_node,
-        });
-    }
-
-    pub fn releaseConnectProbe(self: *Backend, id: u64) void {
-        for (self.connect_probes.items, 0..) |probe, index| {
-            if (probe.id != id) continue;
-            _ = self.connect_probes.swapRemove(index);
-            return;
-        }
-    }
-
-    fn discardConnectProbes(self: *Backend) void {
-        var discarded_any = false;
-        for (self.connect_probes.items) |probe| {
-            if (network_module.internal.discardStreamPacketFromControl(self.network_control, probe.id)) {
-                discarded_any = true;
-                probe.destination_backend.wakeConnectionsForNode(probe.destination_node);
-            }
-        }
-        self.connect_probes.clearRetainingCapacity();
-        if (discarded_any) if (self.futex_wait_set) |wait_set| {
-            _ = wait_set.wake(futex_module.stream_backpressure_wait_key, std.math.maxInt(usize));
-        };
     }
 
     fn sweepInactiveOpScratch(self: *Backend, task_control: ?ProcessTaskControl) void {
@@ -1088,13 +1039,6 @@ pub const Backend = struct {
         return futex_module.waitKey(.connection, @intCast(handle));
     }
 
-    /// Connect probes normally wake by timer, but clearing a clog early wakes
-    /// them explicitly. Their sleep-tagged odd payloads are disjoint from the
-    /// even payloads used by task-start jitter.
-    pub fn connectProbeWaitKey(_: *Backend, id: u64) usize {
-        return futex_module.connectProbeWaitKey(id);
-    }
-
     pub fn sleepWaitKey(_: *Backend) usize {
         return futex_module.waitKey(.sleep, 0);
     }
@@ -1114,10 +1058,8 @@ pub const Backend = struct {
         }
     }
 
-    /// Removing a connect probe can expose an already-ready data frame at the
-    /// head of the same directed path. Its original targeted wake may already
-    /// have been consumed while the probe hid the frame, so wake every reader
-    /// on the destination node to make it recompute network readiness.
+    /// A harness fault change (clog, unclog, fault add or heal) wakes every
+    /// reader on the node so it recomputes readiness.
     pub fn wakeConnectionsForNode(self: *Backend, node: network_module.NodeId) void {
         for (self.handles.items) |entry| switch (entry.state) {
             .connection => |connection_state| {
@@ -1127,13 +1069,6 @@ pub const Backend = struct {
             },
             .listener, .file, .pipe => {},
         };
-    }
-
-    pub fn wakeConnectProbes(self: *Backend) void {
-        const wait_set = self.futex_wait_set orelse return;
-        for (self.connect_probes.items) |probe| {
-            _ = wait_set.wake(self.connectProbeWaitKey(probe.id), std.math.maxInt(usize));
-        }
     }
 
     /// Wake tasks blocked on a listener handle becoming ready, if a
@@ -1219,36 +1154,11 @@ pub const Backend = struct {
             self.wakeBatchWaiters(@intCast(handle));
             return;
         }
-        if (connection_state.node) |node| {
-            _ = network_module.internal.discardStreamFramesFromControl(
-                self.network_control,
-                node,
-                @intCast(handle),
-            );
-        }
         self.wakeConnection(handle, std.math.maxInt(usize));
-        // A writer blocked on shared stream backpressure parks on the
-        // world-global key, not its handle key; teardown (close, shutdown,
-        // process kill) must wake it so it observes the close or reset
-        // instead of staying parked forever.
-        if (self.futex_wait_set) |wait_set| {
-            _ = wait_set.wake(futex_module.stream_backpressure_wait_key, std.math.maxInt(usize));
-        }
         if (connection_state.peer) |peer| {
             if (reset_peer) {
                 if (peer.backend.connection(peer.handle)) |peer_state| {
                     if (!peer_state.closed) {
-                        // A reset is terminal once surfaced. Retire frames that
-                        // the dying endpoint accepted but that have not reached
-                        // the peer yet; otherwise a later read could clear the
-                        // reset and then observe those delayed bytes.
-                        if (peer_state.node) |peer_node| {
-                            _ = network_module.internal.discardStreamFramesFromControl(
-                                peer.backend.network_control,
-                                peer_node,
-                                @intCast(peer.handle),
-                            );
-                        }
                         if (peer_state.read_error == null) {
                             peer_state.read_error = error.ConnectionResetByPeer;
                         }
@@ -1778,7 +1688,6 @@ pub const Backend = struct {
             const node = self.process_node orelse 0;
             if (options.invalidate_files) engine.machineCrash(node) else engine.processExit(node);
         }
-        self.discardConnectProbes();
         var index: usize = 0;
         while (index < self.handles.items.len) {
             const entry = &self.handles.items[index];
@@ -2488,7 +2397,6 @@ pub const ProcessRuntime = struct {
         const self: *ProcessRuntime = @ptrCast(@alignCast(ptr));
         for (self.backends, 0..) |*backend, index| {
             backend.wakeConnectionsForNode(@intCast(index));
-            backend.wakeConnectProbes();
         }
     }
 
@@ -3401,9 +3309,9 @@ fn simCheckCancel(userdata: ?*anyopaque) Io.Cancelable!void {
 const net_tcp_ops = net_tcp_module.Ops(Backend);
 
 /// Whether `operation` would complete without blocking. File operations and
-/// unsupported datagram operations always complete. Streams under `tcp_v1`
-/// report real readiness; `legacy_v0` streams are ready only when their
-/// outcome is already known.
+/// unsupported datagram operations always complete. Network streams report
+/// real readiness; in-memory streams are ready only when their outcome is
+/// already known.
 fn simOperationReady(backend: *Backend, operation: Io.Operation) bool {
     switch (operation) {
         .net_read => |read| {
@@ -3413,7 +3321,6 @@ fn simOperationReady(backend: *Backend, operation: Io.Operation) bool {
                 const engine = backend.tcpEngine() orelse return true;
                 return net_tcp_ops.readReady(engine, connection);
             }
-            if (connection.node) |node| net_ops.drainNetworkReadyForBatch(backend, node);
             return connection.inbox.items.len > 0 or connection.read_error != null or
                 connection.read_failed or connection.read_shutdown;
         },
@@ -3470,7 +3377,7 @@ fn simBatchAwait(backend: *Backend, batch: *Io.Batch, deadline: ?u64, concurrent
         if (batch.completed.head != .none or batch.submitted.head == .none) return;
         if (deadline) |at| if (at <= backend.world.now()) return error.Timeout;
         const wait_set = backend.futex_wait_set orelse return error.ConcurrencyUnavailable;
-        // Legacy streams are pull-based: nothing wakes a batch waiting on them.
+        // In-memory streams (no network configured) never wake a batch.
         var watched = batch.submitted.head;
         while (watched != .none) {
             const storage = &batch.storage[watched.toIndex()];

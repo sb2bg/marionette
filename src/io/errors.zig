@@ -1,44 +1,8 @@
-//! Translation from Marionette fault errors to `std.Io` error vocabularies.
+//! Translation from Marionette disk fault errors to `std.Io` error vocabularies.
 
 const std = @import("std");
 const disk_module = @import("../disk/root.zig");
 const Io = std.Io;
-
-pub fn mapNetworkReadError(err: anyerror) Io.net.Stream.Reader.Error {
-    return switch (err) {
-        error.OutOfMemory => error.SystemResources,
-        else => error.NetworkDown,
-    };
-}
-
-pub fn mapNetworkWriteError(err: anyerror) Io.net.Stream.Writer.Error {
-    return switch (err) {
-        error.OutOfMemory,
-        error.EventQueueFull,
-        => error.SystemResources,
-        error.InvalidNode => error.NetworkUnreachable,
-        error.NetworkUnavailable,
-        error.InvalidDuration,
-        error.InvalidRate,
-        => error.NetworkDown,
-        else => error.NetworkDown,
-    };
-}
-
-pub fn mapNetworkConnectError(err: anyerror) Io.net.IpAddress.ConnectError {
-    return switch (err) {
-        error.OutOfMemory,
-        error.EventQueueFull,
-        error.PoolExhausted,
-        => error.SystemResources,
-        error.InvalidNode => error.NetworkUnreachable,
-        error.NetworkUnavailable,
-        error.InvalidDuration,
-        error.InvalidRate,
-        => error.NetworkDown,
-        else => error.NetworkDown,
-    };
-}
 
 pub fn mapDiskReadError(err: disk_module.DiskError) Io.File.ReadPositionalError {
     return switch (err) {

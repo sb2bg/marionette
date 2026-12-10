@@ -176,7 +176,7 @@ pub const Endpoint = network_module.Endpoint;
 /// `per_host_v1`.
 pub const AnyNetworkControl = network_module.AnyNetworkControl;
 
-/// Network semantics version (`legacy_v0` or `tcp_v1`).
+/// Network semantics version. `tcp_v1` is the only one.
 pub const NetworkSemantics = network_module.Semantics;
 
 /// How simulated hosts own addresses and ports.
@@ -365,7 +365,6 @@ test {
     _ = @import("record_format.zig");
     _ = @import("diagnosis.zig");
     _ = @import("env.zig");
-    _ = @import("message_pool.zig");
     _ = @import("network/root.zig");
     _ = @import("run.zig");
     _ = @import("run_types.zig");

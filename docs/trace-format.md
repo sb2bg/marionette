@@ -164,16 +164,13 @@ Rules:
   `fault_evolution.boundary now_ns=<u64>`. Seeded scheduling draws and any
   network or process state transitions caused at that timestamp follow the
   boundary record.
-- Unstable network events use `network.send`, `network.drop`, and
+- Typed endpoint messages use `network.send`, `network.drop`, and
   `network.deliver` with stable packet ids and node ids.
 - Node-state changes use `network.node`.
 - Link-filter changes use `network.link`, `network.partition`, and
   `network.heal`. Link-only healing uses `network.heal_links`.
 - Path-clog changes use `network.clog`, `network.unclog`, and
   `network.unclog_all`.
-- The scheduler-backed stream adapter records `io.net.deliver` for delivered
-  framed bytes and `io.net.delivery_error` when a delivery-time topology fault
-  is translated into a stream error.
 - Logical process lifecycle records use `process.kill node=<u64> reason=<literal>`
   and `process.restart node=<u64>`. Reasons are `manual` (the harness killed
   it), `restart` (the kill before a harness restart), `auto_crash` (process
@@ -209,7 +206,7 @@ Rules:
 `tcp_v1` (0.9) adds these events without changing the line grammar. Addresses
 print as `10.0.0.1:7000` or `[fd00::1]:7000`.
 
-- `network.model semantics=tcp_v1 address_model=<shared_v0|per_host_v1>
+- `network.model semantics=tcp_v1 address_model=per_host_v1
   timing=<linux|compressed> mss=<u64> send_buffer=<u64> receive_buffer=<u64>`
   once, when the network is composed.
 - `net.send pkt=<u64> from=<node> to=<node> src=<addr> dst=<addr>
@@ -236,8 +233,7 @@ print as `10.0.0.1:7000` or `[fd00::1]:7000`.
   mode=<drop|hold|slow|reject> paths=<u64> delay_ns=<ns> until_ns=<ns|0>`,
   `network.fault_heal fault=<id> reason=<healed|expired|link_enabled|unclog|unclog_all|auto_heal|replaced>`,
   and `network.fault_heal_all faults=<u64>` (with `scope=links` from
-  `healLinks`). Under `legacy_v0`, `partition` records only its
-  `network.partition` event.
+  `healLinks`).
 - `netstat.begin reason=<deadlock|check_failed|scenario_error|watchdog|...>`,
   `netstat.listen`, `netstat.tcp`, `netstat.fault`, and `netstat.end`. A
   watchdog failure's table carries `derived=trace`.

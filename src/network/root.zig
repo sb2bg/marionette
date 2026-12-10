@@ -37,19 +37,11 @@ pub const StorageLayout = types.StorageLayout;
 /// production environment.
 pub const internal = struct {
     pub const NetworkFaultOptions = types.NetworkFaultOptions;
-    pub const SimByteDropReason = sim.SimByteDropReason;
-    pub const SimByteSendResult = sim.SimByteSendResult;
-    pub const SimProbeDropReason = sim.SimProbeDropReason;
-    pub const SimProbeResult = sim.SimProbeResult;
     pub const StreamWaitObserver = sim.StreamWaitObserver;
 
-    pub const discardStreamFramesFromControl = sim.discardStreamFramesFromControl;
     pub const endpointFromControl = sim.endpointFromControl;
     pub const faultEvolutionParticipantFromControl = control.internal.faultEvolutionParticipant;
     pub const initSimControl = sim.initSimControl;
-    pub const nextStreamDeliveryAtForControl = sim.nextStreamDeliveryAtForControl;
-    pub const commitReadyStreamEventFromControl = sim.commitReadyStreamEventFromControl;
-    pub const peekReadyStreamEventFromControl = sim.peekReadyStreamEventFromControl;
     pub const processCountFromControl = sim.processCountFromControl;
     pub const tcpEngineFromControl = sim.tcpEngineFromControl;
     pub const attachTcpNotifierFromControl = sim.attachTcpNotifierFromControl;
@@ -57,15 +49,7 @@ pub const internal = struct {
     pub const TcpEngine = tcp.Engine;
     pub const TcpNotifier = tcp.Notifier;
     pub const tcp_ephemeral_port_min = tcp.ephemeral_port_min;
-    pub const streamPathStateFromControl = sim.streamPathStateFromControl;
-    pub const sendStreamBytesFromControl = sim.sendStreamBytesFromControl;
-    pub const sendStreamProbeFromControl = sim.sendStreamProbeFromControl;
-    pub const commitReadyStreamProbeFromControl = sim.commitReadyStreamProbeFromControl;
     pub const attachStreamWaitObserverFromControl = sim.attachStreamWaitObserverFromControl;
-    pub const discardStreamPacketFromControl = sim.discardStreamPacketFromControl;
-    pub const streamProbeReadyAtFromControl = sim.streamProbeReadyAtFromControl;
-    pub const streamLiveBuffersFromControl = sim.streamLiveBuffersFromControl;
-    pub const streamQueuedPacketsFromControl = sim.streamQueuedPacketsFromControl;
 };
 
 test {

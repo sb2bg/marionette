@@ -78,7 +78,10 @@ pub const Capsule = struct {
 
     /// Parse owned storage, rejecting unsupported versions and malformed decisions.
     pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) !Capsule {
-        const parsed = try std.json.parseFromSlice(Envelope, allocator, bytes, .{ .allocate = .alloc_always });
+        const parsed = std.json.parseFromSlice(Envelope, allocator, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+            error.MissingField => return if (try namesRemovedNetworkModel(allocator, bytes)) error.UnsupportedReplayVersion else err,
+            else => return err,
+        };
         errdefer parsed.deinit();
         const value = parsed.value;
         if (!std.mem.eql(u8, value.format, "marionette.replay") or value.version != 1) return error.UnsupportedReplayVersion;
@@ -91,7 +94,7 @@ pub const Capsule = struct {
         }
         try @import("seed.zig").validateSeedSchedule(value.options.seed_schedule);
         if (value.simulate.network) |network| {
-            if (network.semantics != .legacy_v0 and network.model_version != network_types.network_semantic_version)
+            if (network.model_version != network_types.network_semantic_version)
                 return error.IncompatibleNetworkModel;
         }
         var verified = try value.result.cloneResult(allocator);
@@ -125,3 +128,16 @@ pub const Capsule = struct {
         return self.parsed.value.result.cloneResult(allocator);
     }
 };
+
+/// A capsule written before 0.9 configures a network without naming its
+/// semantics. That model was removed in 0.11.
+fn namesRemovedNetworkModel(allocator: std.mem.Allocator, bytes: []const u8) !bool {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const simulate = parsed.value.object.get("simulate") orelse return false;
+    if (simulate != .object) return false;
+    const network = simulate.object.get("network") orelse return false;
+    if (network != .object) return false;
+    return network.object.get("semantics") == null;
+}

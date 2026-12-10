@@ -381,8 +381,10 @@ contract; they do not replace a semantic decision tape for durable replay.
 
 `ReplayIdentity` identifies the pinned build, workload/SUT, toolchain, target,
 optimization mode, and disk model. The capsule's simulation options carry the
-network semantics and model version. Decode rejects a `tcp_v1` capsule from
-another model version with `error.IncompatibleNetworkModel`.
+network semantics and model version. Decode rejects a capsule from another
+model version with `error.IncompatibleNetworkModel`, and one written before
+0.9, whose `legacy_v0` model was removed, with
+`error.UnsupportedReplayVersion`.
 
 - `ReplayCapsule.encode` returns caller-owned JSON bytes from a complete
   reproducible report. The report retains the simulation options actually

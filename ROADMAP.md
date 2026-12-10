@@ -22,17 +22,10 @@ there. The replicated-service example covers the same path here.
 
 Work for the stabilization candidates, in order:
 
-- **Remove `legacy_v0` and `shared_v0`.** Deprecated since 0.9, and the
-  ledger requires deprecated surfaces gone or frozen before the first
-  candidate. Port the remaining characterization and regression tests to
-  `tcp_v1` first; most references are in `src/io/tests.zig` and
-  `src/network/tests.zig`. Capsules recorded before 0.9 then fail to load
-  instead of replaying under the legacy model. Removing the pull-based legacy
-  streams also drops a special case from `Batch` readiness and process kill.
 - **Unify resource ownership.** Internal, with no public API change. Each
   backend keeps about a dozen separate registries (handles, directory
-  handles, futures, closures, group states, futex keys, op scratch, connect
-  probes, batch waiters, children), and process kill, deinit, and leak checks
+  handles, futures, closures, group states, futex keys, op scratch, batch
+  waiters, children), and process kill, deinit, and leak checks
   tear each down by hand. Every new resource kind touches all of them, and
   ad hoc keys let ownership leak across boundaries: a file deletion once
   closed handles in another storage domain. Replace them with one owner-keyed

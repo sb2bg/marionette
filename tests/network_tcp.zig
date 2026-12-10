@@ -492,12 +492,11 @@ test "tcp_v1: capsules record the network model and replay exactly" {
         try std.testing.expectError(error.IncompatibleNetworkModel, mar.ReplayCapsule.decode(std.testing.allocator, changed));
     }
 
-    // A capsule written before 0.9 names no model and replays as legacy.
+    // A capsule written before 0.9 names no model. That model is gone, so
+    // the capsule is an unsupported version.
     const legacy = try std.mem.replaceOwned(u8, std.testing.allocator, bytes, "\"semantics\":\"tcp_v1\",", "");
     defer std.testing.allocator.free(legacy);
-    var legacy_capsule = try mar.ReplayCapsule.decode(std.testing.allocator, legacy);
-    defer legacy_capsule.deinit();
-    try std.testing.expectEqual(mar.NetworkSemantics.legacy_v0, legacy_capsule.simulateOptions().network.?.semantics);
+    try std.testing.expectError(error.UnsupportedReplayVersion, mar.ReplayCapsule.decode(std.testing.allocator, legacy));
 }
 
 test "tcp_v1: closing over unread data resets the peer" {

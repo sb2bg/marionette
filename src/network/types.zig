@@ -37,11 +37,6 @@ pub const NetworkError = error{
 /// carries `network_semantic_version`, so a capsule never replays under a
 /// different model.
 pub const Semantics = enum {
-    /// The pre-0.9 pull model: delivery waits for readers, faults become
-    /// immediate errors, and close and kill reach peers through shared state.
-    /// Deprecated: retained so recorded evidence and its characterization
-    /// tests keep running, until those are ported to `tcp_v1`.
-    legacy_v0,
     /// TCP-lite over a push-based fabric: handshake, cumulative ACKs,
     /// receive windows, timed retransmission with backoff, and FIN and RST on
     /// the wire. A fault by itself produces silence.
@@ -50,8 +45,6 @@ pub const Semantics = enum {
 
 /// How simulated hosts own addresses and ports.
 pub const AddressModel = enum {
-    /// One port namespace for the whole world; any node may bind any IP.
-    shared_v0,
     /// Each host owns `10.0.0.(node + 1)` and `fd00::(node + 1)`, loopback,
     /// its own port table, and its own ephemeral range. Binding another
     /// host's address fails with `AddressUnavailable`, and `accept` reports
@@ -157,13 +150,12 @@ pub const SimNetworkOptions = struct {
     /// partitions but should not be selected as the isolated service node.
     /// Defaults to all configured processes when zero.
     service_nodes: usize = 0,
-    /// Maximum packets queued on one directed path (`legacy_v0` streams
-    /// and typed endpoints).
+    /// Maximum packets queued on one directed path of typed endpoints.
     path_capacity: usize = 64,
     /// Network semantics. See `Semantics`.
     semantics: Semantics = default_semantics,
-    /// Address model; null selects the semantics' native model
-    /// (`shared_v0` for `legacy_v0`, `per_host_v1` for `tcp_v1`).
+    /// Address model; null selects the semantics' native model,
+    /// `per_host_v1`.
     address_model: ?AddressModel = null,
     /// Timer profile for `tcp_v1`.
     timing: TimingProfile = .linux,
@@ -203,22 +195,19 @@ pub const SimNetworkOptions = struct {
 
     pub fn resolvedAddressModel(self: SimNetworkOptions) AddressModel {
         return self.address_model orelse switch (self.semantics) {
-            .legacy_v0 => .shared_v0,
             .tcp_v1 => .per_host_v1,
         };
     }
 
     pub fn validateModel(self: SimNetworkOptions) NetworkError!void {
-        if (self.semantics == .legacy_v0 and self.resolvedAddressModel() != .shared_v0) return error.InvalidNetworkModel;
-        if (self.semantics == .tcp_v1) {
-            if (self.tcp.mss == 0 or self.tcp.send_buffer_bytes == 0 or self.tcp.receive_buffer_bytes == 0)
-                return error.InvalidNetworkModel;
-        }
+        if (self.tcp.mss == 0 or self.tcp.send_buffer_bytes == 0 or self.tcp.receive_buffer_bytes == 0)
+            return error.InvalidNetworkModel;
     }
 
-    /// Capsules written before 0.9 have no model fields; they parse as
-    /// `legacy_v0`. Fields equal to the legacy defaults are omitted on
-    /// encode so legacy capsules keep their bytes.
+    /// Capsules written before 0.9 have no `semantics` field. Their model
+    /// was removed in 0.11, so these options fail to parse with
+    /// `error.MissingField`, which `ReplayCapsule.decode` reports as
+    /// `error.UnsupportedReplayVersion`.
     pub fn jsonStringify(self: SimNetworkOptions, writer: anytype) !void {
         try writer.beginObject();
         try writer.objectField("nodes");
@@ -227,24 +216,18 @@ pub const SimNetworkOptions = struct {
         try writer.write(self.service_nodes);
         try writer.objectField("path_capacity");
         try writer.write(self.path_capacity);
-        if (self.semantics != .legacy_v0) {
-            try writer.objectField("semantics");
-            try writer.write(self.semantics);
-        }
+        try writer.objectField("semantics");
+        try writer.write(self.semantics);
         if (self.address_model) |model| {
             try writer.objectField("address_model");
             try writer.write(model);
         }
-        if (self.semantics != .legacy_v0 or self.timing != .linux) {
-            try writer.objectField("timing");
-            try writer.write(self.timing);
-        }
-        if (self.semantics != .legacy_v0) {
-            try writer.objectField("tcp");
-            try writer.write(self.tcp);
-            try writer.objectField("model_version");
-            try writer.write(self.model_version);
-        }
+        try writer.objectField("timing");
+        try writer.write(self.timing);
+        try writer.objectField("tcp");
+        try writer.write(self.tcp);
+        try writer.objectField("model_version");
+        try writer.write(self.model_version);
         // Missing on parse means `shared`, the layout before 0.11.
         if (self.storage != .shared) {
             try writer.objectField("storage");
@@ -261,7 +244,7 @@ pub const SimNetworkOptions = struct {
         nodes: usize,
         service_nodes: usize = 0,
         path_capacity: usize = 64,
-        semantics: Semantics = .legacy_v0,
+        semantics: Semantics,
         address_model: ?AddressModel = null,
         timing: TimingProfile = .linux,
         tcp: TcpOptions = .{},

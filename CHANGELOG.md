@@ -48,6 +48,21 @@ domain, shared only on request.
   fails the run instead of dropping the event. See
   [Child Processes](docs/api.md#child-processes).
 
+- **Breaking: `legacy_v0` and `shared_v0` are removed.** Deprecated since
+  0.9. `tcp_v1` with per-host addresses is the only network model, so
+  `NetworkSemantics` and `AddressModel` each have one value. Capsules written
+  before 0.9 name no model; decode now rejects them with
+  `error.UnsupportedReplayVersion`, and they replay only on their pinned
+  build. Without a `network` option, `std.Io.net` still connects tasks of
+  the one host through in-memory pipes. Tests that characterized legacy
+  behavior (connect probes, stream frames on path queues, shared stream
+  backpressure, the `network_characterization` probes) are gone; their
+  `tcp_v1` counterparts are in `tests/network_tcp.zig`. The rest now run
+  under `tcp_v1`. The 0.11 compatibility fixtures for the process scenario
+  were regenerated: its two hosts gain a `network.model` event and a
+  `tcp.machine_crash` at the disk crash, and the test classifies exactly
+  those changes against 0.10.1.
+
 - **Breaking: per-host storage by default.** With a network, every host gets
   its own simulated disk (`SimNetworkOptions.storage = .per_host`), so hosts
   can use the same local paths independently. `shared_storage_hosts` names

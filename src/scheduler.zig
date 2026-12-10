@@ -210,8 +210,7 @@ pub const TaskScheduler = struct {
                 const latest_representable_delay = remaining - remaining % tick_ns;
                 const effective_delay = @min(task.start_delay_ns, latest_representable_delay);
                 const wake_at = now + effective_delay;
-                // Task-start waits use the even half of the sleep-key payload
-                // space; explicitly woken connect probes use the odd half. A
+                // Task-start waits use their own sleep-key payloads. A
                 // spurious wake must still not start the task early. At the
                 // clock ceiling, clamp to the latest representable tick
                 // instead of overflowing the timestamp.
@@ -2379,9 +2378,6 @@ test "TaskScheduler: std.Io Mutex and Condition replay through sim futexes" {
 const NetScenarioKind = enum {
     accept,
     exchange,
-    latency,
-    latency_close,
-    drop,
 };
 
 const NetScenario = struct {
@@ -2392,13 +2388,10 @@ const NetScenario = struct {
     server: Io.net.Server,
     accepted: bool = false,
     reader_started: bool = false,
-    close_client: bool = true,
     client_yields: u16 = 0,
     read_bytes: [4]u8 = undefined,
     read_len: usize = 0,
     read_error: ?Io.net.Stream.Reader.Error = null,
-    network_control: ?network_module.AnyNetworkControl = null,
-    drop_write: bool = false,
 
     fn acceptor(_: *TaskScheduler, arg: *anyopaque) void {
         const self: *@This() = @ptrCast(@alignCast(arg));
@@ -2439,13 +2432,7 @@ const NetScenario = struct {
         scheduler.yieldUntilBlockedCount(1);
 
         const stream = self.address.connect(self.client_io, .{ .mode = .stream, .protocol = .tcp }) catch @panic("connect failed");
-        defer {
-            if (self.close_client) stream.close(self.client_io);
-        }
-        if (self.drop_write) {
-            self.network_control.?.setLossiness(.{ .drop_rate = .always() }) catch
-                @panic("set write loss failed");
-        }
+        defer stream.close(self.client_io);
 
         while (!self.reader_started) {
             self.client_yields += 1;
@@ -2458,99 +2445,6 @@ const NetScenario = struct {
         const written = netWrite(self.client_io, stream.socket.handle, "", &chunks, 1) catch @panic("write failed");
         if (written != 4) @panic("short write");
         self.world.record("io.net.wrote len={}", .{written}) catch @panic("record failed");
-    }
-};
-
-const partition_retry_key: WaitKey = 900_001;
-
-const NetPartitionScenario = struct {
-    server_io: Io,
-    client_io: Io,
-    world: *World,
-    network_control: network_module.AnyNetworkControl,
-    address: Io.net.IpAddress,
-    server: Io.net.Server,
-    reader_started: bool = false,
-    client_yields: u16 = 0,
-    first_read_error: ?Io.net.Stream.Reader.Error = null,
-    second_read_bytes: [4]u8 = undefined,
-    second_read_len: usize = 0,
-    second_write_error: ?Io.net.Stream.Writer.Error = null,
-
-    fn serverTask(scheduler: *TaskScheduler, arg: *anyopaque) void {
-        const self: *@This() = @ptrCast(@alignCast(arg));
-        const stream = self.server.accept(self.server_io) catch @panic("accept failed");
-        defer stream.close(self.server_io);
-        self.world.record("io.net.partition.accepted", .{}) catch @panic("record failed");
-
-        self.reader_started = true;
-        var first_read_bytes: [4]u8 = undefined;
-        var first_buffers: [1][]u8 = .{&first_read_bytes};
-        const first_read_len = netRead(
-            self.server_io,
-            stream.socket.handle,
-            &first_buffers,
-        ) catch |err| read_error: {
-            self.first_read_error = err;
-            self.world.record("io.net.partition.read_error error={s}", .{@errorName(err)}) catch @panic("record failed");
-            break :read_error 0;
-        };
-        if (self.first_read_error == null) {
-            _ = first_read_len;
-            @panic("partitioned read unexpectedly succeeded");
-        }
-
-        _ = scheduler.wake(partition_retry_key, 1) catch @panic("retry wake failed");
-
-        var second_buffers: [1][]u8 = .{&self.second_read_bytes};
-        self.second_read_len = netRead(
-            self.server_io,
-            stream.socket.handle,
-            &second_buffers,
-        ) catch @panic("terminal read after heal failed");
-        self.world.record("io.net.partition.read_after_heal len={}", .{self.second_read_len}) catch @panic("record failed");
-    }
-
-    fn clientTask(scheduler: *TaskScheduler, arg: *anyopaque) void {
-        const self: *@This() = @ptrCast(@alignCast(arg));
-        scheduler.yieldUntilBlockedCount(1);
-
-        const stream = self.address.connect(self.client_io, .{ .mode = .stream, .protocol = .tcp }) catch @panic("connect failed");
-        defer stream.close(self.client_io);
-
-        while (!self.reader_started) {
-            self.client_yields += 1;
-            if (self.client_yields > max_poll_yields) @panic("server did not start reading");
-            scheduler.yieldCurrent();
-        }
-        scheduler.yieldUntilBlockedCount(1);
-
-        const first_chunks: [1][]const u8 = .{"ping"};
-        const first_written = netWrite(
-            self.client_io,
-            stream.socket.handle,
-            "",
-            &first_chunks,
-            1,
-        ) catch @panic("partition probe write failed");
-        if (first_written != 4) @panic("short partition probe write");
-
-        const server_side = [_]network_module.NodeId{0};
-        const client_side = [_]network_module.NodeId{1};
-        _ = self.network_control.partition(&server_side, &client_side, .{}) catch @panic("partition failed");
-        scheduler.blockCurrent(partition_retry_key);
-
-        self.network_control.heal() catch @panic("heal failed");
-        const retry_chunks: [1][]const u8 = .{"pong"};
-        _ = netWrite(
-            self.client_io,
-            stream.socket.handle,
-            "",
-            &retry_chunks,
-            1,
-        ) catch |err| {
-            self.second_write_error = err;
-        };
     }
 };
 
@@ -2615,7 +2509,6 @@ fn runNetTrace(allocator: std.mem.Allocator, seed: u64, kind: NetScenarioKind) !
                 .arg = scenario,
             });
         },
-        .latency, .latency_close, .drop => unreachable,
     }
 
     try scheduler.runUntilIdle();
@@ -2625,162 +2518,12 @@ fn runNetTrace(allocator: std.mem.Allocator, seed: u64, kind: NetScenarioKind) !
 
     switch (kind) {
         .accept => {},
-        .exchange, .latency, .latency_close => {
+        .exchange => {
             try std.testing.expect(scenario.read_error == null);
             try std.testing.expectEqual(@as(usize, 4), scenario.read_len);
             try std.testing.expectEqualStrings("ping", &scenario.read_bytes);
         },
-        .drop => {
-            try std.testing.expectEqual(@as(usize, 0), scenario.read_len);
-        },
     }
-
-    return try allocator.dupe(u8, world.traceBytes());
-}
-
-fn runNetworkFaultTrace(allocator: std.mem.Allocator, seed: u64, kind: NetScenarioKind) ![]u8 {
-    const runtime_allocator = std.testing.allocator;
-
-    const world = try runtime_allocator.create(World);
-    errdefer runtime_allocator.destroy(world);
-    world.* = try World.init(runtime_allocator, .{ .seed = seed, .tick_ns = 10 });
-    defer {
-        world.deinit();
-        runtime_allocator.destroy(world);
-    }
-
-    const scheduler = try runtime_allocator.create(TaskScheduler);
-    errdefer runtime_allocator.destroy(scheduler);
-    scheduler.* = TaskScheduler.init(runtime_allocator, world);
-    defer {
-        scheduler.deinit();
-        runtime_allocator.destroy(scheduler);
-    }
-
-    const network_control = try network_module.internal.initSimControl(world, .{ .semantics = .legacy_v0, .nodes = 2 });
-    switch (kind) {
-        .latency, .latency_close => try network_control.setLatency(.{ .min_latency_ns = 30 }),
-        .drop => {},
-        .accept, .exchange => {},
-    }
-
-    var io_runtime: io_internal.ProcessRuntime = undefined;
-    try io_runtime.init(runtime_allocator, world, disk_module.Disk.unavailable(), 4096, 2);
-    defer io_runtime.deinit();
-    io_runtime.attachFutexWaitSet(futexWaitSet(scheduler));
-    io_runtime.attachNetworkControl(network_control);
-
-    const server_io = try io_runtime.io(0);
-    const client_io = try io_runtime.io(1);
-    const address = Io.net.IpAddress.parseIp4("127.0.0.1", 4568) catch unreachable;
-    var server = try address.listen(server_io, .{});
-    defer server.deinit(server_io);
-
-    const scenario = try runtime_allocator.create(NetScenario);
-    defer runtime_allocator.destroy(scenario);
-    scenario.* = .{
-        .server_io = server_io,
-        .client_io = client_io,
-        .world = world,
-        .address = address,
-        .server = server,
-        .close_client = kind == .latency_close,
-        .network_control = network_control,
-        .drop_write = kind == .drop,
-    };
-
-    _ = try scheduler.spawn(.{
-        .entry = NetScenario.exchangeServer,
-        .arg = scenario,
-    });
-    _ = try scheduler.spawn(.{
-        .entry = NetScenario.exchangeClient,
-        .arg = scenario,
-    });
-
-    try scheduler.runUntilIdle();
-    try std.testing.expectEqual(@as(usize, 2), scheduler.completedCount());
-    try std.testing.expectEqual(@as(usize, 0), scheduler.blockedCount());
-    try std.testing.expect(scenario.accepted);
-
-    switch (kind) {
-        .latency, .latency_close => {
-            try std.testing.expect(scenario.read_error == null);
-            try std.testing.expectEqual(@as(usize, 4), scenario.read_len);
-            try std.testing.expectEqualStrings("ping", &scenario.read_bytes);
-            try std.testing.expectEqual(@as(u64, 60), world.now());
-        },
-        .drop => {
-            try std.testing.expectEqual(error.ConnectionTimedOut, scenario.read_error.?);
-            try std.testing.expectEqual(@as(usize, 0), scenario.read_len);
-        },
-        .accept, .exchange => unreachable,
-    }
-
-    return try allocator.dupe(u8, world.traceBytes());
-}
-
-fn runNetworkPartitionTrace(allocator: std.mem.Allocator, seed: u64) ![]u8 {
-    const runtime_allocator = std.testing.allocator;
-
-    const world = try runtime_allocator.create(World);
-    errdefer runtime_allocator.destroy(world);
-    world.* = try World.init(runtime_allocator, .{ .seed = seed, .tick_ns = 10 });
-    defer {
-        world.deinit();
-        runtime_allocator.destroy(world);
-    }
-
-    const scheduler = try runtime_allocator.create(TaskScheduler);
-    errdefer runtime_allocator.destroy(scheduler);
-    scheduler.* = TaskScheduler.init(runtime_allocator, world);
-    defer {
-        scheduler.deinit();
-        runtime_allocator.destroy(scheduler);
-    }
-
-    const network_control = try network_module.internal.initSimControl(world, .{ .semantics = .legacy_v0, .nodes = 2 });
-    try network_control.setLatency(.{ .min_latency_ns = 30 });
-
-    var io_runtime: io_internal.ProcessRuntime = undefined;
-    try io_runtime.init(runtime_allocator, world, disk_module.Disk.unavailable(), 4096, 2);
-    defer io_runtime.deinit();
-    io_runtime.attachFutexWaitSet(futexWaitSet(scheduler));
-    io_runtime.attachNetworkControl(network_control);
-
-    const server_io = try io_runtime.io(0);
-    const client_io = try io_runtime.io(1);
-    const address = Io.net.IpAddress.parseIp4("127.0.0.1", 4569) catch unreachable;
-    var server = try address.listen(server_io, .{});
-    defer server.deinit(server_io);
-
-    const scenario = try runtime_allocator.create(NetPartitionScenario);
-    defer runtime_allocator.destroy(scenario);
-    scenario.* = .{
-        .server_io = server_io,
-        .client_io = client_io,
-        .world = world,
-        .network_control = network_control,
-        .address = address,
-        .server = server,
-    };
-
-    _ = try scheduler.spawn(.{
-        .entry = NetPartitionScenario.serverTask,
-        .arg = scenario,
-    });
-    _ = try scheduler.spawn(.{
-        .entry = NetPartitionScenario.clientTask,
-        .arg = scenario,
-    });
-
-    try scheduler.runUntilIdle();
-    try std.testing.expectEqual(@as(usize, 2), scheduler.completedCount());
-    try std.testing.expectEqual(@as(usize, 0), scheduler.blockedCount());
-    try std.testing.expectEqual(error.ConnectionTimedOut, scenario.first_read_error.?);
-    try std.testing.expectEqual(error.ConnectionResetByPeer, scenario.second_write_error.?);
-    try std.testing.expectEqual(@as(usize, 0), scenario.second_read_len);
-    try std.testing.expectEqual(@as(u64, 60), world.now());
 
     return try allocator.dupe(u8, world.traceBytes());
 }
@@ -2832,126 +2575,6 @@ test "TaskScheduler: std.Io.net read suspends and replays" {
     const read_block_wake = try expectTraceOrderAfter(first, accepted_index, "scheduler.block task=", "scheduler.wake key=");
     const wrote_index = try expectTraceOrderAfter(first, read_block_wake, "io.net.wrote len=4", "io.net.read len=4");
     try std.testing.expect(wrote_index > read_block_wake);
-}
-
-test "TaskScheduler: std.Io.net latency uses network delivery deadline" {
-    if (!fiber.supported) return error.SkipZigTest;
-
-    const first = try runNetworkFaultTrace(std.testing.allocator, 0xAACE99, .latency);
-    defer std.testing.allocator.free(first);
-    const second = try runNetworkFaultTrace(std.testing.allocator, 0xAACE99, .latency);
-    defer std.testing.allocator.free(second);
-
-    try std.testing.expectEqualStrings(first, second);
-    try std.testing.expect(std.mem.indexOf(u8, first, "network.send id=0 from=1 to=0 deliver_at=30 latency_ns=30") != null);
-    try std.testing.expect(std.mem.indexOf(u8, first, "network.send id=1 from=1 to=0 deliver_at=60 latency_ns=30") != null);
-    try std.testing.expect(std.mem.indexOf(u8, first, "scheduler.timeout task=") != null);
-    try std.testing.expect(std.mem.indexOf(u8, first, "io.net.deliver from=1 to=0") != null);
-    const data_send_index = std.mem.indexOf(u8, first, "network.send id=1 from=1 to=0").?;
-    _ = try expectTraceOrderAfter(first, data_send_index, "scheduler.timeout task=", "io.net.deliver from=1 to=0");
-    try expectTraceOrder(first, "io.net.deliver from=1 to=0", "io.net.read len=4");
-}
-
-test "TaskScheduler: std.Io.net retries ready delivery after inbox allocation failure" {
-    var world = try World.init(std.testing.allocator, .{ .seed = 0xAACE9D, .tick_ns = 10 });
-    defer world.deinit();
-
-    const network_control = try network_module.internal.initSimControl(&world, .{ .semantics = .legacy_v0, .nodes = 2 });
-    var io_runtime: io_internal.ProcessRuntime = undefined;
-    try io_runtime.init(std.testing.allocator, &world, disk_module.Disk.unavailable(), 4096, 2);
-    defer io_runtime.deinit();
-    io_runtime.attachNetworkControl(network_control);
-
-    const server_io = try io_runtime.io(0);
-    const client_io = try io_runtime.io(1);
-    const address = Io.net.IpAddress.parseIp4("127.0.0.1", 4570) catch unreachable;
-    var server = try address.listen(server_io, .{});
-    defer server.deinit(server_io);
-    const client_stream = try address.connect(client_io, .{ .mode = .stream, .protocol = .tcp });
-    defer client_stream.close(client_io);
-    const server_stream = try server.accept(server_io);
-    defer server_stream.close(server_io);
-    try network_control.setLatency(.{ .min_latency_ns = 10 });
-
-    const chunks: [1][]const u8 = .{"ping"};
-    try std.testing.expectEqual(
-        @as(usize, 4),
-        try netWrite(client_io, client_stream.socket.handle, "", &chunks, 1),
-    );
-    try world.runFor(10);
-
-    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    const server_backend = try io_runtime.backendForNode(0);
-    server_backend.allocator = failing.allocator();
-    var read_bytes: [4]u8 = undefined;
-    var buffers: [1][]u8 = .{&read_bytes};
-    try std.testing.expectError(
-        error.SystemResources,
-        netRead(server_io, server_stream.socket.handle, &buffers),
-    );
-    server_backend.allocator = std.testing.allocator;
-
-    // Failed delivery did not publish either trace record or consume the
-    // pooled frame. A normal retry commits both once and returns the bytes.
-    try std.testing.expect(std.mem.indexOf(u8, world.traceBytes(), "network.deliver id=1") == null);
-    try std.testing.expect(std.mem.indexOf(u8, world.traceBytes(), "io.net.deliver") == null);
-    try std.testing.expectEqual(
-        @as(usize, 4),
-        try netRead(server_io, server_stream.socket.handle, &buffers),
-    );
-    try std.testing.expectEqualStrings("ping", &read_bytes);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, world.traceBytes(), "network.deliver id=1"));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, world.traceBytes(), "io.net.deliver"));
-}
-
-test "TaskScheduler: std.Io.net graceful close drains delayed bytes before EOF" {
-    if (!fiber.supported) return error.SkipZigTest;
-
-    const first = try runNetworkFaultTrace(std.testing.allocator, 0xAACE9C, .latency_close);
-    defer std.testing.allocator.free(first);
-    const second = try runNetworkFaultTrace(std.testing.allocator, 0xAACE9C, .latency_close);
-    defer std.testing.allocator.free(second);
-
-    try std.testing.expectEqualStrings(first, second);
-    try std.testing.expect(std.mem.indexOf(u8, first, "network.send id=1 from=1 to=0 deliver_at=60 latency_ns=30") != null);
-    try std.testing.expect(std.mem.indexOf(u8, first, "io.net.deliver from=1 to=0") != null);
-    try std.testing.expect(std.mem.indexOf(u8, first, "io.net.read len=4") != null);
-}
-
-test "TaskScheduler: std.Io.net dropped write replays and surfaces read timeout" {
-    if (!fiber.supported) return error.SkipZigTest;
-
-    const first = try runNetworkFaultTrace(std.testing.allocator, 0xAACE9A, .drop);
-    defer std.testing.allocator.free(first);
-    const second = try runNetworkFaultTrace(std.testing.allocator, 0xAACE9A, .drop);
-    defer std.testing.allocator.free(second);
-
-    try std.testing.expectEqualStrings(first, second);
-    try std.testing.expect(std.mem.indexOf(u8, first, "network.drop id=1 from=1 to=0") != null);
-    try std.testing.expect(std.mem.indexOf(u8, first, "io.net.deliver") == null);
-    try std.testing.expect(std.mem.indexOf(u8, first, "io.net.read_error error=ConnectionTimedOut") != null);
-}
-
-test "TaskScheduler: std.Io.net partition loss terminates the reliable stream" {
-    if (!fiber.supported) return error.SkipZigTest;
-
-    const first = try runNetworkPartitionTrace(std.testing.allocator, 0xAACE9B);
-    defer std.testing.allocator.free(first);
-    const second = try runNetworkPartitionTrace(std.testing.allocator, 0xAACE9B);
-    defer std.testing.allocator.free(second);
-
-    try std.testing.expectEqualStrings(first, second);
-    try std.testing.expect(std.mem.indexOf(u8, first, "network.partition left_count=1 right_count=1") != null);
-    try std.testing.expect(std.mem.indexOf(u8, first, "network.drop id=1 from=1 to=0 reason=link_disabled") != null);
-    try std.testing.expect(std.mem.indexOf(u8, first, "io.net.delivery_error from=1 to=0") != null);
-    try std.testing.expect(std.mem.indexOf(u8, first, "io.net.partition.read_error error=ConnectionTimedOut") != null);
-    try std.testing.expect(std.mem.indexOf(u8, first, "network.heal disabled_count=2") != null);
-    try std.testing.expect(std.mem.indexOf(u8, first, "network.send id=2") == null);
-    try std.testing.expect(std.mem.indexOf(u8, first, "io.net.partition.read_after_heal len=0") != null);
-    try expectTraceOrder(first, "network.send id=1 from=1 to=0", "network.partition left_count=1 right_count=1");
-    try expectTraceOrder(first, "network.partition left_count=1 right_count=1", "network.drop id=1 from=1 to=0 reason=link_disabled");
-    try expectTraceOrder(first, "network.drop id=1 from=1 to=0 reason=link_disabled", "io.net.partition.read_error error=ConnectionTimedOut");
-    try expectTraceOrder(first, "io.net.partition.read_error error=ConnectionTimedOut", "network.heal disabled_count=2");
 }
 
 test "TaskScheduler: compact cycle follows task completion dependencies only" {

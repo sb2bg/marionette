@@ -78,10 +78,8 @@ pub fn waitKey(comptime tag: WaitKeyTag, id: usize) usize {
     );
 }
 
-/// Sleep-tagged task-start and connect-probe waits are both timer-shaped, but
-/// probes can also be explicitly woken when a harness clears a clog early.
-/// Keep them in disjoint even/odd payload subspaces so a probe wake cannot
-/// accidentally start a jittered task before its deadline.
+/// Sleep-tagged task-start waits use the even payloads from 2 up, disjoint
+/// from the plain sleep key (payload 0).
 pub fn taskStartWaitKeyChecked(task_id: u64) WaitKeyError!usize {
     const narrowed = std.math.cast(usize, task_id) orelse
         return error.WaitKeyPayloadOutOfRange;
@@ -99,32 +97,6 @@ pub fn taskStartWaitKey(task_id: u64) usize {
     );
 }
 
-pub fn connectProbeWaitKeyChecked(packet_id: u64) WaitKeyError!usize {
-    const narrowed = std.math.cast(usize, packet_id) orelse
-        return error.WaitKeyPayloadOutOfRange;
-    const doubled = std.math.mul(usize, narrowed, 2) catch
-        return error.WaitKeyPayloadOutOfRange;
-    const payload = std.math.add(usize, doubled, 1) catch
-        return error.WaitKeyPayloadOutOfRange;
-    return waitKeyChecked(.sleep, payload);
-}
-
-pub fn connectProbeWaitKey(packet_id: u64) usize {
-    return connectProbeWaitKeyChecked(packet_id) catch std.debug.panic(
-        "packet id {} exceeds tagged wait-key capacity",
-        .{packet_id},
-    );
-}
-
-/// World-global wait key for stream writers parked on backpressure. The
-/// byte pool and path queues are shared resources, so a writer blocked
-/// because another connection filled them must be woken by any drain or
-/// any connection teardown, not only by its own peer. All backends in a
-/// world share one scheduler wait set, and socket handles start at 1000,
-/// so the connection-tagged key for handle 0 can never collide with a
-/// real connection.
-pub const stream_backpressure_wait_key = waitKey(.connection, 0);
-
 test "tagged wait keys preserve the maximum payload and reject the first invalid payload" {
     try std.testing.expectEqual(
         std.math.maxInt(usize),
@@ -136,21 +108,14 @@ test "tagged wait keys preserve the maximum payload and reject the first invalid
     );
 }
 
-test "task-start and connect-probe wait keys are bounded and disjoint" {
+test "task-start wait keys are bounded and miss the plain sleep key" {
     const max_task_id: u64 = @intCast((max_wait_key_payload - 2) / 2);
-    const max_probe_id: u64 = @intCast((max_wait_key_payload - 1) / 2);
 
-    const max_task_key = try taskStartWaitKeyChecked(max_task_id);
-    const max_probe_key = try connectProbeWaitKeyChecked(max_probe_id);
-    try std.testing.expect(max_task_key != max_probe_key);
-    try std.testing.expect(taskStartWaitKey(0) != connectProbeWaitKey(0));
+    _ = try taskStartWaitKeyChecked(max_task_id);
+    try std.testing.expect(taskStartWaitKey(0) != waitKey(.sleep, 0));
     try std.testing.expectError(
         error.WaitKeyPayloadOutOfRange,
         taskStartWaitKeyChecked(max_task_id + 1),
-    );
-    try std.testing.expectError(
-        error.WaitKeyPayloadOutOfRange,
-        connectProbeWaitKeyChecked(max_probe_id + 1),
     );
 }
 

@@ -43,7 +43,6 @@ candidate.
 | --- | --- |
 | Flat root aliases (`NetworkFault`, `ReplayCapsule`, `DiskControl`, `runCampaign`, ...) | The grouped namespaces. |
 | `anytype` config entry points (`runSimCase`, `expectSim*`, `replaySimCase`, `reduceSimCase`, `reduceCapsule`, `runCampaign`, `sweepCrashPoints`) | `mar.Harness`. |
-| `legacy_v0` network semantics and the `shared_v0` address model (deprecated in 0.9) | `tcp_v1`. Removal is deferred past the one-release window until the legacy characterization and regression tests are ported; see the changelog. |
 
 ## Rules
 

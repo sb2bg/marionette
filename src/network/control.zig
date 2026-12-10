@@ -121,7 +121,7 @@ pub const AnyNetworkControl = struct {
     /// Cut every directed link crossing between the two groups, in both
     /// directions, and return the fault. Nodes in neither group keep
     /// reaching both sides (a partial partition). Traced as
-    /// `network.partition` and, except under `legacy_v0`, `network.fault`.
+    /// `network.partition` and `network.fault`.
     pub fn partition(self: AnyNetworkControl, left: []const NodeId, right: []const NodeId, options: FaultOptions) ControlError!Fault {
         return self.vtable.partition(self.ptr, left, right, options);
     }

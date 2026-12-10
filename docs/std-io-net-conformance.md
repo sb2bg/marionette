@@ -46,18 +46,19 @@ the protocol and its error mechanisms.
 | Process kill | Exact | The host's kernel closes each socket as `close` does. |
 | Disk crash | Abstracted | A machine crash: sockets vanish silently and peers learn by sending. |
 
-## IP Streams Under `legacy_v0`
+## IP Streams Without A Network
+
+With no `network` option the world has one host and no packet fabric.
+Connections are in-memory pipes between its tasks.
 
 | Surface | Classification | Simulated contract |
 | --- | --- | --- |
-| Listen address scope | Divergent | One port namespace for the whole world; any node may bind any address. |
+| Listen address scope | Divergent | One port namespace; any address may be bound. |
 | `listen.kernel_backlog` | Divergent | Excess connects are refused at once. |
-| `connect` | Divergent | A down destination, disabled link, or partition fails the connect at once, even with a timeout. |
-| `accept` | Divergent | The peer IP is the connect destination, not the client's address. |
-| Stream ordering | Divergent | Loss terminally fails the receive stream with `ConnectionTimedOut`. |
-| Stream timeout errors | Divergent | A partition or unavailable read reports `error.ConnectionTimedOut` without an application timeout. |
-| `close` and process kill | Divergent | Reach the peer at once through shared state, even across a partition. |
-| `Batch` | Abstracted | Ready operations complete; waiting on more than one unready stream reports `ConcurrencyUnavailable`. |
+| `connect` | Abstracted | Completes at once, with no handshake. |
+| Stream data | Abstracted | A write lands in the peer's buffer at once, with no latency, loss, or flow control. |
+| `close` and process kill | Divergent | Reach the peer at once. |
+| `Batch` | Abstracted | Ready operations complete; waiting on an unready stream reports `ConcurrencyUnavailable`. |
 
 ## Explicit Scope
 

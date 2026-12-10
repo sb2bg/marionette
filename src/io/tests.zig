@@ -439,7 +439,7 @@ test "io: process kill sweeps disk op scratch from killed tasks" {
 
     var world = try World.init(task_world_allocator, .{ .seed = 0xA66, .tick_ns = 10 });
     defer world.deinit();
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2 } });
+    const sim = try world.simulate(.{ .network = .{ .nodes = 2 } });
     const io = sim.env.io();
 
     var scenario: Scenario = .{ .sim = sim, .io = io };
@@ -476,7 +476,7 @@ test "io: process kill releases shared pathname reservations" {
 
     var world = try World.init(task_world_allocator, .{ .seed = 0x6A7E, .tick_ns = 10 });
     defer world.deinit();
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2 } });
+    const sim = try world.simulate(.{ .network = .{ .nodes = 2 } });
     const node_zero_io = (try sim.envForNode(0)).io();
     const node_one_backend = try world_module.internal.ioRuntime(sim).backendForNode(1);
 
@@ -522,7 +522,7 @@ test "io: process kill aborts main-context pathname waits" {
 
     var world = try World.init(task_world_allocator, .{ .seed = 0xA80F7, .tick_ns = 10 });
     defer world.deinit();
-    const sim = try world.simulate(.{ .network = .{ .storage = .shared, .semantics = .legacy_v0, .nodes = 2 } });
+    const sim = try world.simulate(.{ .network = .{ .storage = .shared, .nodes = 2 } });
     const node_one_io = (try sim.envForNode(1)).io();
     const node_zero_backend = try world_module.internal.ioRuntime(sim).backendForNode(0);
     const node_one_backend = try world_module.internal.ioRuntime(sim).backendForNode(1);
@@ -552,7 +552,7 @@ test "io: task group completion keys are unique across processes" {
 
     var world = try World.init(task_world_allocator, .{ .seed = 0xA5D, .tick_ns = 10 });
     defer world.deinit();
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2 } });
+    const sim = try world.simulate(.{ .network = .{ .nodes = 2 } });
     const node_zero_io = (try sim.envForNode(0)).io();
     const node_one_io = (try sim.envForNode(1)).io();
 
@@ -730,11 +730,11 @@ test "io: std.Io.net reconnects reuse process node identity" {
     var world = try World.init(task_world_allocator, .{ .seed = 0xA5A, .tick_ns = 10 });
     defer world.deinit();
 
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2, .path_capacity = 4 } });
+    const sim = try world.simulate(.{ .network = .{ .nodes = 2, .path_capacity = 4 } });
     const server_io = (try sim.envForNode(0)).io();
     const client_io = (try sim.envForNode(1)).io();
 
-    const address = Io.net.IpAddress.parseIp4("127.0.0.1", 4572) catch unreachable;
+    const address = hostIp4(0, 4572);
     var server = try address.listen(server_io, .{});
     defer server.deinit(server_io);
 
@@ -750,11 +750,11 @@ test "io: overlapping std.Io.net connections route bytes by socket handle" {
     var world = try World.init(task_world_allocator, .{ .seed = 0xA5F, .tick_ns = 10 });
     defer world.deinit();
 
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2, .path_capacity = 8 } });
+    const sim = try world.simulate(.{ .network = .{ .nodes = 2, .path_capacity = 8 } });
     const server_io = (try sim.envForNode(0)).io();
     const client_io = (try sim.envForNode(1)).io();
 
-    const address = Io.net.IpAddress.parseIp4("127.0.0.1", 4575) catch unreachable;
+    const address = hostIp4(0, 4575);
     var server = try address.listen(server_io, .{});
     defer server.deinit(server_io);
 
@@ -791,7 +791,7 @@ test "io: envForNode rejects nodes outside the configured topology" {
     var world = try World.init(task_world_allocator, .{ .seed = 0xA5D, .tick_ns = 10 });
     defer world.deinit();
 
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2, .path_capacity = 4 } });
+    const sim = try world.simulate(.{ .network = .{ .nodes = 2, .path_capacity = 4 } });
     try std.testing.expectError(error.InvalidNode, sim.envForNode(2));
 }
 
@@ -799,12 +799,12 @@ test "io: sim env io is node zero" {
     var world = try World.init(task_world_allocator, .{ .seed = 0xA60, .tick_ns = 10 });
     defer world.deinit();
 
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2, .path_capacity = 4 } });
+    const sim = try world.simulate(.{ .network = .{ .nodes = 2, .path_capacity = 4 } });
     const default_io = sim.env.io();
     const node_zero_io = (try sim.envForNode(0)).io();
     const client_io = (try sim.envForNode(1)).io();
 
-    const address = Io.net.IpAddress.parseIp4("127.0.0.1", 4576) catch unreachable;
+    const address = hostIp4(0, 4576);
     var server = try address.listen(default_io, .{});
     defer server.deinit(default_io);
 
@@ -814,11 +814,11 @@ test "io: sim env io is node zero" {
     defer accepted.close(node_zero_io);
 }
 
-test "io: duplicate listeners are rejected across process backends" {
+test "io: duplicate listeners are rejected per host" {
     var world = try World.init(task_world_allocator, .{ .seed = 0xA61, .tick_ns = 10 });
     defer world.deinit();
 
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2, .path_capacity = 4 } });
+    const sim = try world.simulate(.{ .network = .{ .nodes = 2, .path_capacity = 4 } });
     const server_io = (try sim.envForNode(0)).io();
     const client_io = (try sim.envForNode(1)).io();
 
@@ -826,14 +826,17 @@ test "io: duplicate listeners are rejected across process backends" {
     var server = try address.listen(server_io, .{});
     defer server.deinit(server_io);
 
-    try std.testing.expectError(error.AddressInUse, address.listen(client_io, .{}));
+    try std.testing.expectError(error.AddressInUse, address.listen(server_io, .{}));
+    // Another host has its own port table.
+    var other = try address.listen(client_io, .{});
+    defer other.deinit(client_io);
 }
 
 test "io: wildcard listeners accept literals and conflict with exact binds" {
     var world = try World.init(task_world_allocator, .{ .seed = 0xA73, .tick_ns = 10 });
     defer world.deinit();
 
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2, .path_capacity = 4 } });
+    const sim = try world.simulate(.{ .network = .{ .nodes = 2, .path_capacity = 4 } });
     const server_io = (try sim.envForNode(0)).io();
     const client_io = (try sim.envForNode(1)).io();
 
@@ -842,12 +845,18 @@ test "io: wildcard listeners accept literals and conflict with exact binds" {
     var server = try wildcard.listen(server_io, .{});
     defer server.deinit(server_io);
 
-    try std.testing.expectError(error.AddressInUse, loopback.listen(client_io, .{}));
+    try std.testing.expectError(error.AddressInUse, loopback.listen(server_io, .{}));
+    try std.testing.expectError(error.AddressInUse, hostIp4(0, 4594).listen(server_io, .{}));
 
-    const client = try loopback.connect(client_io, .{ .mode = .stream, .protocol = .tcp });
-    defer client.close(client_io);
-    const accepted = try server.accept(server_io);
-    defer accepted.close(server_io);
+    // The wildcard accepts the host's loopback and its own address.
+    const local = try loopback.connect(server_io, .{ .mode = .stream, .protocol = .tcp });
+    defer local.close(server_io);
+    const accepted_local = try server.accept(server_io);
+    defer accepted_local.close(server_io);
+    const remote = try hostIp4(0, 4594).connect(client_io, .{ .mode = .stream, .protocol = .tcp });
+    defer remote.close(client_io);
+    const accepted_remote = try server.accept(server_io);
+    defer accepted_remote.close(server_io);
 }
 
 test "io: listen accepts abstracted address reuse without weakening active bind exclusivity" {
@@ -867,22 +876,28 @@ test "io: listen accepts abstracted address reuse without weakening active bind 
     defer rebound.deinit(io);
 }
 
-test "io: listener backlog refuses excess pending connections" {
+test "io: a full accept queue makes an excess connect wait and retry" {
     var world = try World.init(task_world_allocator, .{ .seed = 0xA63, .tick_ns = 10 });
     defer world.deinit();
 
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2, .path_capacity = 4 } });
+    const sim = try world.simulate(.{ .network = .{ .nodes = 2, .path_capacity = 4 } });
     const server_io = (try sim.envForNode(0)).io();
     const client_io = (try sim.envForNode(1)).io();
-    const address = Io.net.IpAddress.parseIp4("127.0.0.1", 4579) catch unreachable;
+    const address = hostIp4(0, 4579);
     var server = try address.listen(server_io, .{ .kernel_backlog = 1 });
     defer server.deinit(server_io);
 
     const first = try address.connect(client_io, .{ .mode = .stream, .protocol = .tcp });
     defer first.close(client_io);
+    // The queue is full, so the listener drops the SYN and the client
+    // retries until its own timeout, as on Linux.
     try std.testing.expectError(
-        error.ConnectionRefused,
-        address.connect(client_io, .{ .mode = .stream, .protocol = .tcp }),
+        error.Timeout,
+        address.connect(client_io, .{
+            .mode = .stream,
+            .protocol = .tcp,
+            .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+        }),
     );
 
     const accepted_first = try server.accept(server_io);
@@ -893,882 +908,14 @@ test "io: listener backlog refuses excess pending connections" {
     defer accepted_second.close(server_io);
 }
 
-test "io: connect observes node and link availability" {
-    var world = try World.init(task_world_allocator, .{ .seed = 0xA66, .tick_ns = 10 });
-    defer world.deinit();
-
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2, .path_capacity = 4 } });
-    const server_io = (try sim.envForNode(0)).io();
-    const client_io = (try sim.envForNode(1)).io();
-    const address = Io.net.IpAddress.parseIp4("127.0.0.1", 4582) catch unreachable;
-    var server = try address.listen(server_io, .{});
-    defer server.deinit(server_io);
-
-    _ = try sim.control.network.partition(&.{0}, &.{1}, .{});
-    try std.testing.expectError(
-        error.HostUnreachable,
-        address.connect(client_io, .{ .mode = .stream, .protocol = .tcp }),
-    );
-    try sim.control.network.heal();
-
-    try sim.control.network.setNode(0, false);
-    try std.testing.expectError(
-        error.HostUnreachable,
-        address.connect(client_io, .{ .mode = .stream, .protocol = .tcp }),
-    );
-    try sim.control.network.setNode(0, true);
-
-    const client = try address.connect(client_io, .{ .mode = .stream, .protocol = .tcp });
-    defer client.close(client_io);
-    const accepted = try server.accept(server_io);
-    defer accepted.close(server_io);
-}
-
-test "io: connect traverses simulated latency" {
-    var world = try World.init(task_world_allocator, .{ .seed = 0xA67, .tick_ns = 10 });
-    defer world.deinit();
-
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2, .path_capacity = 4 } });
-    const server_io = (try sim.envForNode(0)).io();
-    const client_io = (try sim.envForNode(1)).io();
-    try sim.control.network.setLatency(.{ .min_latency_ns = 30 });
-
-    const address = Io.net.IpAddress.parseIp4("127.0.0.1", 4583) catch unreachable;
-    var server = try address.listen(server_io, .{});
-    defer server.deinit(server_io);
-    const client = try address.connect(client_io, .{ .mode = .stream, .protocol = .tcp });
-    defer client.close(client_io);
-    const accepted = try server.accept(server_io);
-    defer accepted.close(server_io);
-
-    try std.testing.expectEqual(@as(u64, 30), world.now());
-    try std.testing.expect(std.mem.indexOf(
-        u8,
-        world.traceBytes(),
-        "network.send id=0 from=1 to=0 deliver_at=30 latency_ns=30",
-    ) != null);
-    try std.testing.expect(std.mem.indexOf(
-        u8,
-        world.traceBytes(),
-        "network.deliver id=0 from=1 to=0 now_ns=30",
-    ) != null);
-}
-
-test "io: connect waits for a clogged path to become ready" {
-    var world = try World.init(task_world_allocator, .{ .seed = 0xA6E, .tick_ns = 10 });
-    defer world.deinit();
-
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2, .path_capacity = 4 } });
-    const server_io = (try sim.envForNode(0)).io();
-    const client_io = (try sim.envForNode(1)).io();
-    try sim.control.network.setLatency(.{ .min_latency_ns = 10 });
-    try sim.control.network.clog(1, 0, 40);
-
-    const address = Io.net.IpAddress.parseIp4("127.0.0.1", 4588) catch unreachable;
-    var server = try address.listen(server_io, .{});
-    defer server.deinit(server_io);
-    const client = try address.connect(client_io, .{ .mode = .stream, .protocol = .tcp });
-    defer client.close(client_io);
-    const accepted = try server.accept(server_io);
-    defer accepted.close(server_io);
-
-    try std.testing.expectEqual(@as(u64, 40), world.now());
-    try std.testing.expect(std.mem.indexOf(
-        u8,
-        world.traceBytes(),
-        "network.unclog from=1 to=0 active=false",
-    ) != null);
-}
-
-test "io: connect timeout rolls back its queued probe" {
-    var world = try World.init(task_world_allocator, .{ .seed = 0xA68, .tick_ns = 10 });
-    defer world.deinit();
-
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2, .path_capacity = 4 } });
-    const server_io = (try sim.envForNode(0)).io();
-    const client_io = (try sim.envForNode(1)).io();
-    try sim.control.network.setLatency(.{ .min_latency_ns = 30 });
-
-    const address = Io.net.IpAddress.parseIp4("127.0.0.1", 4584) catch unreachable;
-    var server = try address.listen(server_io, .{});
-    defer server.deinit(server_io);
-    try std.testing.expectError(
-        error.Timeout,
-        address.connect(client_io, .{
-            .mode = .stream,
-            .protocol = .tcp,
-            .timeout = .{ .duration = .{
-                .raw = .fromNanoseconds(25),
-                .clock = .awake,
-            } },
-        }),
-    );
-
-    // The scheduler rounds the wake to a world tick, but a timeout whose raw
-    // deadline precedes delivery still wins when both become runnable at 30.
-    try std.testing.expectEqual(@as(u64, 30), world.now());
-    try std.testing.expectEqual(
-        @as(usize, 0),
-        try network_module.internal.streamQueuedPacketsFromControl(sim.control.network),
-    );
-
-    try std.testing.expectError(
-        error.Timeout,
-        address.connect(client_io, .{
-            .mode = .stream,
-            .protocol = .tcp,
-            .timeout = .{ .deadline = .{
-                .raw = .fromNanoseconds(50),
-                .clock = .boot,
-            } },
-        }),
-    );
-    try std.testing.expectEqual(@as(u64, 50), world.now());
-    try std.testing.expectEqual(
-        @as(usize, 0),
-        try network_module.internal.streamQueuedPacketsFromControl(sim.control.network),
-    );
-
-    try sim.control.network.setLatency(.{ .min_latency_ns = 10 });
-    const client = try address.connect(client_io, .{ .mode = .stream, .protocol = .tcp });
-    defer client.close(client_io);
-    const accepted = try server.accept(server_io);
-    defer accepted.close(server_io);
-}
-
-test "io: connect probe registration failure rolls back network ownership" {
-    var world = try World.init(task_world_allocator, .{ .seed = 0xA6D, .tick_ns = 10 });
-    defer world.deinit();
-
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2, .path_capacity = 4 } });
-    const server_io = (try sim.envForNode(0)).io();
-    const client_io = (try sim.envForNode(1)).io();
-    try sim.control.network.setLatency(.{ .min_latency_ns = 30 });
-    const address = Io.net.IpAddress.parseIp4("127.0.0.1", 4587) catch unreachable;
-    var server = try address.listen(server_io, .{});
-    defer server.deinit(server_io);
-
-    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    const client_backend = try world_module.internal.ioRuntime(sim).backendForNode(1);
-    client_backend.allocator = failing.allocator();
-    try std.testing.expectError(
-        error.SystemResources,
-        address.connect(client_io, .{ .mode = .stream, .protocol = .tcp }),
-    );
-    client_backend.allocator = std.testing.allocator;
-
-    try std.testing.expectEqual(
-        @as(usize, 0),
-        try network_module.internal.streamQueuedPacketsFromControl(sim.control.network),
-    );
-}
-
-test "io: canceling an in-flight connect reclaims its probe" {
-    if (!fiber_supported) return error.SkipZigTest;
-
-    const Helper = struct {
-        fn connect(io: Io, address: Io.net.IpAddress) anyerror!void {
-            const stream = try address.connect(io, .{ .mode = .stream, .protocol = .tcp });
-            stream.close(io);
-        }
-
-        fn cancel(io: Io, future: *Io.Future(anyerror!void)) void {
-            Io.sleep(io, .fromNanoseconds(10), .awake) catch unreachable;
-            _ = future.cancel(io) catch {};
-        }
-    };
-
-    var world = try World.init(task_world_allocator, .{ .seed = 0xA69, .tick_ns = 10 });
-    defer world.deinit();
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2, .path_capacity = 4 } });
-    const server_io = (try sim.envForNode(0)).io();
-    const client_io = (try sim.envForNode(1)).io();
-    try sim.control.network.setLatency(.{ .min_latency_ns = 30 });
-
-    const address = Io.net.IpAddress.parseIp4("127.0.0.1", 4585) catch unreachable;
-    var server = try address.listen(server_io, .{});
-    defer server.deinit(server_io);
-    var connect_future = try Io.concurrent(client_io, Helper.connect, .{ client_io, address });
-    var cancel_future = try Io.concurrent(client_io, Helper.cancel, .{ client_io, &connect_future });
-    cancel_future.await(client_io);
-
-    try std.testing.expectEqual(
-        @as(usize, 0),
-        try network_module.internal.streamQueuedPacketsFromControl(sim.control.network),
-    );
-    try std.testing.expect(std.mem.indexOf(u8, world.traceBytes(), "scheduler.cancel_deliver") != null);
-}
-
-test "io: explicit unclog wakes an in-flight connect at the new ready time" {
-    if (!fiber_supported) return error.SkipZigTest;
-
-    const State = struct {
-        sim: World.Simulation,
-        server_io: Io,
-        client_io: Io,
-        address: Io.net.IpAddress,
-        connected_at: ?u64 = null,
-
-        fn connect(self: *@This()) void {
-            const stream = self.address.connect(self.client_io, .{
-                .mode = .stream,
-                .protocol = .tcp,
-            }) catch @panic("unclog connect failed");
-            self.connected_at = self.sim.control.world.now();
-            stream.close(self.client_io);
-        }
-
-        fn unclog(self: *@This()) void {
-            Io.sleep(self.server_io, .fromNanoseconds(20), .awake) catch
-                @panic("unclog controller sleep failed");
-            self.sim.control.network.unclog(1, 0) catch @panic("unclog failed");
-        }
-    };
-
-    var world = try World.init(task_world_allocator, .{ .seed = 0xA74, .tick_ns = 10 });
-    defer world.deinit();
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2, .path_capacity = 4 } });
-    const server_io = (try sim.envForNode(0)).io();
-    const client_io = (try sim.envForNode(1)).io();
-    try sim.control.network.setLatency(.{ .min_latency_ns = 10 });
-    try sim.control.network.clog(1, 0, 100);
-
-    const address = Io.net.IpAddress.parseIp4("127.0.0.1", 4595) catch unreachable;
-    var server = try address.listen(server_io, .{});
-    defer server.deinit(server_io);
-
-    var state: State = .{
-        .sim = sim,
-        .server_io = server_io,
-        .client_io = client_io,
-        .address = address,
-    };
-    var connect_future = try Io.concurrent(client_io, State.connect, .{&state});
-    var unclog_future = try Io.concurrent(server_io, State.unclog, .{&state});
-    connect_future.await(client_io);
-    unclog_future.await(server_io);
-
-    const accepted = try server.accept(server_io);
-    accepted.close(server_io);
-    try std.testing.expectEqual(@as(?u64, 20), state.connected_at);
-    try std.testing.expectEqual(@as(u64, 20), world.now());
-}
-
-test "io: process kill reclaims an in-flight connect probe without running task defers" {
-    if (!fiber_supported) return error.SkipZigTest;
-
-    const Helper = struct {
-        fn connect(io: Io, address: Io.net.IpAddress) void {
-            const stream = address.connect(io, .{ .mode = .stream, .protocol = .tcp }) catch
-                @panic("connect unexpectedly resumed after process kill");
-            stream.close(io);
-            @panic("connect task survived process kill");
-        }
-    };
-
-    var world = try World.init(task_world_allocator, .{ .seed = 0xA6F, .tick_ns = 10 });
-    defer world.deinit();
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2, .path_capacity = 4 } });
-    try registerNoopProcess(sim, 1);
-    const server_io = (try sim.envForNode(0)).io();
-    const client_io = (try sim.envForNode(1)).io();
-    try sim.control.network.setLatency(.{ .min_latency_ns = 30 });
-
-    const address = Io.net.IpAddress.parseIp4("127.0.0.1", 4589) catch unreachable;
-    var server = try address.listen(server_io, .{});
-    defer server.deinit(server_io);
-    var connect_future = Io.async(client_io, Helper.connect, .{ client_io, address });
-    try Io.sleep(server_io, .fromNanoseconds(10), .awake);
-    try std.testing.expectEqual(
-        @as(usize, 1),
-        try network_module.internal.streamQueuedPacketsFromControl(sim.control.network),
-    );
-
-    try sim.control.process.kill(1);
-    connect_future.await(server_io);
-    const client_backend = try world_module.internal.ioRuntime(sim).backendForNode(1);
-    try std.testing.expectEqual(@as(usize, 0), client_backend.connect_probes.items.len);
-    try std.testing.expectEqual(
-        @as(usize, 0),
-        try network_module.internal.streamQueuedPacketsFromControl(sim.control.network),
-    );
-    try std.testing.expectEqual(@as(usize, 0), sim.control.blockedTaskCount());
-
-    try sim.control.process.restart(1);
-    try sim.control.network.setLatency(.{ .min_latency_ns = 10 });
-    const restarted_io = (try sim.envForNode(1)).io();
-    const client = try address.connect(restarted_io, .{ .mode = .stream, .protocol = .tcp });
-    defer client.close(restarted_io);
-    const accepted = try server.accept(server_io);
-    defer accepted.close(server_io);
-}
-
-test "io: world teardown owns queued probes after abandoning a connect task" {
-    if (!fiber_supported) return error.SkipZigTest;
-
-    const Helper = struct {
-        fn connect(io: Io, address: Io.net.IpAddress) void {
-            const stream = address.connect(io, .{ .mode = .stream, .protocol = .tcp }) catch return;
-            stream.close(io);
-        }
-    };
-
-    var world = try World.init(task_world_allocator, .{ .seed = 0xA70, .tick_ns = 10 });
-    defer world.deinit();
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2, .path_capacity = 4 } });
-    const server_io = (try sim.envForNode(0)).io();
-    const client_io = (try sim.envForNode(1)).io();
-    try sim.control.network.setLatency(.{ .min_latency_ns = 30 });
-
-    const address = Io.net.IpAddress.parseIp4("127.0.0.1", 4591) catch unreachable;
-    var server = try address.listen(server_io, .{});
-    defer server.deinit(server_io);
-    var connect_future = Io.async(client_io, Helper.connect, .{ client_io, address });
-    _ = &connect_future;
-    try Io.sleep(server_io, .fromNanoseconds(10), .awake);
-    try std.testing.expectEqual(
-        @as(usize, 1),
-        try network_module.internal.streamQueuedPacketsFromControl(sim.control.network),
-    );
-    // Function exit intentionally leaves the task suspended. The byte runtime
-    // releases its packet before process backends release their ownership
-    // ledgers; teardown must not call back through the destroyed runtime.
-}
-
-test "io: partitioning an in-flight connect prevents publication" {
-    if (!fiber_supported) return error.SkipZigTest;
-
-    const State = struct {
-        sim: World.Simulation,
-        io: Io,
-        address: Io.net.IpAddress,
-        connect_error: ?anyerror = null,
-
-        fn connect(self: *@This()) void {
-            const stream = self.address.connect(self.io, .{ .mode = .stream, .protocol = .tcp }) catch |err| {
-                self.connect_error = err;
-                return;
-            };
-            stream.close(self.io);
-        }
-
-        fn partition(self: *@This()) void {
-            Io.sleep(self.io, .fromNanoseconds(10), .awake) catch unreachable;
-            _ = self.sim.control.network.partition(&.{0}, &.{1}, .{}) catch @panic("partition failed");
-        }
-    };
-
-    var world = try World.init(task_world_allocator, .{ .seed = 0xA6C, .tick_ns = 10 });
-    defer world.deinit();
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2, .path_capacity = 4 } });
-    const server_io = (try sim.envForNode(0)).io();
-    const client_io = (try sim.envForNode(1)).io();
-    try sim.control.network.setLatency(.{ .min_latency_ns = 30 });
-
-    const address = Io.net.IpAddress.parseIp4("127.0.0.1", 4586) catch unreachable;
-    var server = try address.listen(server_io, .{});
-    defer server.deinit(server_io);
-    var state = State{ .sim = sim, .io = client_io, .address = address };
-    var connect_future = try Io.concurrent(client_io, State.connect, .{&state});
-    var partition_future = try Io.concurrent(client_io, State.partition, .{&state});
-    connect_future.await(client_io);
-    partition_future.await(client_io);
-
-    try std.testing.expectEqual(@as(anyerror, error.HostUnreachable), state.connect_error.?);
-    try std.testing.expectEqual(@as(u64, 30), world.now());
-    try std.testing.expectEqual(
-        @as(usize, 0),
-        try network_module.internal.streamQueuedPacketsFromControl(sim.control.network),
-    );
-
-    try sim.control.network.heal();
-    const client = try address.connect(client_io, .{ .mode = .stream, .protocol = .tcp });
-    defer client.close(client_io);
-    const accepted = try server.accept(server_io);
-    defer accepted.close(server_io);
-}
-
-test "io: source node loss aborts in-flight connect publication and permits recovery" {
-    if (!fiber_supported) return error.SkipZigTest;
-
-    const State = struct {
-        io: Io,
-        address: Io.net.IpAddress,
-        connected: bool = false,
-        connect_error: ?anyerror = null,
-
-        fn connect(self: *@This()) void {
-            const stream = self.address.connect(self.io, .{
-                .mode = .stream,
-                .protocol = .tcp,
-            }) catch |err| {
-                self.connect_error = err;
-                return;
-            };
-            self.connected = true;
-            stream.close(self.io);
-        }
-    };
-
-    var world = try World.init(task_world_allocator, .{ .seed = 0, .tick_ns = 10 });
-    defer world.deinit();
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2, .path_capacity = 4 } });
-    const server_io = (try sim.envForNode(0)).io();
-    const client_io = (try sim.envForNode(1)).io();
-    try sim.control.network.setLatency(.{ .min_latency_ns = 30 });
-
-    const address = Io.net.IpAddress.parseIp4("127.0.0.1", 4596) catch unreachable;
-    var listener = try address.listen(server_io, .{ .kernel_backlog = 1 });
-    defer listener.deinit(server_io);
-
-    var state: State = .{ .io = client_io, .address = address };
-    var connect_future = Io.async(client_io, State.connect, .{&state});
-    try Io.sleep(server_io, .fromNanoseconds(10), .awake);
-    try sim.control.network.setNode(1, false);
-    connect_future.await(server_io);
-
-    try std.testing.expect(!state.connected);
-    try std.testing.expectEqual(@as(anyerror, error.NetworkDown), state.connect_error.?);
-    try std.testing.expectEqual(
-        @as(usize, 0),
-        try network_module.internal.streamQueuedPacketsFromControl(sim.control.network),
-    );
-    const runtime = world_module.internal.ioRuntime(sim);
-    const client_backend = try runtime.backendForNode(1);
-    const server_backend = try runtime.backendForNode(0);
-    try std.testing.expectEqual(@as(usize, 0), client_backend.handles.items.len);
-    try std.testing.expectEqual(@as(usize, 0), client_backend.connect_probes.items.len);
-    try std.testing.expectEqual(
-        @as(usize, 0),
-        server_backend.listener(listener.socket.handle).?.pending.items.len,
-    );
-    try std.testing.expectEqual(
-        @as(usize, 0),
-        countOccurrences(world.traceBytes(), "io.net.connect"),
-    );
-    try std.testing.expect(
-        std.mem.indexOf(u8, world.traceBytes(), "reason=source_down") != null,
-    );
-
-    try sim.control.network.setNode(1, true);
-    const recovered = try address.connect(client_io, .{ .mode = .stream, .protocol = .tcp });
-    defer recovered.close(client_io);
-    const accepted = try listener.accept(server_io);
-    defer accepted.close(server_io);
-    try std.testing.expectEqual(
-        @as(usize, 1),
-        countOccurrences(world.traceBytes(), "io.net.connect"),
-    );
-}
-
-test "io: transient source node loss before probe readiness is not latched" {
-    if (!fiber_supported) return error.SkipZigTest;
-
-    const State = struct {
-        io: Io,
-        address: Io.net.IpAddress,
-        connected: bool = false,
-        connect_error: ?anyerror = null,
-
-        fn connect(self: *@This()) void {
-            const stream = self.address.connect(self.io, .{
-                .mode = .stream,
-                .protocol = .tcp,
-            }) catch |err| {
-                self.connect_error = err;
-                return;
-            };
-            self.connected = true;
-            stream.close(self.io);
-        }
-    };
-
-    var world = try World.init(task_world_allocator, .{ .seed = 0, .tick_ns = 10 });
-    defer world.deinit();
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2, .path_capacity = 4 } });
-    const server_io = (try sim.envForNode(0)).io();
-    const client_io = (try sim.envForNode(1)).io();
-    try sim.control.network.setLatency(.{ .min_latency_ns = 30 });
-
-    const address = Io.net.IpAddress.parseIp4("127.0.0.1", 4599) catch unreachable;
-    var listener = try address.listen(server_io, .{});
-    defer listener.deinit(server_io);
-
-    var state: State = .{ .io = client_io, .address = address };
-    var connect_future = Io.async(client_io, State.connect, .{&state});
-    try Io.sleep(server_io, .fromNanoseconds(10), .awake);
-    try sim.control.network.setNode(1, false);
-    try Io.sleep(server_io, .fromNanoseconds(10), .awake);
-    try sim.control.network.setNode(1, true);
-    connect_future.await(server_io);
-
-    try std.testing.expect(state.connected);
-    try std.testing.expect(state.connect_error == null);
-    const accepted = try listener.accept(server_io);
-    defer accepted.close(server_io);
-    try std.testing.expectEqual(@as(u64, 30), world.now());
-    try std.testing.expectEqual(
-        @as(usize, 0),
-        try network_module.internal.streamQueuedPacketsFromControl(sim.control.network),
-    );
-}
-
-test "io: competing connect probes publish in delivery order independent of task order" {
-    if (!fiber_supported) return error.SkipZigTest;
-
-    const ConnectResult = struct {
-        connected: bool = false,
-        connect_error: ?anyerror = null,
-    };
-    const State = struct {
-        io: Io,
-        address: Io.net.IpAddress,
-        earlier_probe: ConnectResult = .{},
-        later_probe: ConnectResult = .{},
-
-        fn finishConnect(self: *@This(), result: *ConnectResult) void {
-            const stream = self.address.connect(self.io, .{
-                .mode = .stream,
-                .protocol = .tcp,
-            }) catch |err| {
-                result.connect_error = err;
-                return;
-            };
-            result.connected = true;
-            stream.close(self.io);
-        }
-
-        // Spawned first so this task has the lower scheduler id, but its
-        // probe is sent later and therefore receives the later packet id.
-        fn connectLater(self: *@This()) void {
-            Io.sleep(self.io, .fromNanoseconds(20), .awake) catch
-                @panic("delayed connect sleep failed");
-            self.finishConnect(&self.later_probe);
-        }
-
-        // Spawned second, but sends the probe at time zero.
-        fn connectEarlier(self: *@This()) void {
-            self.finishConnect(&self.earlier_probe);
-        }
-    };
-
-    var world = try World.init(task_world_allocator, .{ .seed = 0, .tick_ns = 10 });
-    defer world.deinit();
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2, .path_capacity = 4 } });
-    const server_io = (try sim.envForNode(0)).io();
-    const client_io = (try sim.envForNode(1)).io();
-    try sim.control.network.setLatency(.{ .min_latency_ns = 10 });
-    try sim.control.network.clog(1, 0, 100);
-
-    const address = Io.net.IpAddress.parseIp4("127.0.0.1", 4597) catch unreachable;
-    var listener = try address.listen(server_io, .{ .kernel_backlog = 1 });
-    defer listener.deinit(server_io);
-    var state: State = .{ .io = client_io, .address = address };
-
-    var later_probe_future = try Io.concurrent(client_io, State.connectLater, .{&state});
-    var earlier_probe_future = try Io.concurrent(client_io, State.connectEarlier, .{&state});
-    later_probe_future.await(client_io);
-    earlier_probe_future.await(client_io);
-
-    try std.testing.expect(state.earlier_probe.connected);
-    try std.testing.expect(state.earlier_probe.connect_error == null);
-    try std.testing.expect(!state.later_probe.connected);
-    try std.testing.expectEqual(
-        @as(anyerror, error.ConnectionRefused),
-        state.later_probe.connect_error.?,
-    );
-    const accepted = try listener.accept(server_io);
-    defer accepted.close(server_io);
-
-    const trace = world.traceBytes();
-    const earlier_delivery = std.mem.indexOf(u8, trace, "network.deliver id=0").?;
-    const later_delivery = std.mem.indexOf(u8, trace, "network.deliver id=1").?;
-    try std.testing.expect(earlier_delivery < later_delivery);
-    try std.testing.expectEqual(
-        @as(usize, 0),
-        try network_module.internal.streamQueuedPacketsFromControl(sim.control.network),
-    );
-}
-
-test "io: ordered probe follower preserves delivery at an equal timeout deadline" {
-    if (!fiber_supported) return error.SkipZigTest;
-
-    const ConnectResult = struct {
-        connected: bool = false,
-        connect_error: ?anyerror = null,
-    };
-    const State = struct {
-        io: Io,
-        address: Io.net.IpAddress,
-        earlier_probe: ConnectResult = .{},
-        finite_follower: ConnectResult = .{},
-
-        fn finishConnect(
-            self: *@This(),
-            result: *ConnectResult,
-            timeout: Io.Timeout,
-        ) void {
-            const stream = self.address.connect(self.io, .{
-                .mode = .stream,
-                .protocol = .tcp,
-                .timeout = timeout,
-            }) catch |err| {
-                result.connect_error = err;
-                return;
-            };
-            result.connected = true;
-            stream.close(self.io);
-        }
-
-        // Spawned first so this task has the lower scheduler id, but its
-        // delayed send receives the later packet id. Seed zero selects it
-        // first when both probes become runnable at the clog deadline.
-        fn connectFiniteFollower(self: *@This()) void {
-            Io.sleep(self.io, .fromNanoseconds(20), .awake) catch
-                @panic("delayed finite connect sleep failed");
-            self.finishConnect(&self.finite_follower, .{ .deadline = .{
-                .raw = .fromNanoseconds(100),
-                .clock = .awake,
-            } });
-        }
-
-        fn connectEarlier(self: *@This()) void {
-            self.finishConnect(&self.earlier_probe, .{ .deadline = .{
-                .raw = .fromNanoseconds(100),
-                .clock = .awake,
-            } });
-        }
-    };
-
-    var world = try World.init(task_world_allocator, .{ .seed = 0, .tick_ns = 10 });
-    defer world.deinit();
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2, .path_capacity = 4 } });
-    const server_io = (try sim.envForNode(0)).io();
-    const client_io = (try sim.envForNode(1)).io();
-    try sim.control.network.setLatency(.{ .min_latency_ns = 10 });
-    try sim.control.network.clog(1, 0, 100);
-
-    const address = Io.net.IpAddress.parseIp4("127.0.0.1", 4598) catch unreachable;
-    var listener = try address.listen(server_io, .{ .kernel_backlog = 2 });
-    defer listener.deinit(server_io);
-    var state: State = .{ .io = client_io, .address = address };
-
-    var follower_future = try Io.concurrent(
-        client_io,
-        State.connectFiniteFollower,
-        .{&state},
-    );
-    var earlier_future = try Io.concurrent(client_io, State.connectEarlier, .{&state});
-    follower_future.await(client_io);
-    earlier_future.await(client_io);
-
-    try std.testing.expect(state.earlier_probe.connected);
-    try std.testing.expect(state.earlier_probe.connect_error == null);
-    try std.testing.expect(state.finite_follower.connected);
-    try std.testing.expect(state.finite_follower.connect_error == null);
-    try std.testing.expectEqual(@as(u64, 100), world.now());
-
-    const first = try listener.accept(server_io);
-    defer first.close(server_io);
-    const second = try listener.accept(server_io);
-    defer second.close(server_io);
-
-    const trace = world.traceBytes();
-    const earlier_delivery = std.mem.indexOf(u8, trace, "network.deliver id=0").?;
-    const later_delivery = std.mem.indexOf(u8, trace, "network.deliver id=1").?;
-    try std.testing.expect(earlier_delivery < later_delivery);
-    try std.testing.expectEqual(
-        @as(usize, 0),
-        try network_module.internal.streamQueuedPacketsFromControl(sim.control.network),
-    );
-}
-
-test "io: connect probe removal wakes a reader hidden behind the probe" {
-    if (!fiber_supported) return error.SkipZigTest;
-
-    const State = struct {
-        client_io: Io,
-        server_io: Io,
-        address: Io.net.IpAddress,
-        accepted: Io.net.Stream,
-        connected: bool = false,
-        connect_error: ?anyerror = null,
-        read_byte: u8 = 0,
-
-        fn connect(self: *@This()) void {
-            const stream = self.address.connect(self.client_io, .{
-                .mode = .stream,
-                .protocol = .tcp,
-            }) catch |err| {
-                self.connect_error = err;
-                return;
-            };
-            self.connected = true;
-            stream.close(self.client_io);
-        }
-
-        fn read(self: *@This()) void {
-            var buffers: [1][]u8 = .{std.mem.asBytes(&self.read_byte)};
-            const read_len = netRead(
-                self.server_io,
-                self.accepted.socket.handle,
-                &buffers,
-            ) catch |err| std.debug.panic("hidden reader failed: {}", .{err});
-            if (read_len != 1) @panic("hidden reader returned a short read");
-        }
-    };
-
-    var world = try World.init(task_world_allocator, .{ .seed = 0xA71, .tick_ns = 10 });
-    defer world.deinit();
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2, .path_capacity = 8 } });
-    const server_io = (try sim.envForNode(0)).io();
-    const client_io = (try sim.envForNode(1)).io();
-    try sim.control.network.setLatency(.{ .min_latency_ns = 30 });
-
-    const address = Io.net.IpAddress.parseIp4("127.0.0.1", 4592) catch unreachable;
-    var listener = try address.listen(server_io, .{});
-    defer listener.deinit(server_io);
-    const client = try address.connect(client_io, .{ .mode = .stream, .protocol = .tcp });
-    defer client.close(client_io);
-    const accepted = try listener.accept(server_io);
-    defer accepted.close(server_io);
-
-    var state: State = .{
-        .client_io = client_io,
-        .server_io = server_io,
-        .address = address,
-        .accepted = accepted,
-    };
-    var connect_future = Io.async(client_io, State.connect, .{&state});
-    try Io.sleep(client_io, .fromNanoseconds(10), .awake);
-
-    const payload: [1][]const u8 = .{"x"};
-    try std.testing.expectEqual(
-        @as(usize, 1),
-        try netWrite(
-            client_io,
-            client.socket.handle,
-            "",
-            &payload,
-            1,
-        ),
-    );
-    var read_future = Io.async(server_io, State.read, .{&state});
-    connect_future.await(client_io);
-    read_future.await(server_io);
-
-    try std.testing.expect(state.connected);
-    try std.testing.expect(state.connect_error == null);
-    try std.testing.expectEqual(@as(u8, 'x'), state.read_byte);
-    const second = try listener.accept(server_io);
-    second.close(server_io);
-}
-
-test "io: connect probe wait keys cannot alias live connection handles" {
-    if (!fiber_supported) return error.SkipZigTest;
-
-    const State = struct {
-        io: Io,
-        address: Io.net.IpAddress,
-        connected: bool = false,
-        connect_error: ?anyerror = null,
-
-        fn connect(self: *@This()) void {
-            const stream = self.address.connect(self.io, .{
-                .mode = .stream,
-                .protocol = .tcp,
-            }) catch |err| {
-                self.connect_error = err;
-                return;
-            };
-            self.connected = true;
-            stream.close(self.io);
-        }
-    };
-
-    var world = try World.init(task_world_allocator, .{ .seed = 0xA72, .tick_ns = 10 });
-    defer world.deinit();
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2, .path_capacity = 4 } });
-    const server_io = (try sim.envForNode(0)).io();
-    const client_io = (try sim.envForNode(1)).io();
-    try sim.control.network.setLatency(.{ .min_latency_ns = 30 });
-
-    const address = Io.net.IpAddress.parseIp4("127.0.0.1", 4593) catch unreachable;
-    var listener = try address.listen(server_io, .{});
-    defer listener.deinit(server_io);
-    const client = try address.connect(client_io, .{ .mode = .stream, .protocol = .tcp });
-    defer client.close(client_io);
-    const accepted = try listener.accept(server_io);
-    defer accepted.close(server_io);
-
-    // Packet ids and socket handles are independent monotonic namespaces.
-    // Advance the byte-runtime id to the live client handle so the next probe
-    // would collide under the old connection-tagged wait-key encoding.
-    const client_handle: usize = @intCast(client.socket.handle);
-    for (1..client_handle) |expected_id| {
-        const result = try network_module.internal.sendStreamBytesFromControl(
-            sim.control.network,
-            1,
-            0,
-            @intCast(accepted.socket.handle),
-            "x",
-            0,
-        );
-        const queued = switch (result) {
-            .queued => |queued| queued,
-            .dropped => return error.TestUnexpectedResult,
-        };
-        try std.testing.expectEqual(@as(u64, @intCast(expected_id)), queued.id);
-        try std.testing.expect(
-            network_module.internal.discardStreamPacketFromControl(
-                sim.control.network,
-                queued.id,
-            ),
-        );
-    }
-
-    var state: State = .{ .io = client_io, .address = address };
-    var connect_future = Io.async(client_io, State.connect, .{&state});
-    try Io.sleep(client_io, .fromNanoseconds(10), .awake);
-
-    // A write wakes the existing client connection immediately. It must not
-    // wake the delayed probe whose packet id happens to equal that handle.
-    const payload: [1][]const u8 = .{"y"};
-    try std.testing.expectEqual(
-        @as(usize, 1),
-        try netWrite(
-            server_io,
-            accepted.socket.handle,
-            "",
-            &payload,
-            1,
-        ),
-    );
-    connect_future.await(client_io);
-
-    try std.testing.expect(state.connected);
-    try std.testing.expect(state.connect_error == null);
-    const second = try listener.accept(server_io);
-    second.close(server_io);
-}
-
-test "io: connect probe wakes cannot alias task-start jitter waits" {
-    try std.testing.expect(
-        futex_module.taskStartWaitKey(0) != futex_module.connectProbeWaitKey(0),
-    );
-    try std.testing.expect(
-        futex_module.taskStartWaitKey(1) != futex_module.connectProbeWaitKey(1),
-    );
-}
-
-test "io: accept reports a deterministic abstracted peer port" {
+test "io: accept reports the client's address and ephemeral port" {
     var world = try World.init(task_world_allocator, .{ .seed = 0xA64, .tick_ns = 10 });
     defer world.deinit();
 
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2, .path_capacity = 4 } });
+    const sim = try world.simulate(.{ .network = .{ .nodes = 2, .path_capacity = 4 } });
     const server_io = (try sim.envForNode(0)).io();
     const client_io = (try sim.envForNode(1)).io();
-    const address = Io.net.IpAddress.parseIp4("127.0.0.1", 4580) catch unreachable;
+    const address = hostIp4(0, 4580);
     var server = try address.listen(server_io, .{});
     defer server.deinit(server_io);
 
@@ -1777,18 +924,19 @@ test "io: accept reports a deterministic abstracted peer port" {
     const accepted = try server.accept(server_io);
     defer accepted.close(server_io);
 
-    try std.testing.expect(accepted.socket.address.getPort() >= Backend.ephemeral_port_min);
-    try std.testing.expect(accepted.socket.address.getPort() != address.getPort());
+    const peer = accepted.socket.address;
+    try std.testing.expectEqualSlices(u8, &hostIp4(1, 0).ip4.bytes, &peer.ip4.bytes);
+    try std.testing.expect(peer.getPort() >= network_module.internal.tcp_ephemeral_port_min);
 }
 
 test "io: directional stream shutdown preserves the opposite direction" {
     var world = try World.init(task_world_allocator, .{ .seed = 0xA65, .tick_ns = 10 });
     defer world.deinit();
 
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2, .path_capacity = 4 } });
+    const sim = try world.simulate(.{ .network = .{ .nodes = 2, .path_capacity = 4 } });
     const server_io = (try sim.envForNode(0)).io();
     const client_io = (try sim.envForNode(1)).io();
-    const address = Io.net.IpAddress.parseIp4("127.0.0.1", 4581) catch unreachable;
+    const address = hostIp4(0, 4581);
     var server = try address.listen(server_io, .{});
     defer server.deinit(server_io);
     const client = try address.connect(client_io, .{ .mode = .stream, .protocol = .tcp });
@@ -1834,10 +982,6 @@ test "io: directional stream shutdown preserves the opposite direction" {
         try netRead(server_io, accepted.socket.handle, &server_buffers),
     );
     try std.testing.expectEqualStrings("ok", &server_buffer);
-    try std.testing.expectEqual(
-        @as(usize, 0),
-        try network_module.internal.streamQueuedPacketsFromControl(sim.control.network),
-    );
 }
 
 test "io: listen on port 0 allocates distinct ephemeral ports" {
@@ -1864,11 +1008,11 @@ test "io: ephemeral listener accepts connections to its assigned port" {
     var world = try World.init(task_world_allocator, .{ .seed = 0xA6B, .tick_ns = 10 });
     defer world.deinit();
 
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2, .path_capacity = 4 } });
+    const sim = try world.simulate(.{ .network = .{ .nodes = 2, .path_capacity = 4 } });
     const server_io = (try sim.envForNode(0)).io();
     const client_io = (try sim.envForNode(1)).io();
 
-    const bind_address = Io.net.IpAddress.parseIp4("127.0.0.1", 0) catch unreachable;
+    const bind_address = hostIp4(0, 0);
     var server = try bind_address.listen(server_io, .{});
     defer server.deinit(server_io);
 
@@ -1895,7 +1039,7 @@ test "io: process futex keys are namespaced by backend" {
     var world = try World.init(task_world_allocator, .{ .seed = 0xA5C, .tick_ns = 10 });
     defer world.deinit();
 
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2, .path_capacity = 4 } });
+    const sim = try world.simulate(.{ .network = .{ .nodes = 2, .path_capacity = 4 } });
     const server_io = (try sim.envForNode(0)).io();
     const client_io = (try sim.envForNode(1)).io();
 
@@ -2063,7 +1207,7 @@ test "io: disk crash closes process-local std.Io.net listeners" {
     var world = try World.init(task_world_allocator, .{ .seed = 0xA5B, .tick_ns = 10 });
     defer world.deinit();
 
-    const sim = try world.simulate(.{ .network = .{ .storage = .shared, .semantics = .legacy_v0, .nodes = 2, .path_capacity = 4 } });
+    const sim = try world.simulate(.{ .network = .{ .storage = .shared, .nodes = 2, .path_capacity = 4 } });
     const server_io = (try sim.envForNode(0)).io();
     const client_io = (try sim.envForNode(1)).io();
     const server_backend = try world_module.internal.ioRuntime(sim).backendForNode(0);
@@ -2107,7 +1251,7 @@ test "io: disk crash wakes std.Io.net accept waiters" {
     var world = try World.init(task_world_allocator, .{ .seed = 0xA62, .tick_ns = 10 });
     defer world.deinit();
 
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2, .path_capacity = 4 } });
+    const sim = try world.simulate(.{ .network = .{ .nodes = 2, .path_capacity = 4 } });
     const server_io = (try sim.envForNode(0)).io();
 
     const address = Io.net.IpAddress.parseIp4("127.0.0.1", 4578) catch unreachable;
@@ -2184,11 +1328,11 @@ test "io: disk crash closes live std.Io.net connections and wakes readers" {
     var world = try World.init(task_world_allocator, .{ .seed = 0xA5E, .tick_ns = 10 });
     defer world.deinit();
 
-    const sim = try world.simulate(.{ .network = .{ .storage = .shared, .semantics = .legacy_v0, .nodes = 2, .path_capacity = 4 } });
+    const sim = try world.simulate(.{ .network = .{ .storage = .shared, .nodes = 2, .path_capacity = 4 } });
     const server_io = (try sim.envForNode(0)).io();
     const client_io = (try sim.envForNode(1)).io();
 
-    const address = Io.net.IpAddress.parseIp4("127.0.0.1", 4574) catch unreachable;
+    const address = hostIp4(0, 4574);
     var listener = try address.listen(server_io, .{});
     defer listener.deinit(server_io);
 
@@ -2217,7 +1361,7 @@ test "io: disk crash closes live std.Io.net connections and wakes readers" {
     try std.testing.expect(std.mem.indexOf(u8, world.traceBytes(), "process.kill node=1 reason=disk_crash") != null);
 }
 
-test "io: process kill cancels owned tasks and resets peers" {
+test "io: process kill cancels owned tasks and its kernel closes their sockets" {
     if (!fiber_supported) return error.SkipZigTest;
 
     const Scenario = struct {
@@ -2228,7 +1372,7 @@ test "io: process kill cancels owned tasks and resets peers" {
         accepted: u32 = 0,
         read_started: u32 = 0,
         stop: u32 = 0,
-        read_error: ?Io.net.Stream.Reader.Error = null,
+        read_len: ?usize = null,
 
         fn signal(io: Io, flag: *u32) void {
             flag.* = 1;
@@ -2256,26 +1400,22 @@ test "io: process kill cancels owned tasks and resets peers" {
             var buffer: [1]u8 = undefined;
             var buffers: [1][]u8 = .{&buffer};
             signal(self.client_io, &self.read_started);
-            _ = netRead(
+            self.read_len = netRead(
                 self.client_io,
                 stream.socket.handle,
                 &buffers,
-            ) catch |err| {
-                self.read_error = err;
-                return;
-            };
-            @panic("read unexpectedly succeeded after process kill");
+            ) catch |err| std.debug.panic("read after process kill failed: {}", .{err});
         }
     };
 
     var world = try World.init(task_world_allocator, .{ .seed = 0xA5F, .tick_ns = 10 });
     defer world.deinit();
 
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2, .path_capacity = 4 } });
+    const sim = try world.simulate(.{ .network = .{ .nodes = 2, .path_capacity = 4 } });
     const server_io = (try sim.envForNode(0)).io();
     const client_io = (try sim.envForNode(1)).io();
 
-    const address = Io.net.IpAddress.parseIp4("127.0.0.1", 4575) catch unreachable;
+    const address = hostIp4(0, 4575);
     var listener = try address.listen(server_io, .{});
     defer listener.deinit(server_io);
 
@@ -2296,125 +1436,11 @@ test "io: process kill cancels owned tasks and resets peers" {
 
     client_future.await(client_io);
     server_future.await(server_io);
-    try std.testing.expectEqual(error.ConnectionResetByPeer, scenario.read_error.?);
+    // Nothing was unread, so the dead host's kernel sent a FIN: end of stream.
+    try std.testing.expectEqual(@as(usize, 0), scenario.read_len.?);
     try std.testing.expectEqual(@as(usize, 0), sim.control.blockedTaskCount());
     try std.testing.expect(std.mem.indexOf(u8, world.traceBytes(), "process.kill node=0 reason=manual") != null);
     try std.testing.expect(std.mem.indexOf(u8, world.traceBytes(), "status=killed") != null);
-}
-
-test "io: process reset discards delayed outbound frames terminally" {
-    if (!fiber_supported) return error.SkipZigTest;
-
-    const Scenario = struct {
-        sim: World.Simulation,
-        server_io: Io,
-        client_io: Io,
-        listener: Io.net.Server,
-        address: Io.net.IpAddress,
-        frame_queued: u32 = 0,
-        read_started: u32 = 0,
-        first_read_error: ?Io.net.Stream.Reader.Error = null,
-        second_read_len: ?usize = null,
-
-        fn signal(io: Io, flag: *u32) void {
-            flag.* = 1;
-            io.futexWake(u32, flag, std.math.maxInt(u32));
-        }
-
-        fn waitFor(io: Io, flag: *u32) void {
-            while (flag.* == 0) {
-                io.futexWait(u32, flag, 0) catch @panic("reset test futex wait failed");
-            }
-        }
-
-        fn serverTask(self: *@This()) void {
-            const stream = self.listener.accept(self.server_io) catch
-                @panic("reset test accept failed");
-            const chunks: [1][]const u8 = .{"late"};
-            const written = netWrite(
-                self.server_io,
-                stream.socket.handle,
-                "",
-                &chunks,
-                1,
-            ) catch @panic("reset test write failed");
-            if (written != 4) @panic("reset test short write");
-            // The harness flag's futex identity is scoped to the waiting
-            // client backend even though the server task publishes it.
-            signal(self.client_io, &self.frame_queued);
-
-            // Process kill retires both this task and its stream without
-            // running defers.
-            Io.sleep(self.server_io, .fromNanoseconds(1_000_000), .awake) catch {};
-        }
-
-        fn clientTask(self: *@This()) void {
-            const stream = self.address.connect(self.client_io, .{
-                .mode = .stream,
-                .protocol = .tcp,
-            }) catch @panic("reset test connect failed");
-            defer stream.close(self.client_io);
-            waitFor(self.client_io, &self.frame_queued);
-
-            var byte: [4]u8 = undefined;
-            var buffers: [1][]u8 = .{&byte};
-            signal(self.client_io, &self.read_started);
-            _ = netRead(
-                self.client_io,
-                stream.socket.handle,
-                &buffers,
-            ) catch |err| {
-                self.first_read_error = err;
-            };
-            if (self.first_read_error == null) @panic("reset test first read unexpectedly succeeded");
-
-            self.second_read_len = netRead(
-                self.client_io,
-                stream.socket.handle,
-                &buffers,
-            ) catch @panic("reset test terminal read failed");
-        }
-
-        fn killerTask(self: *@This()) void {
-            waitFor(self.client_io, &self.read_started);
-            Io.sleep(self.client_io, .fromNanoseconds(10), .awake) catch
-                @panic("reset test killer sleep failed");
-            self.sim.control.process.kill(0) catch @panic("reset test process kill failed");
-        }
-    };
-
-    var world = try World.init(task_world_allocator, .{ .seed = 0xA75, .tick_ns = 10 });
-    defer world.deinit();
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2, .path_capacity = 4 } });
-    const server_io = (try sim.envForNode(0)).io();
-    const client_io = (try sim.envForNode(1)).io();
-    try sim.control.network.setLatency(.{ .min_latency_ns = 1_000 });
-
-    const address = Io.net.IpAddress.parseIp4("127.0.0.1", 4596) catch unreachable;
-    var listener = try address.listen(server_io, .{});
-    defer listener.deinit(server_io);
-    var scenario: Scenario = .{
-        .sim = sim,
-        .server_io = server_io,
-        .client_io = client_io,
-        .listener = listener,
-        .address = address,
-    };
-
-    var server_future = try Io.concurrent(server_io, Scenario.serverTask, .{&scenario});
-    var client_future = try Io.concurrent(client_io, Scenario.clientTask, .{&scenario});
-    var killer_future = try Io.concurrent(client_io, Scenario.killerTask, .{&scenario});
-    client_future.await(client_io);
-    server_future.await(client_io);
-    killer_future.await(client_io);
-
-    try std.testing.expectEqual(error.ConnectionResetByPeer, scenario.first_read_error.?);
-    try std.testing.expectEqual(@as(?usize, 0), scenario.second_read_len);
-    try std.testing.expectEqual(
-        @as(usize, 0),
-        try network_module.internal.streamQueuedPacketsFromControl(sim.control.network),
-    );
-    try std.testing.expectEqual(@as(usize, 0), sim.control.blockedTaskCount());
 }
 
 test "io: cross-process await releases the spawning backend closure" {
@@ -2429,7 +1455,7 @@ test "io: cross-process await releases the spawning backend closure" {
     var world = try World.init(task_world_allocator, .{ .seed = 0xA63, .tick_ns = 10 });
     defer world.deinit();
 
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2 } });
+    const sim = try world.simulate(.{ .network = .{ .nodes = 2 } });
     const server_io = (try sim.envForNode(0)).io();
     const client_io = (try sim.envForNode(1)).io();
 
@@ -2563,7 +1589,7 @@ test "io: killed processes reject saved node capabilities until restart" {
     var world = try World.init(task_world_allocator, .{ .seed = 0xA64, .tick_ns = 10 });
     defer world.deinit();
 
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 1 } });
+    const sim = try world.simulate(.{ .network = .{ .nodes = 1 } });
     const saved_env = try sim.envForNode(0);
     const saved_io = saved_env.io();
     try registerNoopProcess(sim, 0);
@@ -2605,7 +1631,7 @@ test "io: manual restart invalidates process-local file metadata" {
     var world = try World.init(task_world_allocator, .{ .seed = 0xA641, .tick_ns = 10 });
     defer world.deinit();
 
-    const sim = try world.simulate(.{ .network = .{ .storage = .shared, .semantics = .legacy_v0, .nodes = 2 } });
+    const sim = try world.simulate(.{ .network = .{ .storage = .shared, .nodes = 2 } });
     const node_zero_io = (try sim.envForNode(0)).io();
     const node_one_io = (try sim.envForNode(1)).io();
 
@@ -2654,7 +1680,7 @@ test "io: failed restart rolls back partial process resources" {
     var world = try World.init(task_world_allocator, .{ .seed = 0xA642, .tick_ns = 10 });
     defer world.deinit();
 
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 1 } });
+    const sim = try world.simulate(.{ .network = .{ .nodes = 1 } });
     const saved_io = sim.env.io();
     var state: State = .{};
     try sim.registerProcess(0, .{
@@ -2879,7 +1905,6 @@ fn runCombinedFaultEvolutionTrace(allocator: std.mem.Allocator, seed: u64) ![]u8
 
     const sim = try world.simulate(.{
         .network = .{
-            .semantics = .legacy_v0,
             .nodes = 3,
             .service_nodes = 2,
             .path_capacity = 4,
@@ -2977,7 +2002,7 @@ test "io: scheduler timer jumps evolve process and network faults" {
     defer world.deinit();
 
     const sim = try world.simulate(.{
-        .network = .{ .semantics = .legacy_v0, .nodes = 2, .service_nodes = 2, .path_capacity = 4 },
+        .network = .{ .nodes = 2, .service_nodes = 2, .path_capacity = 4 },
     });
     var state: State = .{};
     try sim.registerProcess(1, .{
@@ -3539,7 +2564,7 @@ test "io: cancel unparks a task blocked in net accept" {
     var world = try World.init(task_world_allocator, .{ .seed = 0xACC7, .tick_ns = 10 });
     defer world.deinit();
 
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2 } });
+    const sim = try world.simulate(.{ .network = .{ .nodes = 2 } });
     const server_io = (try sim.envForNode(0)).io();
 
     const address = Io.net.IpAddress.parseIp4("127.0.0.1", 4590) catch unreachable;
@@ -3577,11 +2602,11 @@ test "io: armed cancellation reaches immediate net operations" {
 
     var world = try World.init(task_world_allocator, .{ .seed = 0xCA11, .tick_ns = 10 });
     defer world.deinit();
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2, .path_capacity = 4 } });
+    const sim = try world.simulate(.{ .network = .{ .nodes = 2, .path_capacity = 4 } });
     const server_io = (try sim.envForNode(0)).io();
     const client_io = (try sim.envForNode(1)).io();
 
-    const address = Io.net.IpAddress.parseIp4("127.0.0.1", 4680) catch unreachable;
+    const address = hostIp4(0, 4680);
     var server = try address.listen(server_io, .{});
     defer server.deinit(server_io);
     const client = try address.connect(client_io, .{ .mode = .stream, .protocol = .tcp });
@@ -4845,7 +3870,7 @@ test "io: simulated directory iteration returns direct children only" {
 test "io: directories are shared across processes and obey metadata durability" {
     var world = try World.init(std.testing.allocator, .{ .seed = 1234 });
     defer world.deinit();
-    const sim = try world.simulate(.{ .network = .{ .storage = .shared, .semantics = .legacy_v0, .nodes = 2 } });
+    const sim = try world.simulate(.{ .network = .{ .storage = .shared, .nodes = 2 } });
     try registerNoopProcess(sim, 1);
     const node_zero_io = (try sim.envForNode(0)).io();
     const node_one_io = (try sim.envForNode(1)).io();
@@ -4914,7 +3939,7 @@ test "io: file creation and rename enforce directory namespace invariants" {
 test "io: pending empty file creation prevents directory creation at the same path" {
     var world = try World.init(std.testing.allocator, .{ .seed = 1234 });
     defer world.deinit();
-    const sim = try world.simulate(.{ .network = .{ .storage = .shared, .semantics = .legacy_v0, .nodes = 2 } });
+    const sim = try world.simulate(.{ .network = .{ .storage = .shared, .nodes = 2 } });
     const node_zero_io = (try sim.envForNode(0)).io();
     const node_one_io = (try sim.envForNode(1)).io();
 
@@ -4970,7 +3995,7 @@ test "io: file stat and directory iteration report the same inode" {
 test "io: pending file inode stays stable after another process discovers synced metadata" {
     var world = try World.init(std.testing.allocator, .{ .seed = 1234 });
     defer world.deinit();
-    const sim = try world.simulate(.{ .network = .{ .storage = .shared, .semantics = .legacy_v0, .nodes = 2 } });
+    const sim = try world.simulate(.{ .network = .{ .storage = .shared, .nodes = 2 } });
     const node_zero_io = (try sim.envForNode(0)).io();
     const node_one_io = (try sim.envForNode(1)).io();
     const cwd = Io.Dir.cwd();
@@ -5052,7 +4077,7 @@ test "io: simulated exclusive file locks release on close" {
 test "io: rename over an actively locked destination fails without panicking" {
     var world = try World.init(std.testing.allocator, .{ .seed = 1234 });
     defer world.deinit();
-    const sim = try world.simulate(.{ .network = .{ .storage = .shared, .semantics = .legacy_v0, .nodes = 2 } });
+    const sim = try world.simulate(.{ .network = .{ .storage = .shared, .nodes = 2 } });
     const node_zero_io = (try sim.envForNode(0)).io();
     const node_one_io = (try sim.envForNode(1)).io();
     const cwd = Io.Dir.cwd();
@@ -5079,7 +4104,7 @@ test "io: rename over an actively locked destination fails without panicking" {
 test "io: cross-process source lock holders release renamed lock path" {
     var world = try World.init(std.testing.allocator, .{ .seed = 1234 });
     defer world.deinit();
-    const sim = try world.simulate(.{ .network = .{ .storage = .shared, .semantics = .legacy_v0, .nodes = 2 } });
+    const sim = try world.simulate(.{ .network = .{ .storage = .shared, .nodes = 2 } });
     const node_zero_io = (try sim.envForNode(0)).io();
     const node_one_io = (try sim.envForNode(1)).io();
     const cwd = Io.Dir.cwd();
@@ -5105,7 +4130,7 @@ test "io: cross-process source lock holders release renamed lock path" {
 test "io: rename updates file metadata caches across processes" {
     var world = try World.init(std.testing.allocator, .{ .seed = 1234 });
     defer world.deinit();
-    const sim = try world.simulate(.{ .network = .{ .storage = .shared, .semantics = .legacy_v0, .nodes = 2 } });
+    const sim = try world.simulate(.{ .network = .{ .storage = .shared, .nodes = 2 } });
     const node_zero_io = (try sim.envForNode(0)).io();
     const node_one_io = (try sim.envForNode(1)).io();
     const cwd = Io.Dir.cwd();
@@ -5142,7 +4167,7 @@ test "io: rename updates file metadata caches across processes" {
 test "io: delete invalidates file metadata caches across processes" {
     var world = try World.init(std.testing.allocator, .{ .seed = 1234 });
     defer world.deinit();
-    const sim = try world.simulate(.{ .network = .{ .storage = .shared, .semantics = .legacy_v0, .nodes = 2 } });
+    const sim = try world.simulate(.{ .network = .{ .storage = .shared, .nodes = 2 } });
     const node_zero_io = (try sim.envForNode(0)).io();
     const node_one_io = (try sim.envForNode(1)).io();
     const cwd = Io.Dir.cwd();
@@ -5197,7 +4222,7 @@ test "io: rename preserves source and destination lock waiters" {
     defer world.deinit();
     const sim = try world.simulate(.{
         .disk = .{ .min_latency_ns = 100 },
-        .network = .{ .storage = .shared, .semantics = .legacy_v0, .nodes = 2 },
+        .network = .{ .storage = .shared, .nodes = 2 },
     });
     const node_zero_io = (try sim.envForNode(0)).io();
     const node_one_io = (try sim.envForNode(1)).io();
@@ -5271,7 +4296,7 @@ test "io: rename reserves destination lock across disk latency" {
     defer world.deinit();
     const sim = try world.simulate(.{
         .disk = .{ .min_latency_ns = 100 },
-        .network = .{ .storage = .shared, .semantics = .legacy_v0, .nodes = 2 },
+        .network = .{ .storage = .shared, .nodes = 2 },
     });
     const node_zero_io = (try sim.envForNode(0)).io();
     const node_one_io = (try sim.envForNode(1)).io();
@@ -5312,7 +4337,7 @@ test "io: rename reserves destination lock across disk latency" {
 test "io: file locks follow file rename" {
     var world = try World.init(std.testing.allocator, .{ .seed = 1234 });
     defer world.deinit();
-    const sim = try world.simulate(.{ .network = .{ .storage = .shared, .semantics = .legacy_v0, .nodes = 2 } });
+    const sim = try world.simulate(.{ .network = .{ .storage = .shared, .nodes = 2 } });
     const node_zero_io = (try sim.envForNode(0)).io();
     const node_one_io = (try sim.envForNode(1)).io();
     const cwd = Io.Dir.cwd();
@@ -5348,7 +4373,7 @@ test "io: file locks coordinate processes and blocking acquisition waits" {
 
     var world = try World.init(task_world_allocator, .{ .seed = 1234, .tick_ns = 10 });
     defer world.deinit();
-    const sim = try world.simulate(.{ .network = .{ .storage = .shared, .semantics = .legacy_v0, .nodes = 2 } });
+    const sim = try world.simulate(.{ .network = .{ .storage = .shared, .nodes = 2 } });
     const node_zero_io = (try sim.envForNode(0)).io();
     const node_one_io = (try sim.envForNode(1)).io();
     const cwd = Io.Dir.cwd();
@@ -5400,7 +4425,7 @@ test "io: cancel interrupts blocking file lock acquisition" {
 
     var world = try World.init(task_world_allocator, .{ .seed = 0x10CC, .tick_ns = 10 });
     defer world.deinit();
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2 } });
+    const sim = try world.simulate(.{ .network = .{ .nodes = 2 } });
     const holder_io = (try sim.envForNode(0)).io();
     const waiter_io = (try sim.envForNode(1)).io();
 
@@ -5432,7 +4457,7 @@ test "io: process kill retires blocked file lock waiters" {
 
     var world = try World.init(task_world_allocator, .{ .seed = 1234, .tick_ns = 10 });
     defer world.deinit();
-    const sim = try world.simulate(.{ .network = .{ .storage = .shared, .semantics = .legacy_v0, .nodes = 2 } });
+    const sim = try world.simulate(.{ .network = .{ .storage = .shared, .nodes = 2 } });
     const node_zero_io = (try sim.envForNode(0)).io();
     const node_one_io = (try sim.envForNode(1)).io();
 
@@ -5678,13 +4703,13 @@ test "io: unmodified std.http.Client fetches an IPv4 literal URL under simulatio
     defer world.deinit();
 
     const sim = try world.simulate(.{
-        .network = .{ .semantics = .legacy_v0, .nodes = 2, .path_capacity = 8 },
+        .network = .{ .nodes = 2, .path_capacity = 8 },
         .task_stack_size = 8 * 1024 * 1024,
     });
     const server_io = (try sim.envForNode(0)).io();
     const client_io = (try sim.envForNode(1)).io();
 
-    const address = Io.net.IpAddress.parseIp4("127.0.0.1", 8080) catch unreachable;
+    const address = hostIp4(0, 8080);
     var server = try address.listen(server_io, .{});
     defer server.deinit(server_io);
 
@@ -5692,7 +4717,7 @@ test "io: unmodified std.http.Client fetches an IPv4 literal URL under simulatio
     var server_future = try Io.concurrent(server_io, SimHttpServerTask.run, .{&server_task});
 
     var body_buffer: [256]u8 = undefined;
-    const body_len = try fetchSimHttp(client_io, "http://127.0.0.1:8080/", &body_buffer);
+    const body_len = try fetchSimHttp(client_io, "http://10.0.0.1:8080/", &body_buffer);
 
     server_future.await(server_io);
     try std.testing.expect(server_task.served);
@@ -5700,7 +4725,7 @@ test "io: unmodified std.http.Client fetches an IPv4 literal URL under simulatio
     try std.testing.expect(std.mem.indexOf(
         u8,
         world.traceBytes(),
-        "io.net.lookup host=127.0.0.1 port=8080 results=1",
+        "io.net.lookup host=10.0.0.1 port=8080 results=1",
     ) != null);
 }
 
@@ -5709,10 +4734,11 @@ test "io: std.http.Client localhost URL races loopback candidates and v4 wins" {
     defer world.deinit();
 
     const sim = try world.simulate(.{
-        .network = .{ .semantics = .legacy_v0, .nodes = 2, .path_capacity = 8 },
+        .network = .{ .nodes = 2, .path_capacity = 8 },
         .task_stack_size = 8 * 1024 * 1024,
     });
-    const server_io = (try sim.envForNode(0)).io();
+    // `localhost` is the client's own host, so the server runs there too.
+    const server_io = (try sim.envForNode(1)).io();
     const client_io = (try sim.envForNode(1)).io();
 
     const address = Io.net.IpAddress.parseIp4("127.0.0.1", 8081) catch unreachable;
@@ -5742,7 +4768,7 @@ test "io: netLookup rejects non-literal host names as unknown" {
     var world = try World.init(task_world_allocator, .{ .seed = 0xD07, .tick_ns = 10 });
     defer world.deinit();
 
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 1 } });
+    const sim = try world.simulate(.{ .network = .{ .nodes = 1 } });
     const client_io = (try sim.envForNode(0)).io();
 
     // Real DNS, /etc/hosts, and search domains are host state and stay
@@ -5759,13 +4785,13 @@ fn simHttpFetchTrace(seed: u64) ![]u8 {
     defer world.deinit();
 
     const sim = try world.simulate(.{
-        .network = .{ .semantics = .legacy_v0, .nodes = 2, .path_capacity = 8 },
+        .network = .{ .nodes = 2, .path_capacity = 8 },
         .task_stack_size = 8 * 1024 * 1024,
     });
     const server_io = (try sim.envForNode(0)).io();
     const client_io = (try sim.envForNode(1)).io();
 
-    const address = Io.net.IpAddress.parseIp4("127.0.0.1", 8080) catch unreachable;
+    const address = hostIp4(0, 8080);
     var server = try address.listen(server_io, .{});
     defer server.deinit(server_io);
 
@@ -5773,7 +4799,7 @@ fn simHttpFetchTrace(seed: u64) ![]u8 {
     var server_future = try Io.concurrent(server_io, SimHttpServerTask.run, .{&server_task});
 
     var body_buffer: [256]u8 = undefined;
-    _ = try fetchSimHttp(client_io, "http://127.0.0.1:8080/", &body_buffer);
+    _ = try fetchSimHttp(client_io, "http://10.0.0.1:8080/", &body_buffer);
     server_future.await(server_io);
 
     return try std.testing.allocator.dupe(u8, world.traceBytes());
@@ -5806,7 +4832,7 @@ test "io: transitionToLiveness restores the core and leaves non-core failures pe
     var world = try World.init(task_world_allocator, .{ .seed = 0xA70, .tick_ns = 10 });
     defer world.deinit();
 
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 3 } });
+    const sim = try world.simulate(.{ .network = .{ .nodes = 3 } });
 
     var states: [3]State = .{ .{}, .{}, .{} };
     for (&states, 0..) |*state, node| {
@@ -5864,7 +4890,7 @@ test "io: transitionToLiveness clears an automatic partition inside the core" {
     var world = try World.init(task_world_allocator, .{ .seed = 0xA71, .tick_ns = 10 });
     defer world.deinit();
 
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2 } });
+    const sim = try world.simulate(.{ .network = .{ .nodes = 2 } });
     try sim.control.network.setPartitionDynamics(.{
         .partition_rate = .always(),
         .unpartition_rate = .never(),
@@ -5936,7 +4962,7 @@ test "io: transitionToLiveness preflight failures leave the transition retryable
     var world = try World.init(task_world_allocator, .{ .seed = 0xA73, .tick_ns = 10 });
     defer world.deinit();
 
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2 } });
+    const sim = try world.simulate(.{ .network = .{ .nodes = 2 } });
     var state: State = .{};
     try sim.registerProcess(0, .{ .ptr = &state, .restart = State.restart });
     try sim.control.process.kill(0);
@@ -5994,7 +5020,7 @@ const StartRace = struct {
     connect_error: ?anyerror = null,
 
     fn serverTask(self: *StartRace) void {
-        const address = Io.net.IpAddress.parseIp4("127.0.0.1", 4710) catch unreachable;
+        const address = hostIp4(0, 4710);
         var listener = address.listen(self.server_io, .{}) catch |err| {
             if (err == error.Canceled) return;
             std.debug.panic("start race listen failed: {}", .{err});
@@ -6012,7 +5038,7 @@ const StartRace = struct {
         // so the server wins this race on every seed.
         Io.sleep(self.client_io, .fromNanoseconds(10), .awake) catch
             @panic("start race client sleep failed");
-        const address = Io.net.IpAddress.parseIp4("127.0.0.1", 4710) catch unreachable;
+        const address = hostIp4(0, 4710);
         if (address.connect(self.client_io, .{ .mode = .stream, .protocol = .tcp })) |stream| {
             self.connected = true;
             stream.close(self.client_io);
@@ -6036,7 +5062,7 @@ fn runStartRace(allocator: std.mem.Allocator, seed: u64, jitter_ns: u64) !StartR
     defer world.deinit();
 
     const sim = try world.simulate(.{
-        .network = .{ .semantics = .legacy_v0, .nodes = 2, .service_nodes = 1, .path_capacity = 8 },
+        .network = .{ .nodes = 2, .service_nodes = 1, .path_capacity = 8 },
         .task_start_jitter_ns = jitter_ns,
     });
     const server_io = (try sim.envForNode(0)).io();
@@ -6109,276 +5135,9 @@ test "io: task start jitter reproduces a connect-before-listen race with same-se
     try std.testing.expectEqualStrings(first.trace, second.trace);
 }
 
-const QueueBackpressure = struct {
-    server_io: Io,
-    client_io: Io,
-    received: [96 * 1024]u8 = undefined,
-    received_len: usize = 0,
-
-    fn serverTask(self: *QueueBackpressure) void {
-        const address = Io.net.IpAddress.parseIp4("127.0.0.1", 4720) catch unreachable;
-        var listener = address.listen(self.server_io, .{}) catch |err| {
-            std.debug.panic("backpressure listen failed: {}", .{err});
-        };
-        defer listener.deinit(self.server_io);
-        const stream = listener.accept(self.server_io) catch |err| {
-            std.debug.panic("backpressure accept failed: {}", .{err});
-        };
-        defer stream.close(self.server_io);
-
-        while (self.received_len < self.received.len) {
-            var bufs: [1][]u8 = .{self.received[self.received_len..]};
-            const read = netRead(
-                self.server_io,
-                stream.socket.handle,
-                &bufs,
-            ) catch |err| {
-                std.debug.panic("backpressure read failed: {}", .{err});
-            };
-            if (read == 0) break;
-            self.received_len += read;
-        }
-    }
-
-    fn clientTask(self: *QueueBackpressure) void {
-        Io.sleep(self.client_io, .fromNanoseconds(10), .awake) catch
-            @panic("backpressure client sleep failed");
-        const address = Io.net.IpAddress.parseIp4("127.0.0.1", 4720) catch unreachable;
-        const stream = address.connect(self.client_io, .{ .mode = .stream, .protocol = .tcp }) catch |err| {
-            std.debug.panic("backpressure connect failed: {}", .{err});
-        };
-        defer stream.close(self.client_io);
-
-        var payload: [96 * 1024]u8 = undefined;
-        for (&payload, 0..) |*byte, index| {
-            byte.* = @truncate(index *% 13 +% 5);
-        }
-        var written: usize = 0;
-        while (written < payload.len) {
-            const chunk: [1][]const u8 = .{payload[written..]};
-            written += netWrite(
-                self.client_io,
-                stream.socket.handle,
-                "",
-                &chunk,
-                1,
-            ) catch |err| {
-                std.debug.panic("backpressure write failed: {}", .{err});
-            };
-        }
-    }
-};
-
-test "io: stream writes larger than the path queue backpressure instead of failing" {
-    var world = try World.init(std.testing.allocator, .{ .seed = 0xBACC, .tick_ns = 10 });
-    defer world.deinit();
-
-    // A 96 KiB write becomes six 16 KiB segments, far beyond a two-slot
-    // path queue: without write backpressure this fails EventQueueFull;
-    // with it, the writer parks until the reader drains.
-    const sim = try world.simulate(.{
-        .network = .{ .semantics = .legacy_v0, .nodes = 2, .service_nodes = 1, .path_capacity = 2 },
-    });
-    const server_io = (try sim.envForNode(0)).io();
-    const client_io = (try sim.envForNode(1)).io();
-    try sim.control.network.setLatency(.{ .min_latency_ns = 30 });
-
-    var scenario = QueueBackpressure{ .server_io = server_io, .client_io = client_io };
-    var server_future = try Io.concurrent(server_io, QueueBackpressure.serverTask, .{&scenario});
-    var client_future = try Io.concurrent(client_io, QueueBackpressure.clientTask, .{&scenario});
-
-    client_future.await(client_io);
-    server_future.await(server_io);
-    try std.testing.expectEqual(@as(usize, 0), sim.control.blockedTaskCount());
-
-    try std.testing.expectEqual(scenario.received.len, scenario.received_len);
-    for (scenario.received, 0..) |byte, index| {
-        try std.testing.expectEqual(@as(u8, @truncate(index *% 13 +% 5)), byte);
-    }
-}
-
-/// A writer parked on shared stream backpressure waits on the world-global
-/// key, so connection teardown must wake that key too; waking only the
-/// per-handle keys leaves the writer parked forever.
-const BackpressureTeardown = struct {
-    sim: World.Simulation,
-    server_io: Io,
-    client_io: Io,
-    kill_server_process: bool,
-    write_error: ?anyerror = null,
-    written_before_error: usize = 0,
-
-    fn serverTask(self: *BackpressureTeardown) void {
-        const address = Io.net.IpAddress.parseIp4("127.0.0.1", 4721) catch unreachable;
-        var listener = address.listen(self.server_io, .{}) catch |err| {
-            std.debug.panic("teardown listen failed: {}", .{err});
-        };
-        defer listener.deinit(self.server_io);
-        const stream = listener.accept(self.server_io) catch |err| {
-            std.debug.panic("teardown accept failed: {}", .{err});
-        };
-        // Never read: the shared path queue stays full, so the writer
-        // stays parked until this endpoint is torn down. The sleeps give
-        // the writer time to fill the queue and park.
-        if (self.kill_server_process) {
-            // Park far past the kill; the process kill sweeps the stream
-            // and this task, so nothing after the sleep runs.
-            Io.sleep(self.server_io, .fromNanoseconds(1_000_000), .awake) catch {};
-            return;
-        }
-        Io.sleep(self.server_io, .fromNanoseconds(1000), .awake) catch
-            @panic("teardown server sleep failed");
-        stream.close(self.server_io);
-    }
-
-    fn killerTask(self: *BackpressureTeardown) void {
-        if (!self.kill_server_process) return;
-        Io.sleep(self.client_io, .fromNanoseconds(2000), .awake) catch
-            @panic("teardown killer sleep failed");
-        self.sim.control.process.kill(0) catch @panic("teardown process kill failed");
-    }
-
-    fn clientTask(self: *BackpressureTeardown) void {
-        Io.sleep(self.client_io, .fromNanoseconds(10), .awake) catch
-            @panic("teardown client sleep failed");
-        const address = Io.net.IpAddress.parseIp4("127.0.0.1", 4721) catch unreachable;
-        const stream = address.connect(self.client_io, .{ .mode = .stream, .protocol = .tcp }) catch |err| {
-            std.debug.panic("teardown connect failed: {}", .{err});
-        };
-        defer stream.close(self.client_io);
-
-        var payload: [96 * 1024]u8 = undefined;
-        for (&payload, 0..) |*byte, index| {
-            byte.* = @truncate(index *% 13 +% 5);
-        }
-        var written: usize = 0;
-        while (written < payload.len) {
-            const chunk: [1][]const u8 = .{payload[written..]};
-            written += netWrite(
-                self.client_io,
-                stream.socket.handle,
-                "",
-                &chunk,
-                1,
-            ) catch |err| {
-                self.write_error = err;
-                self.written_before_error = written;
-                return;
-            };
-        }
-    }
-
-    const Outcome = struct {
-        write_error: ?anyerror,
-        written_before_error: usize,
-    };
-
-    fn run(kill_server_process: bool) !Outcome {
-        var world = try World.init(std.testing.allocator, .{ .seed = 0xBACD, .tick_ns = 10 });
-        defer world.deinit();
-
-        const sim = try world.simulate(.{
-            .network = .{ .semantics = .legacy_v0, .nodes = 2, .service_nodes = 1, .path_capacity = 2 },
-        });
-        const server_io = (try sim.envForNode(0)).io();
-        const client_io = (try sim.envForNode(1)).io();
-        try sim.control.network.setLatency(.{ .min_latency_ns = 30 });
-
-        var scenario = BackpressureTeardown{
-            .sim = sim,
-            .server_io = server_io,
-            .client_io = client_io,
-            .kill_server_process = kill_server_process,
-        };
-        var server_future = try Io.concurrent(server_io, BackpressureTeardown.serverTask, .{&scenario});
-        var client_future = try Io.concurrent(client_io, BackpressureTeardown.clientTask, .{&scenario});
-        var killer_future = try Io.concurrent(client_io, BackpressureTeardown.killerTask, .{&scenario});
-
-        client_future.await(client_io);
-        server_future.await(server_io);
-        killer_future.await(client_io);
-        try std.testing.expectEqual(@as(usize, 0), sim.control.blockedTaskCount());
-        return .{
-            .write_error = scenario.write_error,
-            .written_before_error = scenario.written_before_error,
-        };
-    }
-};
-
-test "io: peer close wakes a writer parked on stream backpressure" {
-    const outcome = try BackpressureTeardown.run(false);
-    try std.testing.expectEqual(@as(anyerror, error.ConnectionResetByPeer), outcome.write_error.?);
-    try std.testing.expect(outcome.written_before_error > 0);
-    try std.testing.expect(outcome.written_before_error < 96 * 1024);
-}
-
-test "io: process kill wakes a writer parked on stream backpressure" {
-    const outcome = try BackpressureTeardown.run(true);
-    try std.testing.expectEqual(@as(anyerror, error.ConnectionResetByPeer), outcome.write_error.?);
-    try std.testing.expect(outcome.written_before_error > 0);
-    try std.testing.expect(outcome.written_before_error < 96 * 1024);
-}
-
-test "io: closing a connection reclaims its queued stream frames" {
-    if (!fiber_supported) return error.SkipZigTest;
-
-    const Scenario = struct {
-        server_io: Io,
-        client_io: Io,
-        sent: u32 = 0,
-
-        fn serverTask(self: *@This()) void {
-            const address = Io.net.IpAddress.parseIp4("127.0.0.1", 4722) catch unreachable;
-            var listener = address.listen(self.server_io, .{}) catch @panic("listen failed");
-            defer listener.deinit(self.server_io);
-            const stream = listener.accept(self.server_io) catch @panic("accept failed");
-            defer stream.close(self.server_io);
-
-            while (self.sent == 0) {
-                self.server_io.futexWait(u32, &self.sent, 0) catch @panic("wait failed");
-            }
-        }
-
-        fn clientTask(self: *@This()) void {
-            Io.sleep(self.client_io, .fromNanoseconds(10), .awake) catch @panic("sleep failed");
-            const address = Io.net.IpAddress.parseIp4("127.0.0.1", 4722) catch unreachable;
-            const stream = address.connect(self.client_io, .{ .mode = .stream, .protocol = .tcp }) catch
-                @panic("connect failed");
-            defer stream.close(self.client_io);
-
-            const data: [1][]const u8 = .{"queued"};
-            _ = netWrite(
-                self.client_io,
-                stream.socket.handle,
-                "",
-                &data,
-                1,
-            ) catch @panic("write failed");
-            self.sent = 1;
-            self.client_io.futexWake(u32, &self.sent, 1);
-        }
-    };
-
-    var world = try World.init(task_world_allocator, .{ .seed = 0xBACF, .tick_ns = 10 });
-    defer world.deinit();
-    const sim = try world.simulate(.{
-        .network = .{ .semantics = .legacy_v0, .nodes = 2, .service_nodes = 1, .path_capacity = 4 },
-    });
-    try sim.control.network.setLatency(.{ .min_latency_ns = 1_000 });
-
-    var scenario: Scenario = .{
-        .server_io = (try sim.envForNode(0)).io(),
-        .client_io = (try sim.envForNode(1)).io(),
-    };
-    var server = try Io.concurrent(scenario.server_io, Scenario.serverTask, .{&scenario});
-    var client = try Io.concurrent(scenario.client_io, Scenario.clientTask, .{&scenario});
-    client.await(scenario.client_io);
-    server.await(scenario.server_io);
-
-    try std.testing.expectEqual(
-        @as(usize, 0),
-        try network_module.internal.streamQueuedPacketsFromControl(sim.control.network),
-    );
+/// Host `node`'s own IPv4 address under the simulated network.
+fn hostIp4(node: network_module.NodeId, port: u16) Io.net.IpAddress {
+    return network_module.AnyNetworkControl.hostIp4(node, port);
 }
 
 // Exercise the same operation dispatch used by Zig 0.17 stream readers/writers.
@@ -6436,66 +5195,10 @@ test "io: network operations preserve read metadata and reject ancillary writes"
     try std.testing.expect(!eof.control_truncated);
 }
 
-/// A connection whose reader never reads fills the world's stream buffers.
-/// Connect probes carry no bytes, so an unrelated connect must not need one.
-const StalledReaderFlood = struct {
-    io: Io,
-    stream: Io.net.Stream,
-    write_error: ?anyerror = null,
-
-    fn flood(self: *StalledReaderFlood) void {
-        const chunk: [64 * 1024]u8 = @splat('x');
-        var written: usize = 0;
-        while (written < 8 * 1024 * 1024) {
-            const data: [1][]const u8 = .{&chunk};
-            written += netWrite(self.io, self.stream.socket.handle, "", &data, 1) catch |err| {
-                self.write_error = err;
-                return;
-            };
-        }
-    }
-};
-
-test "io: a stalled reader does not starve an unrelated connect" {
-    if (!fiber_supported) return error.SkipZigTest;
-
-    var world = try World.init(task_world_allocator, .{ .seed = 0x9001, .tick_ns = 10 });
-    defer world.deinit();
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 4, .path_capacity = 1024 } });
-    const node_io = [_]Io{
-        (try sim.envForNode(0)).io(), (try sim.envForNode(1)).io(),
-        (try sim.envForNode(2)).io(), (try sim.envForNode(3)).io(),
-    };
-
-    const stalled_address = Io.net.IpAddress.parseIp4("127.0.0.1", 4731) catch unreachable;
-    var stalled_listener = try stalled_address.listen(node_io[1], .{});
-    defer stalled_listener.deinit(node_io[1]);
-    const flooding = try stalled_address.connect(node_io[0], .{ .mode = .stream, .protocol = .tcp });
-    const stalled = try stalled_listener.accept(node_io[1]);
-
-    var flood: StalledReaderFlood = .{ .io = node_io[0], .stream = flooding };
-    var flood_future = try Io.concurrent(node_io[0], StalledReaderFlood.flood, .{&flood});
-    while (try network_module.internal.streamLiveBuffersFromControl(sim.control.network) < 64) {
-        try Io.sleep(node_io[2], .fromNanoseconds(10), .awake);
-    }
-
-    const unrelated_address = Io.net.IpAddress.parseIp4("127.0.0.1", 4732) catch unreachable;
-    var unrelated_listener = try unrelated_address.listen(node_io[3], .{});
-    defer unrelated_listener.deinit(node_io[3]);
-    const client = try unrelated_address.connect(node_io[2], .{ .mode = .stream, .protocol = .tcp });
-    defer client.close(node_io[2]);
-    const accepted = try unrelated_listener.accept(node_io[3]);
-    defer accepted.close(node_io[3]);
-
-    stalled.close(node_io[1]);
-    flood_future.await(node_io[0]);
-    flooding.close(node_io[0]);
-}
-
 test "io: sending a file to a stream falls back to reading it" {
     var world = try World.init(task_world_allocator, .{ .seed = 0x5E7D, .tick_ns = 10 });
     defer world.deinit();
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2 } });
+    const sim = try world.simulate(.{ .network = .{ .nodes = 2 } });
     const server_io = (try sim.envForNode(0)).io();
     const client_io = (try sim.envForNode(1)).io();
 
@@ -6504,7 +5207,7 @@ test "io: sending a file to a stream falls back to reading it" {
     defer file.close(client_io);
     try file.writePositionalAll(client_io, contents, 0);
 
-    const address = Io.net.IpAddress.parseIp4("127.0.0.1", 4741) catch unreachable;
+    const address = hostIp4(0, 4741);
     var listener = try address.listen(server_io, .{});
     defer listener.deinit(server_io);
     const client = try address.connect(client_io, .{ .mode = .stream, .protocol = .tcp });

@@ -11,11 +11,11 @@ findings and the additional self-review fixes are described in `CHANGELOG.md`.
 ## Open
 
 No open findings target the default network model. The 0.9 network findings
-(probes A to G in `tests/network_characterization.zig`: invented errors, close
-and kill crossing partitions, loss killing a stream, one world-global stream
-buffer pool, and one port namespace) are fixed under `semantics = .tcp_v1`,
-with regressions in `tests/network_tcp.zig`. They remain the documented
-behavior of `legacy_v0`. The 0.8.3 storage findings (rename committing
+(probes A to G: invented errors, close and kill crossing partitions, loss
+killing a stream, one world-global stream buffer pool, and one port namespace)
+are fixed under `semantics = .tcp_v1`, with regressions in
+`tests/network_tcp.zig`. The model that had them, `legacy_v0`, was removed in
+0.11. The 0.8.3 storage findings (rename committing
 unsynced data and empty creation lost after a directory sync) are fixed by
 `portable_v2`, with regressions in `tests/storage_083.zig`.
 
@@ -27,8 +27,6 @@ unsynced data and empty creation lost after a directory sync) are fixed by
 
 ## Standing Model Decisions
 
-- Under `legacy_v0`, the stream backpressure wake key is world-global because
-  the byte pool is world-global. `tcp_v1` sockets have their own buffers.
 - `portable_v1`, through 0.8.2, committed pending writes at `setLength`,
   delete, and rename. `portable_v2` keeps that data pending on the file's
   identity; older artifacts retain their pinned-build interpretation and are

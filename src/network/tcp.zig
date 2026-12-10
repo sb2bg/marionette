@@ -347,7 +347,6 @@ pub const Fabric = struct {
     down_nodes: []const bool,
     registry: *faults_module.Registry,
     faults: *const types.NetworkFaultOptions,
-    address_model: types.AddressModel,
 };
 
 pub const Options = struct {
@@ -373,7 +372,6 @@ pub const Engine = struct {
     connections: std.AutoArrayHashMapUnmanaged(u64, *Connection) = .empty,
     listeners: std.AutoArrayHashMapUnmanaged(u64, *Listener) = .empty,
     next_ephemeral: []u16,
-    shared_ephemeral: u16 = ephemeral_port_min,
     next_id: u64 = 1,
     next_packet: u64 = 0,
     next_event_seq: u64 = 0,
@@ -571,23 +569,22 @@ pub const Engine = struct {
 
     /// Whether `host` may bind `address` (unspecified, loopback, or its own).
     fn hostMayBind(self: *const Engine, host: NodeId, address: IpAddress) bool {
-        if (self.fabric.address_model == .shared_v0) return true;
         if (isUnspecified(address) or isLoopback(address)) return true;
         return self.hostOwning(address) == host;
     }
 
-    fn listenerMatches(self: *const Engine, listener: *const Listener, host: NodeId, dst: IpAddress) bool {
+    fn listenerMatches(_: *const Engine, listener: *const Listener, host: NodeId, dst: IpAddress) bool {
         if (listener.closed) return false;
-        if (self.fabric.address_model == .per_host_v1 and listener.host != host) return false;
+        if (listener.host != host) return false;
         if (!sameFamily(listener.address, dst)) return false;
         if (listener.address.getPort() != dst.getPort()) return false;
         if (isUnspecified(listener.address)) return true;
         return sameIp(listener.address, dst);
     }
 
-    fn listenerConflicts(self: *const Engine, existing: *const Listener, host: NodeId, candidate: IpAddress) bool {
+    fn listenerConflicts(_: *const Engine, existing: *const Listener, host: NodeId, candidate: IpAddress) bool {
         if (existing.closed) return false;
-        if (self.fabric.address_model == .per_host_v1 and existing.host != host) return false;
+        if (existing.host != host) return false;
         if (!sameFamily(existing.address, candidate)) return false;
         if (existing.address.getPort() != candidate.getPort()) return false;
         return isUnspecified(existing.address) or isUnspecified(candidate) or sameIp(existing.address, candidate);
@@ -600,17 +597,14 @@ pub const Engine = struct {
             if (self.listenerConflicts(listener, host, candidate)) return true;
         }
         for (self.connections.values()) |conn| {
-            if (self.fabric.address_model == .per_host_v1 and conn.host != host) continue;
+            if (conn.host != host) continue;
             if (conn.local.getPort() == port and sameFamily(conn.local, family_address)) return true;
         }
         return false;
     }
 
     fn allocateEphemeral(self: *Engine, host: NodeId, family_address: IpAddress) ?u16 {
-        const cursor = if (self.fabric.address_model == .per_host_v1)
-            &self.next_ephemeral[host]
-        else
-            &self.shared_ephemeral;
+        const cursor = &self.next_ephemeral[host];
         const range: u32 = @as(u32, ephemeral_port_max - ephemeral_port_min) + 1;
         var attempts: u32 = 0;
         while (attempts < range) : (attempts += 1) {
@@ -714,41 +708,27 @@ pub const Engine = struct {
         var peer_host: ?NodeId = null;
         var arp_failure = false;
         var source = destination;
-        switch (self.fabric.address_model) {
-            .per_host_v1 => {
-                if (isLoopback(destination) or isUnspecified(destination)) {
-                    peer_host = host;
-                    source = switch (destination) {
-                        .ip4 => .{ .ip4 = .loopback(0) },
-                        .ip6 => .{ .ip6 = .loopback(0) },
-                    };
-                } else if (self.hostOwning(destination)) |owner| {
-                    peer_host = owner;
-                    source = switch (destination) {
-                        .ip4 => hostIp4(host, 0),
-                        .ip6 => hostIp6(host, 0),
-                    };
-                    if (owner == host) source = destination;
-                } else if (inSimulatedSubnet(destination)) {
-                    arp_failure = true;
-                    source = switch (destination) {
-                        .ip4 => hostIp4(host, 0),
-                        .ip6 => hostIp6(host, 0),
-                    };
-                } else {
-                    return error.NetworkUnreachable;
-                }
-            },
-            .shared_v0 => {
-                source = destination;
-                for (self.listeners.values()) |listener| {
-                    if (self.listenerMatches(listener, listener.host, destination)) {
-                        peer_host = listener.host;
-                        break;
-                    }
-                }
-                if (peer_host == null) peer_host = host;
-            },
+        if (isLoopback(destination) or isUnspecified(destination)) {
+            peer_host = host;
+            source = switch (destination) {
+                .ip4 => .{ .ip4 = .loopback(0) },
+                .ip6 => .{ .ip6 = .loopback(0) },
+            };
+        } else if (self.hostOwning(destination)) |owner| {
+            peer_host = owner;
+            source = switch (destination) {
+                .ip4 => hostIp4(host, 0),
+                .ip6 => hostIp6(host, 0),
+            };
+            if (owner == host) source = destination;
+        } else if (inSimulatedSubnet(destination)) {
+            arp_failure = true;
+            source = switch (destination) {
+                .ip4 => hostIp4(host, 0),
+                .ip6 => hostIp6(host, 0),
+            };
+        } else {
+            return error.NetworkUnreachable;
         }
 
         const port = self.allocateEphemeral(host, source) orelse return error.AddressUnavailable;

@@ -81,7 +81,7 @@ test "0.7.2 compatibility: managed lifecycle, fault choices and artifact bytes" 
         .tags = &.{ "compatibility", "process" },
         .attributes = &.{mar.runAttribute("version", @as(u64, 1))},
         .seed_schedule = &.{.{ .seed = 71, .at = .{ .sim_time_ns = 3 } }},
-        .simulate = mar.World.SimulateOptions{ .network = .{ .storage = .shared, .semantics = .legacy_v0, .nodes = 2 } },
+        .simulate = mar.World.SimulateOptions{ .network = .{ .storage = .shared, .nodes = 2 } },
         .init = App.init,
         .scenario = App.scenario,
         .check_resources = true,
@@ -231,7 +231,110 @@ test "0.10 compatibility: fixtures change only the trace layout, disk revision, 
     }
 }
 
-test "0.11 compatibility: unchanged workloads differ only in disk revision" {
+/// 0.11 removed `legacy_v0`, so the process scenario's two hosts now run
+/// `tcp_v1` kernels: the trace gains the `network.model` event and one
+/// `tcp.machine_crash` per host at the disk crash, and the options name the
+/// model. Nothing else may differ. The reduced scenario has no network.
+const classified_011_events = [_][]const u8{
+    "network.model semantics=tcp_v1 address_model=per_host_v1 timing=linux mss=1460 send_buffer=65536 receive_buffer=65536",
+    "tcp.machine_crash host=0",
+    "tcp.machine_crash host=1",
+};
+
+const classified_011_options = [_][2][]const u8{
+    .{
+        \\"network":{"nodes":2,"service_nodes":0,"path_capacity":64,"semantics":"tcp_v1","timing":"linux","tcp":{"send_buffer_bytes":65536,"receive_buffer_bytes":65536,"mss":1460},"model_version":5}
+        ,
+        \\"network":{"nodes":2,"service_nodes":0,"path_capacity":64}
+        ,
+    },
+    .{
+        \\    "network": {
+        \\      "nodes": 2,
+        \\      "service_nodes": 0,
+        \\      "path_capacity": 64,
+        \\      "semantics": "tcp_v1",
+        \\      "timing": "linux",
+        \\      "tcp": {
+        \\        "send_buffer_bytes": 65536,
+        \\        "receive_buffer_bytes": 65536,
+        \\        "mss": 1460
+        \\      },
+        \\      "model_version": 5
+        \\    },
+        ,
+        \\    "network": {
+        \\      "nodes": 2,
+        \\      "service_nodes": 0,
+        \\      "path_capacity": 64
+        \\    },
+        ,
+    },
+};
+
+fn parseDigits(text: []const u8, index: *usize) u64 {
+    var value: u64 = 0;
+    while (index.* < text.len and std.ascii.isDigit(text[index.*])) : (index.* += 1) {
+        value = value * 10 + (text[index.*] - '0');
+    }
+    return value;
+}
+
+/// Undo the 0.11 network change: drop the classified events (in plain or
+/// JSON-escaped text), renumber the rest, and shift the event count and
+/// each decision's preceding event index to match.
+fn withoutClassified011Events(allocator: std.mem.Allocator, current: []const u8) ![]u8 {
+    var removed: std.ArrayList(u64) = .empty;
+    defer removed.deinit(allocator);
+    var kept: std.ArrayList(u8) = .empty;
+    defer kept.deinit(allocator);
+    var index: usize = 0;
+    var next_event: u64 = 0;
+    outer: while (index < current.len) {
+        if (std.mem.startsWith(u8, current[index..], "event=")) {
+            var cursor = index + "event=".len;
+            const original = parseDigits(current, &cursor);
+            cursor += 1; // the space after the number
+            for (classified_011_events) |body| {
+                if (!std.mem.startsWith(u8, current[cursor..], body)) continue;
+                var after = cursor + body.len;
+                if (std.mem.startsWith(u8, current[after..], "\\n")) after += 2 else if (std.mem.startsWith(u8, current[after..], "\n")) after += 1 else continue;
+                try removed.append(allocator, original);
+                index = after;
+                continue :outer;
+            }
+            try kept.print(allocator, "event={} ", .{next_event});
+            next_event += 1;
+            index = cursor;
+            continue;
+        }
+        inline for (.{ "\"event_count\":", "\"preceding_event_index\":" }) |key| {
+            if (std.mem.startsWith(u8, current[index..], key)) {
+                var cursor = index + key.len;
+                const value = parseDigits(current, &cursor);
+                var shift: u64 = 0;
+                for (removed.items) |event| {
+                    if (event < value) shift += 1;
+                }
+                try kept.print(allocator, "{s}{}", .{ key, value - shift });
+                index = cursor;
+                continue :outer;
+            }
+        }
+        try kept.append(allocator, current[index]);
+        index += 1;
+    }
+    if (removed.items.len != 0 and removed.items.len != classified_011_events.len) return error.TestUnexpectedResult;
+    var result = try kept.toOwnedSlice(allocator);
+    for (classified_011_options) |pair| {
+        const replaced = try std.mem.replaceOwned(u8, allocator, result, pair[0], pair[1]);
+        allocator.free(result);
+        result = replaced;
+    }
+    return result;
+}
+
+test "0.11 compatibility: fixtures change only the disk revision and the removed legacy network" {
     inline for (.{ "process", "reduced" }) |name| {
         inline for (.{ "-trace.txt", "-replay.json", "-manifest.json" }) |suffix| {
             const previous = @embedFile("fixtures/0.10.1/" ++ name ++ suffix);
@@ -242,7 +345,9 @@ test "0.11 compatibility: unchanged workloads differ only in disk revision" {
             defer std.testing.allocator.free(compact);
             const pretty = try std.mem.replaceOwned(u8, std.testing.allocator, compact, "\"disk_version\": 6", "\"disk_version\": 5");
             defer std.testing.allocator.free(pretty);
-            try std.testing.expectEqualStrings(previous, pretty);
+            const network = try withoutClassified011Events(std.testing.allocator, pretty);
+            defer std.testing.allocator.free(network);
+            try std.testing.expectEqualStrings(previous, network);
         }
     }
 }

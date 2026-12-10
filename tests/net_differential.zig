@@ -117,39 +117,6 @@ fn hostOutcome() !Outcome {
     return outcome;
 }
 
-fn simulatedOutcome() !Outcome {
-    var world = try mar.World.init(std.testing.allocator, .{ .seed = 0xD1FF, .tick_ns = 10 });
-    defer world.deinit();
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2, .path_capacity = 8 } });
-    const server_io = (try sim.envForNode(0)).io();
-    const client_io = (try sim.envForNode(1)).io();
-
-    const bind_address = Io.net.IpAddress.parseIp4("127.0.0.1", 0) catch unreachable;
-    var server = try bind_address.listen(server_io, .{});
-    defer server.deinit(server_io);
-
-    var outcome: Outcome = .{};
-    try runExchange(server_io, &server, client_io, server.socket.address, &outcome);
-    return outcome;
-}
-
-test "std.Io.net no-fault stream data and accepted peer port/family scope match the host backend" {
-    const host = try hostOutcome();
-    const simulated = try simulatedOutcome();
-
-    try std.testing.expect(host.accepted_peer_port_is_nonzero);
-    try std.testing.expect(host.accepted_peer_port_differs_from_listener);
-    try std.testing.expect(host.accepted_peer_family_matches_connect);
-    try std.testing.expectEqual(host.accepted_peer_port_is_nonzero, simulated.accepted_peer_port_is_nonzero);
-    try std.testing.expectEqual(host.accepted_peer_port_differs_from_listener, simulated.accepted_peer_port_differs_from_listener);
-    try std.testing.expectEqual(host.accepted_peer_family_matches_connect, simulated.accepted_peer_family_matches_connect);
-    try std.testing.expectEqual(host.server_read_len, simulated.server_read_len);
-    try std.testing.expectEqualStrings(host.server_read[0..host.server_read_len], simulated.server_read[0..simulated.server_read_len]);
-    try std.testing.expectEqual(host.client_read_len, simulated.client_read_len);
-    try std.testing.expectEqualStrings(host.client_read[0..host.client_read_len], simulated.client_read[0..simulated.client_read_len]);
-    try std.testing.expectEqual(host.client_saw_eof, simulated.client_saw_eof);
-}
-
 fn hostWildcardOutcome() !Outcome {
     const io = std.testing.io;
     const wildcard = Io.net.IpAddress.parseIp4("0.0.0.0", 0) catch unreachable;
@@ -163,39 +130,6 @@ fn hostWildcardOutcome() !Outcome {
     var outcome: Outcome = .{};
     try runExchange(io, &server, io, loopback, &outcome);
     return outcome;
-}
-
-fn simulatedWildcardOutcome() !Outcome {
-    var world = try mar.World.init(std.testing.allocator, .{ .seed = 0xD1FE, .tick_ns = 10 });
-    defer world.deinit();
-    const sim = try world.simulate(.{ .network = .{ .semantics = .legacy_v0, .nodes = 2, .path_capacity = 8 } });
-    const server_io = (try sim.envForNode(0)).io();
-    const client_io = (try sim.envForNode(1)).io();
-    const wildcard = Io.net.IpAddress.parseIp4("0.0.0.0", 0) catch unreachable;
-    var server = try wildcard.listen(server_io, .{});
-    defer server.deinit(server_io);
-    const loopback = Io.net.IpAddress.parseIp4(
-        "127.0.0.1",
-        server.socket.address.getPort(),
-    ) catch unreachable;
-
-    var outcome: Outcome = .{};
-    try runExchange(server_io, &server, client_io, loopback, &outcome);
-    return outcome;
-}
-
-test "std.Io.net wildcard stream and accepted peer port/family scope match the host backend" {
-    const host = try hostWildcardOutcome();
-    const simulated = try simulatedWildcardOutcome();
-
-    try std.testing.expectEqual(host.accepted_peer_port_is_nonzero, simulated.accepted_peer_port_is_nonzero);
-    try std.testing.expectEqual(host.accepted_peer_port_differs_from_listener, simulated.accepted_peer_port_differs_from_listener);
-    try std.testing.expectEqual(host.accepted_peer_family_matches_connect, simulated.accepted_peer_family_matches_connect);
-    try std.testing.expectEqual(host.server_read_len, simulated.server_read_len);
-    try std.testing.expectEqualStrings(host.server_read[0..host.server_read_len], simulated.server_read[0..simulated.server_read_len]);
-    try std.testing.expectEqual(host.client_read_len, simulated.client_read_len);
-    try std.testing.expectEqualStrings(host.client_read[0..host.client_read_len], simulated.client_read[0..simulated.client_read_len]);
-    try std.testing.expectEqual(host.client_saw_eof, simulated.client_saw_eof);
 }
 
 // Exercise the same operation dispatch used by Zig 0.17 stream readers/writers.
@@ -215,13 +149,12 @@ fn netWrite(io: std.Io, handle: std.Io.net.Socket.Handle, header: []const u8, da
     } })).net_write;
 }
 
-/// Under `tcp_v1` a host owns its loopback, so the same-host exchange the host
-/// backend runs is the honest comparison, including the client's source
-/// address (which `legacy_v0` does not model).
+/// A host owns its loopback, so the same-host exchange the host backend runs
+/// is the honest comparison, including the client's source address.
 fn simulatedTcpOutcome(wildcard: bool) !Outcome {
     var world = try mar.World.init(std.testing.allocator, .{ .seed = 0xD1FD, .tick_ns = 10 });
     defer world.deinit();
-    const sim = try world.simulate(.{ .network = .{ .semantics = .tcp_v1, .nodes = 2 } });
+    const sim = try world.simulate(.{ .network = .{ .nodes = 2 } });
     const io = (try sim.envForNode(0)).io();
     const bind = Io.net.IpAddress.parseIp4(if (wildcard) "0.0.0.0" else "127.0.0.1", 0) catch unreachable;
     var server = try bind.listen(io, .{});

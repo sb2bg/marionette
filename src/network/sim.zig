@@ -7,7 +7,6 @@ const control_module = @import("control.zig");
 const endpoint_module = @import("endpoint.zig");
 const env_module = @import("../env.zig");
 const faults_module = @import("faults.zig");
-const message_pool_module = @import("../message_pool.zig");
 const tcp_module = @import("tcp.zig");
 const types = @import("types.zig");
 const World = @import("../world.zig").World;
@@ -19,7 +18,6 @@ pub const DegradeOptions = faults_module.DegradeOptions;
 const AnyNetworkControl = control_module.AnyNetworkControl;
 const ControlError = control_module.ControlError;
 const Endpoint = endpoint_module.Endpoint;
-const Message = message_pool_module.Message;
 const NetworkClogOptions = types.NetworkClogOptions;
 const NetworkError = types.NetworkError;
 const NetworkFaultOptions = types.NetworkFaultOptions;
@@ -30,43 +28,14 @@ const NodeId = types.NodeId;
 const SimNetworkOptions = types.SimNetworkOptions;
 const validateRate = types.validateRate;
 
-const stream_pool_options: message_pool_module.Options = .{
-    .buffers = 64,
-    .buffer_size = 64 * 1024,
-};
-
 const AutoSchedule = union(enum) {
     pending,
     beyond_clock,
     at: clock_module.Timestamp,
 };
 
-pub const SimByteSendResult = union(enum) {
-    dropped,
-    queued: struct {
-        id: u64,
-        deliver_at: clock_module.Timestamp,
-    },
-};
-
-pub const SimByteDropReason = enum {
-    destination_down,
-    link_disabled,
-};
-
-pub const SimProbeDropReason = enum {
-    source_down,
-    destination_down,
-    link_disabled,
-};
-
-pub const SimProbeResult = union(enum) {
-    delivered,
-    dropped: SimProbeDropReason,
-};
-
-/// Scheduler-facing notification used when a harness mutation makes queued
-/// stream traffic ready earlier than its previously computed deadline.
+/// Scheduler-facing notification sent when a harness mutation (a clog, an
+/// unclog, a fault change) may make waiting socket readers ready.
 pub const StreamWaitObserver = struct {
     ptr: *anyopaque,
     wake: *const fn (*anyopaque) void,
@@ -74,42 +43,6 @@ pub const StreamWaitObserver = struct {
     fn notify(self: StreamWaitObserver) void {
         self.wake(self.ptr);
     }
-};
-
-/// Borrowed view of the next stream event. The runtime retains ownership of
-/// `message` until the matching event id is committed.
-pub const SimByteReadyEvent = union(enum) {
-    delivered: struct {
-        id: u64,
-        from: NodeId,
-        to: NodeId,
-        message: Message,
-    },
-    dropped: struct {
-        id: u64,
-        from: NodeId,
-        to: NodeId,
-        reason: SimByteDropReason,
-        message: Message,
-    },
-
-    pub fn id(self: SimByteReadyEvent) u64 {
-        return switch (self) {
-            inline else => |event| event.id,
-        };
-    }
-};
-
-pub const SimStreamReadyTrace = union(enum) {
-    none,
-    delivered: struct {
-        target: u64,
-        len: usize,
-    },
-    delivery_error: struct {
-        target: u64,
-        error_name: []const u8,
-    },
 };
 
 const SharedRuntime = struct {
@@ -121,7 +54,6 @@ const SharedRuntime = struct {
     links: []Link,
     down_nodes: []bool,
     typed_runtimes: std.ArrayList(TypedRuntimeEntry) = .empty,
-    byte_runtime: ?*SimByteRuntime = null,
     stream_wait_observer: ?StreamWaitObserver = null,
     auto_partitioned_node: ?NodeId = null,
     auto_partition_changed_at_ns: clock_module.Timestamp = 0,
@@ -130,8 +62,8 @@ const SharedRuntime = struct {
     semantics: types.Semantics,
     address_model: types.AddressModel,
     registry: faults_module.Registry,
-    /// The TCP-lite engine, present under `semantics = .tcp_v1`.
-    tcp: ?*tcp_module.Engine = null,
+    /// The TCP-lite engine.
+    tcp: *tcp_module.Engine,
     /// Fault mirroring the automatic partition under `tcp_v1`.
     auto_partition_fault: ?u64 = null,
 
@@ -180,41 +112,34 @@ const SharedRuntime = struct {
             .semantics = options.semantics,
             .address_model = options.resolvedAddressModel(),
             .registry = .init(world.allocator, options.nodes),
+            .tcp = undefined,
         };
         errdefer runtime.registry.deinit();
-        if (options.semantics == .tcp_v1) {
-            const engine = try world.allocator.create(tcp_module.Engine);
-            errdefer world.allocator.destroy(engine);
-            engine.* = try tcp_module.Engine.init(world.allocator, .{
-                .world = world,
-                .nodes = options.nodes,
-                .down_nodes = runtime.down_nodes,
-                .registry = &runtime.registry,
-                .faults = &runtime.faults,
-                .address_model = runtime.address_model,
-            }, .{
-                .timing = tcp_module.Timing.forProfile(options.timing),
-                .send_buffer_bytes = options.tcp.send_buffer_bytes,
-                .receive_buffer_bytes = options.tcp.receive_buffer_bytes,
-                .mss = options.tcp.mss,
-            });
-            runtime.tcp = engine;
-        }
-        errdefer if (runtime.tcp) |engine| {
-            engine.deinit();
-            world.allocator.destroy(engine);
-        };
+        const engine = try world.allocator.create(tcp_module.Engine);
+        errdefer world.allocator.destroy(engine);
+        engine.* = try tcp_module.Engine.init(world.allocator, .{
+            .world = world,
+            .nodes = options.nodes,
+            .down_nodes = runtime.down_nodes,
+            .registry = &runtime.registry,
+            .faults = &runtime.faults,
+        }, .{
+            .timing = tcp_module.Timing.forProfile(options.timing),
+            .send_buffer_bytes = options.tcp.send_buffer_bytes,
+            .receive_buffer_bytes = options.tcp.receive_buffer_bytes,
+            .mss = options.tcp.mss,
+        });
+        runtime.tcp = engine;
+        errdefer engine.deinit();
         try world.registerTeardown(runtime, deinitSharedRuntime);
-        if (runtime.tcp != null) {
-            try world.record("network.model semantics={s} address_model={s} timing={s} mss={} send_buffer={} receive_buffer={}", .{
-                @tagName(options.semantics),
-                @tagName(runtime.address_model),
-                @tagName(options.timing),
-                options.tcp.mss,
-                options.tcp.send_buffer_bytes,
-                options.tcp.receive_buffer_bytes,
-            });
-        }
+        try world.record("network.model semantics={s} address_model={s} timing={s} mss={} send_buffer={} receive_buffer={}", .{
+            @tagName(options.semantics),
+            @tagName(runtime.address_model),
+            @tagName(options.timing),
+            options.tcp.mss,
+            options.tcp.send_buffer_bytes,
+            options.tcp.receive_buffer_bytes,
+        });
         return runtime;
     }
 
@@ -224,10 +149,8 @@ const SharedRuntime = struct {
     };
 
     fn deinit(self: *SharedRuntime, allocator: std.mem.Allocator) void {
-        if (self.tcp) |engine| {
-            engine.deinit();
-            allocator.destroy(engine);
-        }
+        self.tcp.deinit();
+        allocator.destroy(self.tcp);
         self.registry.deinit();
         self.typed_runtimes.deinit(allocator);
         allocator.free(self.links);
@@ -383,7 +306,6 @@ const SharedRuntime = struct {
         const link = &self.links[index];
         link.manual_enabled = enabled;
         try self.world.record("network.link from={} to={} enabled={}", .{ from, to, enabled });
-        if (self.tcp == null) return;
         if (!enabled and link.link_fault == null) {
             link.link_fault = try self.addPathFault(.link, .{}, index, null);
         } else if (enabled) {
@@ -400,7 +322,6 @@ const SharedRuntime = struct {
     fn validateFaultOptions(self: *const SharedRuntime, options: FaultOptions) !void {
         if (options.duration_ns) |duration| try self.validatePositiveTickDuration(duration);
         try self.validateTickAlignedDuration(options.delay_ns);
-        if (self.semantics == .legacy_v0 and options.mode != .drop) return error.UnsupportedFaultMode;
         if (options.mode != .slow and options.delay_ns != 0) return error.InvalidDuration;
     }
 
@@ -435,12 +356,10 @@ const SharedRuntime = struct {
         const handle = active.handle();
         const path_count = active.pathCount();
         errdefer _ = self.registry.remove(handle.id);
-        if (!(self.semantics == .legacy_v0 and kind == .partition)) {
-            try self.world.record(
-                "network.fault fault={} kind={s} mode={s} paths={} delay_ns={} until_ns={}",
-                .{ handle.id, @tagName(kind), @tagName(mode), path_count, extra.delay_ns, until_ns orelse 0 },
-            );
-        }
+        try self.world.record(
+            "network.fault fault={} kind={s} mode={s} paths={} delay_ns={} until_ns={}",
+            .{ handle.id, @tagName(kind), @tagName(mode), path_count, extra.delay_ns, until_ns orelse 0 },
+        );
         self.registryChanged();
         return handle;
     }
@@ -468,7 +387,7 @@ const SharedRuntime = struct {
     /// the change.
     fn registryChanged(self: *SharedRuntime) void {
         for (self.links, 0..) |*link, index| link.fault_blocked = self.registry.blocks(index);
-        if (self.tcp) |engine| engine.faultsChanged();
+        self.tcp.faultsChanged();
         self.wakeStreamWaiters();
     }
 
@@ -523,7 +442,6 @@ const SharedRuntime = struct {
 
     fn degrade(self: *SharedRuntime, from: NodeId, to: NodeId, options: DegradeOptions) !Fault {
         const index = try self.pathIndex(from, to);
-        if (self.semantics == .legacy_v0) return error.UnsupportedFaultMode;
         try validateRate(options.drop_rate);
         try self.validateTickAlignedDuration(options.delay_ns);
         try self.validateTickAlignedDuration(options.jitter_ns);
@@ -591,7 +509,6 @@ const SharedRuntime = struct {
     }
 
     fn mirrorClog(self: *SharedRuntime, index: usize, kind: faults_module.FaultKind) !void {
-        if (self.tcp == null) return;
         const link = &self.links[index];
         if (link.clog_fault) |previous| {
             link.clog_fault = null;
@@ -669,7 +586,7 @@ const SharedRuntime = struct {
             "network.heal disabled_count={} down_count={} clogged_count={}",
             .{ disabled_count, down_count, clogged_count },
         );
-        if (self.tcp != null) try self.world.record("network.fault_heal_all faults={}", .{healed_faults});
+        try self.world.record("network.fault_heal_all faults={}", .{healed_faults});
         self.registryChanged();
         if (clogged_count > 0) self.wakeStreamWaiters();
     }
@@ -691,7 +608,7 @@ const SharedRuntime = struct {
             }
         }.notHold);
         try self.world.record("network.heal_links disabled_count={}", .{disabled_count});
-        if (self.tcp != null) try self.world.record("network.fault_heal_all faults={} scope=links", .{healed});
+        try self.world.record("network.fault_heal_all faults={} scope=links", .{healed});
         self.registryChanged();
     }
 
@@ -742,7 +659,7 @@ const SharedRuntime = struct {
             try self.world.record("network.unclog from={} to={} active=false", .{ from, to });
         }
         try self.expireRegistryFaults();
-        if (self.tcp) |engine| engine.pump();
+        self.tcp.pump();
     }
 
     fn evolveTickFaults(self: *SharedRuntime) !void {
@@ -785,8 +702,7 @@ const SharedRuntime = struct {
 
     /// Earliest network event the scheduler should advance time for.
     fn nextEssentialEventAt(self: *SharedRuntime) ?clock_module.Timestamp {
-        const engine = self.tcp orelse return null;
-        return engine.nextEssentialEventAt();
+        return self.tcp.nextEssentialEventAt();
     }
 
     fn fireDueAutoClogs(self: *SharedRuntime) !void {
@@ -859,20 +775,18 @@ const SharedRuntime = struct {
             "network.auto_partition node={} isolated_count=1 connected_count={}",
             .{ isolated, self.process_count - 1 },
         );
-        if (self.tcp != null) {
-            var paths = try self.registry.emptyPaths();
-            var paths_owned = true;
-            errdefer if (paths_owned) paths.deinit(self.world.allocator);
-            for (0..self.process_count) |other_index| {
-                if (other_index == isolated) continue;
-                const other: NodeId = @intCast(other_index);
-                paths.set(try self.pathIndex(isolated, other));
-                paths.set(try self.pathIndex(other, isolated));
-            }
-            paths_owned = false;
-            const fault = try self.commitFault(.auto_partition, .drop, paths, null, .{});
-            self.auto_partition_fault = fault.id;
+        var paths = try self.registry.emptyPaths();
+        var paths_owned = true;
+        errdefer if (paths_owned) paths.deinit(self.world.allocator);
+        for (0..self.process_count) |other_index| {
+            if (other_index == isolated) continue;
+            const other: NodeId = @intCast(other_index);
+            paths.set(try self.pathIndex(isolated, other));
+            paths.set(try self.pathIndex(other, isolated));
         }
+        paths_owned = false;
+        const fault = try self.commitFault(.auto_partition, .drop, paths, null, .{});
+        self.auto_partition_fault = fault.id;
     }
 
     fn ensureAutoSchedules(self: *SharedRuntime) !void {
@@ -996,9 +910,7 @@ const SharedRuntime = struct {
         if (self.registry.nextExpiryAfter(self.world.now(), end_ns)) |expiry| {
             next = minOptionalTimestamp(next, expiry);
         }
-        if (self.tcp) |engine| {
-            if (engine.nextEventBeforeOrAt(end_ns)) |event_at| next = minOptionalTimestamp(next, event_at);
-        }
+        if (self.tcp.nextEventBeforeOrAt(end_ns)) |event_at| next = minOptionalTimestamp(next, event_at);
         const auto_partition_at_ns = switch (self.auto_partition_schedule) {
             .at => |value| value,
             .pending, .beyond_clock => return next,
@@ -1160,15 +1072,13 @@ fn sharedControlActiveFaults(ptr: *anyopaque) usize {
 fn sharedControlAddHostName(ptr: *anyopaque, name: []const u8, node: NodeId) ControlError!void {
     const shared = sharedControl(ptr);
     try shared.validateNode(node);
-    const engine = shared.tcp orelse return error.UnsupportedFaultMode;
-    try engine.registerName(name, node);
+    try shared.tcp.registerName(name, node);
     try shared.world.record("network.host_name name={s} node={}", .{ name, node });
 }
 
 fn sharedControlRecordNetstat(ptr: *anyopaque, reason: []const u8) ControlError!void {
     const shared = sharedControl(ptr);
-    const engine = shared.tcp orelse return;
-    try engine.recordNetstat(reason);
+    try shared.tcp.recordNetstat(reason);
 }
 
 fn sharedControlNextEssentialEventAt(ptr: *anyopaque) ?clock_module.Timestamp {
@@ -1256,7 +1166,7 @@ pub fn endpointFromControl(comptime Payload: type, control: AnyNetworkControl, n
 
 pub fn attachTcpNotifierFromControl(control: AnyNetworkControl, notifier: tcp_module.Notifier) void {
     const shared = sharedFromControl(control) orelse return;
-    if (shared.tcp) |engine| engine.notifier = notifier;
+    shared.tcp.notifier = notifier;
 }
 
 pub fn tcpEngineFromControl(control: AnyNetworkControl) ?*tcp_module.Engine {
@@ -1275,120 +1185,6 @@ pub fn attachStreamWaitObserverFromControl(
 ) void {
     const shared = sharedFromControl(control) orelse return;
     shared.stream_wait_observer = observer;
-}
-
-pub const StreamPathState = enum {
-    available,
-    source_down,
-    destination_down,
-    link_disabled,
-};
-
-pub fn streamPathStateFromControl(
-    control: AnyNetworkControl,
-    from: NodeId,
-    to: NodeId,
-) !StreamPathState {
-    const shared = sharedFromControl(control) orelse return error.NetworkUnavailable;
-    try shared.validateNode(from);
-    try shared.validateNode(to);
-    try shared.expireDeterministicFaults();
-    if (shared.down_nodes[@intCast(from)]) return .source_down;
-    if (shared.down_nodes[@intCast(to)]) return .destination_down;
-    if (!shared.links[try shared.pathIndex(from, to)].enabled()) return .link_disabled;
-    return .available;
-}
-
-pub fn sendStreamBytesFromControl(
-    control: AnyNetworkControl,
-    from: NodeId,
-    to: NodeId,
-    target: u64,
-    bytes: []const u8,
-    minimum_delivery_at: clock_module.Timestamp,
-) !SimByteSendResult {
-    const shared = sharedFromControl(control) orelse return error.NetworkUnavailable;
-    const runtime = try SimByteRuntime.getOrInit(shared);
-    return try runtime.sendBytesAtOrAfter(from, to, bytes, minimum_delivery_at, target);
-}
-
-pub fn sendStreamProbeFromControl(
-    control: AnyNetworkControl,
-    from: NodeId,
-    to: NodeId,
-) !SimByteSendResult {
-    const shared = sharedFromControl(control) orelse return error.NetworkUnavailable;
-    const runtime = try SimByteRuntime.getOrInit(shared);
-    return try runtime.sendBytesAtOrAfter(from, to, &.{}, 0, null);
-}
-
-pub fn commitReadyStreamProbeFromControl(
-    control: AnyNetworkControl,
-    node: NodeId,
-    expected_id: u64,
-) !SimProbeResult {
-    const shared = sharedFromControl(control) orelse return error.NetworkUnavailable;
-    const runtime = try SimByteRuntime.getOrInit(shared);
-    return try runtime.commitReadyProbe(node, expected_id);
-}
-
-pub fn streamProbeReadyAtFromControl(
-    control: AnyNetworkControl,
-    id: u64,
-) !clock_module.Timestamp {
-    const shared = sharedFromControl(control) orelse return error.NetworkUnavailable;
-    const runtime = try SimByteRuntime.getOrInit(shared);
-    return try runtime.probeReadyAt(id);
-}
-
-pub fn discardStreamPacketFromControl(control: AnyNetworkControl, id: u64) bool {
-    const shared = sharedFromControl(control) orelse return false;
-    const runtime = shared.byte_runtime orelse return false;
-    return runtime.discardPacket(id);
-}
-
-pub fn discardStreamFramesFromControl(control: AnyNetworkControl, node: NodeId, target: u64) usize {
-    const shared = sharedFromControl(control) orelse return 0;
-    const runtime = shared.byte_runtime orelse return 0;
-    return runtime.discardStreamFrames(node, target);
-}
-
-pub fn peekReadyStreamEventFromControl(control: AnyNetworkControl, node: NodeId) !?SimByteReadyEvent {
-    const shared = sharedFromControl(control) orelse return error.NetworkUnavailable;
-    const runtime = try SimByteRuntime.getOrInit(shared);
-    return try runtime.peekReadyEvent(node);
-}
-
-pub fn commitReadyStreamEventFromControl(
-    control: AnyNetworkControl,
-    node: NodeId,
-    expected_id: u64,
-    io_trace: SimStreamReadyTrace,
-) !Message {
-    const shared = sharedFromControl(control) orelse return error.NetworkUnavailable;
-    const runtime = try SimByteRuntime.getOrInit(shared);
-    return runtime.commitReadyEvent(node, expected_id, io_trace);
-}
-
-pub fn streamLiveBuffersFromControl(control: AnyNetworkControl) !usize {
-    const shared = sharedFromControl(control) orelse return error.NetworkUnavailable;
-    const runtime = try SimByteRuntime.getOrInit(shared);
-    return runtime.pool.liveBuffers();
-}
-
-/// Stream packets queued on every path, including empty connect probes.
-pub fn streamQueuedPacketsFromControl(control: AnyNetworkControl) !usize {
-    const shared = sharedFromControl(control) orelse return error.NetworkUnavailable;
-    const runtime = try SimByteRuntime.getOrInit(shared);
-    var count: usize = 0;
-    for (runtime.queues) |queue| count += queue.items.len;
-    return count;
-}
-
-pub fn nextStreamDeliveryAtForControl(control: AnyNetworkControl, node: NodeId) !?clock_module.Timestamp {
-    const shared = sharedFromControl(control) orelse return error.NetworkUnavailable;
-    const runtime = try SimByteRuntime.getOrInit(shared);
-    return try runtime.nextDeliveryAtFor(node);
 }
 
 fn sampleLatency(shared: *SharedRuntime) !clock_module.Duration {
@@ -1491,25 +1287,23 @@ fn TypedRuntime(comptime Payload: type) type {
 
             var latency_ns = try self.latency();
             const path = try shared.pathIndex(from, to);
-            if (shared.tcp != null) {
-                for (shared.registry.faults.items) |*fault| {
-                    if (fault.mode != .slow or !fault.covers(path)) continue;
-                    latency_ns = std.math.add(clock_module.Duration, latency_ns, fault.delay_ns) catch return error.InvalidDuration;
-                    if (fault.jitter_ns > 0) {
-                        const tick = shared.world.clock().tick_ns;
-                        const max_ticks = fault.jitter_ns / tick;
-                        const ticks = if (max_ticks == std.math.maxInt(u64))
-                            try shared.world.chooseU64("network.typed_degrade_latency")
-                        else
-                            try shared.world.chooseIntLessThan("network.typed_degrade_latency", u64, max_ticks + 1);
-                        latency_ns = std.math.add(clock_module.Duration, latency_ns, ticks * tick) catch return error.InvalidDuration;
-                    }
-                    if (fault.drop_rate.numerator > 0) {
-                        const roll = try shared.world.chooseIntLessThan("network.typed_degrade_drop", u32, fault.drop_rate.denominator);
-                        if (fault.drop_rate.fires(roll)) {
-                            try shared.world.record("network.drop id={} from={} to={} reason=fault fault={} mode=slow roll={}", .{ packet_id, from, to, fault.id, roll });
-                            return;
-                        }
+            for (shared.registry.faults.items) |*fault| {
+                if (fault.mode != .slow or !fault.covers(path)) continue;
+                latency_ns = std.math.add(clock_module.Duration, latency_ns, fault.delay_ns) catch return error.InvalidDuration;
+                if (fault.jitter_ns > 0) {
+                    const tick = shared.world.clock().tick_ns;
+                    const max_ticks = fault.jitter_ns / tick;
+                    const ticks = if (max_ticks == std.math.maxInt(u64))
+                        try shared.world.chooseU64("network.typed_degrade_latency")
+                    else
+                        try shared.world.chooseIntLessThan("network.typed_degrade_latency", u64, max_ticks + 1);
+                    latency_ns = std.math.add(clock_module.Duration, latency_ns, ticks * tick) catch return error.InvalidDuration;
+                }
+                if (fault.drop_rate.numerator > 0) {
+                    const roll = try shared.world.chooseIntLessThan("network.typed_degrade_drop", u32, fault.drop_rate.denominator);
+                    if (fault.drop_rate.fires(roll)) {
+                        try shared.world.record("network.drop id={} from={} to={} reason=fault fault={} mode=slow roll={}", .{ packet_id, from, to, fault.id, roll });
+                        return;
                     }
                 }
             }
@@ -1519,7 +1313,7 @@ fn TypedRuntime(comptime Payload: type) type {
 
             const queue = &self.queues[path];
             var deliver_at = shared.world.now() + latency_ns;
-            if (shared.tcp != null and queue.items.len > 0) {
+            if (queue.items.len > 0) {
                 deliver_at = @max(deliver_at, queue.items[queue.items.len - 1].deliver_at);
             }
             const packet: Packet = .{
@@ -1580,9 +1374,7 @@ fn TypedRuntime(comptime Payload: type) type {
 
         fn packetReadyAt(self: *const Self, path: usize, packet: Packet) ?clock_module.Timestamp {
             var at = @max(packet.deliver_at, self.shared.links[path].clogged_until);
-            // Dropping faults outrank holds. Legacy keeps its earlier clog
-            // ordering so recorded characterization traces remain unchanged.
-            if (self.shared.tcp == null) return at;
+            // Dropping faults outrank holds.
             if (self.shared.registry.blocks(path)) return packet.deliver_at;
             switch (self.shared.registry.holdUntil(path)) {
                 .none => {},
@@ -1685,386 +1477,3 @@ fn TypedRuntime(comptime Payload: type) type {
         };
     };
 }
-
-const SimByteRuntime = struct {
-    const Self = @This();
-    const Packet = struct {
-        id: u64,
-        from: NodeId,
-        to: NodeId,
-        deliver_at: clock_module.Timestamp,
-        stream_target: ?u64,
-        payload: Message,
-    };
-
-    shared: *SharedRuntime,
-    pool: message_pool_module.Pool,
-    queues: []std.ArrayList(Packet),
-    next_packet_id: u64 = 0,
-
-    fn getOrInit(shared: *SharedRuntime) !*Self {
-        if (shared.byte_runtime) |existing| return existing;
-
-        const allocator = shared.world.allocator;
-        const runtime = try allocator.create(Self);
-        var runtime_initialized = false;
-        errdefer if (!runtime_initialized) allocator.destroy(runtime);
-
-        const path_count = shared.process_count * shared.process_count;
-        const queues = try allocator.alloc(std.ArrayList(Packet), path_count);
-        var queues_moved = false;
-        errdefer if (!queues_moved) allocator.free(queues);
-        @memset(queues, .empty);
-
-        var pool = try message_pool_module.Pool.init(allocator, stream_pool_options);
-        var pool_moved = false;
-        errdefer if (!pool_moved) pool.deinit();
-
-        runtime.* = .{
-            .shared = shared,
-            .pool = pool,
-            .queues = queues,
-        };
-        queues_moved = true;
-        pool_moved = true;
-        runtime_initialized = true;
-        errdefer runtime.free(allocator);
-
-        shared.byte_runtime = runtime;
-        errdefer shared.byte_runtime = null;
-
-        try shared.world.registerTeardown(runtime, deinit);
-        return runtime;
-    }
-
-    fn acquire(self: *Self, len: usize) !Message {
-        return try self.pool.acquire(len);
-    }
-
-    fn sendBytesAtOrAfter(
-        self: *Self,
-        from: NodeId,
-        to: NodeId,
-        bytes: []const u8,
-        minimum_delivery_at: clock_module.Timestamp,
-        stream_target: ?u64,
-    ) !SimByteSendResult {
-        const message = try self.acquire(bytes.len);
-        var sent = false;
-        defer if (!sent) message.release();
-
-        @memcpy(message.bytes(), bytes);
-        const result = try self.sendMessageAtOrAfter(from, to, message, minimum_delivery_at, stream_target);
-        sent = true;
-        return result;
-    }
-
-    fn sendMessageAtOrAfter(
-        self: *Self,
-        from: NodeId,
-        to: NodeId,
-        message: Message,
-        minimum_delivery_at: clock_module.Timestamp,
-        stream_target: ?u64,
-    ) !SimByteSendResult {
-        const shared = self.shared;
-        try shared.validateNode(from);
-        try shared.validateNode(to);
-        try validateRate(shared.faults.drop_rate);
-        try shared.validateFaultLatency(shared.faults);
-
-        const packet_id = self.next_packet_id;
-        self.next_packet_id += 1;
-
-        if (shared.down_nodes[@intCast(from)]) {
-            try shared.world.record("network.drop id={} from={} to={} reason=source_down", .{ packet_id, from, to });
-            message.release();
-            return .dropped;
-        }
-
-        const drop_roll: u32 = if (shared.faults.drop_rate.numerator == 0) 0 else try shared.world.chooseIntLessThan(
-            "network.stream_drop",
-            u32,
-            shared.faults.drop_rate.denominator,
-        );
-        if (shared.faults.drop_rate.fires(drop_roll)) {
-            try shared.world.record(
-                "network.drop id={} from={} to={} drop_rate={}/{} roll={} reason=send_drop",
-                .{ packet_id, from, to, shared.faults.drop_rate.numerator, shared.faults.drop_rate.denominator, drop_roll },
-            );
-            message.release();
-            return .dropped;
-        }
-
-        const latency_ns = try self.latency();
-        if (std.math.maxInt(clock_module.Timestamp) - shared.world.now() < latency_ns) {
-            return error.ClockOverflow;
-        }
-
-        const deliver_at = @max(shared.world.now() + latency_ns, minimum_delivery_at);
-        const packet: Packet = .{
-            .id = packet_id,
-            .from = from,
-            .to = to,
-            .deliver_at = deliver_at,
-            .stream_target = stream_target,
-            .payload = message,
-        };
-
-        const queue = &self.queues[try shared.pathIndex(from, to)];
-        if (queue.items.len >= shared.path_capacity) return error.EventQueueFull;
-        try queue.ensureUnusedCapacity(shared.world.allocator, 1);
-
-        try shared.world.record(
-            "network.send id={} from={} to={} deliver_at={} latency_ns={}",
-            .{ packet.id, packet.from, packet.to, packet.deliver_at, latency_ns },
-        );
-
-        queue.appendAssumeCapacity(packet);
-        var index = queue.items.len - 1;
-        while (index > 0 and packetLessThan(queue.items[index], queue.items[index - 1])) : (index -= 1) {
-            std.mem.swap(Packet, &queue.items[index], &queue.items[index - 1]);
-        }
-        return .{ .queued = .{
-            .id = packet_id,
-            .deliver_at = deliver_at,
-        } };
-    }
-
-    fn discardPacket(self: *Self, id: u64) bool {
-        for (self.queues) |*queue| {
-            for (queue.items, 0..) |packet, index| {
-                if (packet.id != id) continue;
-                const removed = queue.orderedRemove(index);
-                removed.payload.release();
-                return true;
-            }
-        }
-        return false;
-    }
-
-    fn probeReadyAt(self: *Self, id: u64) !clock_module.Timestamp {
-        try self.shared.expireDeterministicFaults();
-        for (self.queues, 0..) |queue, link_index| {
-            for (queue.items) |packet| {
-                if (packet.id != id) continue;
-                if (packet.stream_target != null) return error.PacketNotProbe;
-                return @max(packet.deliver_at, self.shared.links[link_index].clogged_until);
-            }
-        }
-        return error.PacketNotFound;
-    }
-
-    fn commitReadyProbe(self: *Self, node: NodeId, expected_id: u64) !SimProbeResult {
-        try self.shared.validateNode(node);
-        try self.shared.expireDeterministicFaults();
-        for (self.queues, 0..) |*queue, link_index| {
-            var packet_index: ?usize = null;
-            for (queue.items, 0..) |packet, index| {
-                if (packet.id == expected_id and packet.to == node) {
-                    packet_index = index;
-                    break;
-                }
-            }
-            const index = packet_index orelse continue;
-            const packet = queue.items[index];
-            if (packet.stream_target != null) return error.PacketNotProbe;
-
-            // Connect probes form their own ordered publication domain within
-            // a directed path. Reader-owned stream frames must not block them,
-            // but a later (deliver_at, id) probe cannot publish before an
-            // earlier probe merely because its task ran first.
-            for (queue.items[0..index]) |earlier| {
-                if (earlier.stream_target == null) return error.ProbeOrderBlocked;
-            }
-
-            const link = self.shared.links[link_index];
-            if (@max(packet.deliver_at, link.clogged_until) > self.shared.world.now())
-                return error.ProbeNotReady;
-
-            const result: SimProbeResult = if (self.shared.down_nodes[@intCast(packet.from)])
-                .{ .dropped = .source_down }
-            else if (self.shared.down_nodes[@intCast(packet.to)])
-                .{ .dropped = .destination_down }
-            else if (!link.enabled())
-                .{ .dropped = .link_disabled }
-            else
-                .delivered;
-
-            switch (result) {
-                .delivered => try self.shared.world.record(
-                    "network.deliver id={} from={} to={} now_ns={}",
-                    .{ packet.id, packet.from, packet.to, self.shared.world.now() },
-                ),
-                .dropped => |reason| try self.shared.world.record(
-                    "network.drop id={} from={} to={} reason={s}",
-                    .{ packet.id, packet.from, packet.to, @tagName(reason) },
-                ),
-            }
-            const removed = queue.orderedRemove(index);
-            removed.payload.release();
-            return result;
-        }
-        return error.ProbeNotReady;
-    }
-
-    fn discardStreamFrames(self: *Self, node: NodeId, target: u64) usize {
-        var discarded: usize = 0;
-        for (self.queues) |*queue| {
-            var index: usize = 0;
-            while (index < queue.items.len) {
-                const packet = queue.items[index];
-                if (packet.to != node or packet.stream_target != target) {
-                    index += 1;
-                    continue;
-                }
-                const removed = queue.orderedRemove(index);
-                removed.payload.release();
-                discarded += 1;
-            }
-        }
-        return discarded;
-    }
-
-    fn peekReadyEvent(self: *Self, node: NodeId) !?SimByteReadyEvent {
-        try self.shared.validateNode(node);
-        try self.shared.expireDeterministicFaults();
-        return try self.readyEventFor(node);
-    }
-
-    fn readyEventFor(self: *Self, node: NodeId) !?SimByteReadyEvent {
-        const link_index = self.nextReadyLinkIndexFor(node) orelse return null;
-        const packet = self.queues[link_index].items[0];
-
-        if (self.shared.down_nodes[@intCast(packet.to)]) {
-            return .{ .dropped = .{
-                .id = packet.id,
-                .from = packet.from,
-                .to = packet.to,
-                .reason = .destination_down,
-                .message = packet.payload,
-            } };
-        }
-
-        const link = self.shared.links[try self.shared.pathIndex(packet.from, packet.to)];
-        if (!link.enabled()) {
-            return .{ .dropped = .{
-                .id = packet.id,
-                .from = packet.from,
-                .to = packet.to,
-                .reason = .link_disabled,
-                .message = packet.payload,
-            } };
-        }
-
-        return .{ .delivered = .{
-            .id = packet.id,
-            .from = packet.from,
-            .to = packet.to,
-            .message = packet.payload,
-        } };
-    }
-
-    fn commitReadyEvent(
-        self: *Self,
-        node: NodeId,
-        expected_id: u64,
-        io_trace: SimStreamReadyTrace,
-    ) !Message {
-        try self.shared.validateNode(node);
-        const event = (try self.readyEventFor(node)).?;
-        std.debug.assert(event.id() == expected_id);
-
-        switch (event) {
-            .delivered => |ready| switch (io_trace) {
-                .none => try self.shared.world.record(
-                    "network.deliver id={} from={} to={} now_ns={}",
-                    .{ ready.id, ready.from, ready.to, self.shared.world.now() },
-                ),
-                .delivered => |io| try self.shared.world.recordPair(
-                    "network.deliver id={} from={} to={} now_ns={}",
-                    .{ ready.id, ready.from, ready.to, self.shared.world.now() },
-                    "io.net.deliver from={} to={} handle={} len={}",
-                    .{ ready.from, ready.to, io.target, io.len },
-                ),
-                .delivery_error => unreachable,
-            },
-            .dropped => |ready| switch (io_trace) {
-                .none => try self.shared.world.record(
-                    "network.drop id={} from={} to={} reason={s}",
-                    .{ ready.id, ready.from, ready.to, @tagName(ready.reason) },
-                ),
-                .delivery_error => |io| try self.shared.world.recordPair(
-                    "network.drop id={} from={} to={} reason={s}",
-                    .{ ready.id, ready.from, ready.to, @tagName(ready.reason) },
-                    "io.net.delivery_error from={} to={} handle={} reason={s} error={s}",
-                    .{ ready.from, ready.to, io.target, @tagName(ready.reason), io.error_name },
-                ),
-                .delivered => unreachable,
-            },
-        }
-
-        const link_index = self.nextReadyLinkIndexFor(node).?;
-        const packet = self.queues[link_index].orderedRemove(0);
-        std.debug.assert(packet.id == expected_id);
-        return packet.payload;
-    }
-
-    fn nextDeliveryAtFor(self: *const Self, node: NodeId) !?clock_module.Timestamp {
-        try self.shared.validateNode(node);
-
-        var best: ?clock_module.Timestamp = null;
-        for (self.queues, 0..) |queue, index| {
-            const packet = if (queue.items.len == 0) continue else queue.items[0];
-            if (packet.to != node) continue;
-            if (packet.stream_target == null) continue;
-            const ready_at = @max(packet.deliver_at, self.shared.links[index].clogged_until);
-            if (best == null or ready_at < best.?) best = ready_at;
-        }
-        return best;
-    }
-
-    fn nextReadyLinkIndexFor(self: *const Self, node: NodeId) ?usize {
-        var best_index: ?usize = null;
-        var best_packet: Packet = undefined;
-        for (self.queues, 0..) |queue, index| {
-            if (queue.items.len == 0) continue;
-            const packet = queue.items[0];
-            if (packet.to != node) continue;
-            // Connect owns payload-free probes transactionally. Readers must
-            // never mistake one for a malformed stream frame and consume it.
-            if (packet.stream_target == null) continue;
-            if (packet.deliver_at > self.shared.world.now()) continue;
-            if (self.shared.links[index].clogged_until > self.shared.world.now()) continue;
-            if (best_index == null or packetLessThan(packet, best_packet)) {
-                best_index = index;
-                best_packet = packet;
-            }
-        }
-        return best_index;
-    }
-
-    fn latency(self: *Self) !clock_module.Duration {
-        return try sampleLatency(self.shared);
-    }
-
-    fn packetLessThan(a: Packet, b: Packet) bool {
-        return a.deliver_at < b.deliver_at or
-            (a.deliver_at == b.deliver_at and a.id < b.id);
-    }
-
-    fn deinit(ptr: *anyopaque, allocator: std.mem.Allocator) void {
-        const runtime: *Self = @ptrCast(@alignCast(ptr));
-        runtime.free(allocator);
-    }
-
-    fn free(self: *Self, allocator: std.mem.Allocator) void {
-        for (self.queues) |*queue| {
-            for (queue.items) |packet| packet.payload.release();
-            queue.deinit(allocator);
-        }
-        allocator.free(self.queues);
-        self.pool.deinit();
-        allocator.destroy(self);
-    }
-};
