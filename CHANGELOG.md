@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.11.0 - Unreleased
+## v0.11.0 - 2026-12-10
 
 Independent host storage: each host owns a storage namespace and a crash
 domain, shared only on request. Experimental Unix-domain stream sockets,
