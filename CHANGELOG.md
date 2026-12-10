@@ -31,6 +31,10 @@ domain, shared only on request.
   longer closes an unrelated open file on another host whose file happened to
   share its slot in its own domain, and `SimProfile.apply` sets the profile's
   disk faults on every storage domain instead of only host 0's.
+- **Simulated child processes.** `std.process.spawn`, `Child.wait`, and
+  `Child.kill` run Zig functions registered with `Sim.installPrograms` as
+  child processes, with simulated pipes for stdio. `Sim.signal` signals a
+  child or a process group. See [Child Processes](docs/api.md#child-processes).
 
 - **Breaking: per-host storage by default.** With a network, every host gets
   its own simulated disk (`SimNetworkOptions.storage = .per_host`), so hosts

@@ -11,6 +11,8 @@ const file_module = @import("file.zig");
 const futex_module = @import("futex.zig");
 const net_module = @import("net.zig");
 const net_tcp_module = @import("net_tcp.zig");
+const pipe_module = @import("pipe.zig");
+const child_module = @import("child.zig");
 const network_module = @import("../network/root.zig");
 const World = @import("../world.zig").World;
 const traceField = @import("../world.zig").traceField;
@@ -624,6 +626,11 @@ pub const Backend = struct {
     /// watch, so a readiness wake on any of them reaches the batch.
     batch_waiters: std.ArrayList(BatchWaiter) = .empty,
     next_batch_key: usize = 1,
+    /// Bytes that child processes wrote to inherited stdout and stderr.
+    inherited_output: std.ArrayList(u8) = .empty,
+    children: std.ArrayList(*child_module.Child) = .empty,
+    next_pid: i32 = 100,
+    programs: []const child_module.Program = &.{},
 
     pub const BatchWaiter = struct {
         handle: u64,
@@ -638,6 +645,7 @@ pub const Backend = struct {
             listener: *ListenerState,
             connection: *ConnectionState,
             file: *FileState,
+            pipe: *pipe_module.End,
         };
     };
 
@@ -872,6 +880,9 @@ pub const Backend = struct {
         // teardown only releases this process-local ownership ledger.
         self.connect_probes.deinit(self.allocator);
         self.batch_waiters.deinit(self.allocator);
+        child_ops.discardChildren(self);
+        self.children.deinit(self.allocator);
+        self.inherited_output.deinit(self.allocator);
         self.* = undefined;
     }
 
@@ -1114,7 +1125,7 @@ pub const Backend = struct {
                     self.wakeConnection(entry.handle, std.math.maxInt(usize));
                 }
             },
-            .listener, .file => {},
+            .listener, .file, .pipe => {},
         };
     }
 
@@ -1184,6 +1195,7 @@ pub const Backend = struct {
                 self.releaseFileLock(file_state);
                 file_state.deinit(self.allocator);
             },
+            .pipe => |end| pipe_ops.destroyEnd(self.allocator, end),
         }
     }
 
@@ -1260,22 +1272,52 @@ pub const Backend = struct {
                             self.retireHandleAt(index);
                         }
                     },
-                    .listener, .file => {},
+                    .listener, .file, .pipe => {},
                 }
                 break;
             }
         }
     }
 
+    /// Removes the file or pipe end with `handle` from the handle table.
     pub fn retireFileHandle(self: *Backend, handle: Io.File.Handle) void {
         const socket_handle: SocketHandle = @intCast(handle);
         for (self.handles.items, 0..) |entry, index| switch (entry.state) {
-            .file => if (entry.handle == socket_handle) {
+            .file, .pipe => if (entry.handle == socket_handle) {
                 self.retireHandleAt(index);
                 return;
             },
             .listener, .connection => {},
         };
+    }
+
+    pub fn pipeEnd(self: *Backend, handle: Io.File.Handle) ?*pipe_module.End {
+        return switch ((self.findEntry(@intCast(handle)) orelse return null).state) {
+            .listener, .connection, .file => null,
+            .pipe => |end| end,
+        };
+    }
+
+    /// Sends `signal` to the children that `target` selects. Returns how
+    /// many it selected.
+    pub fn signalChildren(self: *Backend, target: child_module.SignalTarget, signal: child_module.Signal) usize {
+        return child_ops.signal(self, target, signal);
+    }
+
+    pub fn futureTaskId(_: *Backend, any_future: *Io.AnyFuture) u64 {
+        const future: *AsyncFuture = @ptrCast(@alignCast(any_future));
+        return future.task_id;
+    }
+
+    /// Requests cancellation of the future's task without waiting for it.
+    pub fn requestFutureCancel(_: *Backend, any_future: *Io.AnyFuture) void {
+        requestCancel(@ptrCast(@alignCast(any_future)));
+    }
+
+    /// Waits until the future's task has finished, without collecting its
+    /// result. Unlike `await`, a canceled wait leaves the task running.
+    pub fn waitFutureDone(_: *Backend, any_future: *Io.AnyFuture, cancelable: bool) Io.Cancelable!void {
+        try waitDone(@ptrCast(@alignCast(any_future)), if (cancelable) .cancelable else .uncancelable);
     }
 
     pub fn retireNetHandle(self: *Backend, handle: SocketHandle) void {
@@ -1298,7 +1340,7 @@ pub const Backend = struct {
                     self.closeConnectionState(handle, connection_state, false);
                     if (connection_state.waiters != 0) return;
                 },
-                .file => {},
+                .file, .pipe => {},
             }
             self.retireHandleAt(index);
             return;
@@ -1315,7 +1357,7 @@ pub const Backend = struct {
                 .connection => |connection_state| {
                     if (!connection_state.closed or connection_state.waiters != 0) return;
                 },
-                .file => return,
+                .file, .pipe => return,
             }
             self.retireHandleAt(index);
             return;
@@ -1338,7 +1380,7 @@ pub const Backend = struct {
                         continue;
                     }
                 },
-                .file => {},
+                .file, .pipe => {},
             }
             index += 1;
         }
@@ -1404,8 +1446,7 @@ pub const Backend = struct {
                 if (!listener_state.closed and
                     listenerMatchesConnect(&listener_state.address, address)) return entry;
             },
-            .connection => {},
-            .file => {},
+            .connection, .file, .pipe => {},
         };
         return null;
     }
@@ -1431,7 +1472,7 @@ pub const Backend = struct {
                     .state = listener_state,
                 };
             },
-            .connection, .file => {},
+            .connection, .file, .pipe => {},
         };
         return null;
     }
@@ -1478,20 +1519,20 @@ pub const Backend = struct {
     pub fn listener(self: *Backend, handle: SocketHandle) ?*ListenerState {
         return switch ((self.findEntry(handle) orelse return null).state) {
             .listener => |state| state,
-            .connection, .file => null,
+            .connection, .file, .pipe => null,
         };
     }
 
     pub fn connection(self: *Backend, handle: SocketHandle) ?*ConnectionState {
         return switch ((self.findEntry(handle) orelse return null).state) {
-            .listener, .file => null,
+            .listener, .file, .pipe => null,
             .connection => |state| state,
         };
     }
 
     pub fn file(self: *Backend, handle: Io.File.Handle) ?*FileState {
         return switch ((self.findEntry(@intCast(handle)) orelse return null).state) {
-            .listener, .connection => null,
+            .listener, .connection, .pipe => null,
             .file => |state| state,
         };
     }
@@ -1743,7 +1784,7 @@ pub const Backend = struct {
             const entry = &self.handles.items[index];
             const handle = entry.handle;
             switch (entry.state) {
-                .file => {
+                .file, .pipe => {
                     self.retireHandleAt(index);
                     continue;
                 },
@@ -1774,6 +1815,7 @@ pub const Backend = struct {
 
         for (self.async_futures.items) |future| future.cancelForKill();
         for (self.group_closures.items) |closure| closure.cancelForKill();
+        child_ops.discardChildren(self);
         self.releaseCompletedGroupStatesForKill();
         for (self.directory_handles.items) |*handle| handle.deinit(self.allocator);
         self.directory_handles.clearRetainingCapacity();
@@ -1827,7 +1869,7 @@ pub const Backend = struct {
                         .directory => {},
                     }
                 },
-                .listener, .connection => {},
+                .listener, .connection, .pipe => {},
             }
             index += 1;
         }
@@ -2345,6 +2387,10 @@ pub const ProcessRuntime = struct {
                         .directory => |directory| directory.path,
                     },
                     .listener => |listener| if (listener.closed) continue else "-",
+                    .pipe => |end| if (end.closed or child_ops.isUnreaped(backend, end.pipe.owner.pid))
+                        continue
+                    else
+                        end.pipe.owner.program,
                     .connection => |connection| blk: {
                         if (connection.closed) continue;
                         // A connection waiting for accept belongs to its listener.
@@ -2362,6 +2408,15 @@ pub const ProcessRuntime = struct {
                 if (path.len == 0) continue;
                 leaked = true;
                 try recordLeak(self.world, backend, node, @tagName(entry.state), entry.handle, path);
+            }
+            for (backend.children.items) |child| {
+                leaked = true;
+                try self.world.recordFields("resource.leak", &.{
+                    traceField("node", .{ .uint = node }),
+                    traceField("kind", .{ .text = "child" }),
+                    traceField("handle", .{ .uint = @intCast(child.pid) }),
+                    traceField("path", .{ .text = child.program.name }),
+                });
             }
             for (backend.directory_handles.items) |dir| {
                 leaked = true;
@@ -2479,6 +2534,8 @@ pub const ProcessRuntime = struct {
 };
 
 const file_ops = file_module.Ops(Backend);
+const pipe_ops = pipe_module.Ops(Backend);
+const child_ops = child_module.Ops(Backend);
 const futex_ops = futex_module.Ops(Backend);
 const net_ops = net_module.Ops(Backend);
 
@@ -2638,9 +2695,9 @@ const sim_vtable: Io.VTable = .{
     .processSetCurrentDir = Io.failingProcessSetCurrentDir,
     .processSetCurrentPath = Io.failingProcessSetCurrentPath,
     .processReplace = Io.failingProcessReplace,
-    .processSpawn = Io.failingProcessSpawn,
-    .childWait = Io.unreachableChildWait,
-    .childKill = Io.unreachableChildKill,
+    .processSpawn = if (child_module.supported) child_ops.spawn else Io.failingProcessSpawn,
+    .childWait = if (child_module.supported) child_ops.wait else Io.unreachableChildWait,
+    .childKill = if (child_module.supported) child_ops.kill else Io.unreachableChildKill,
 
     .progressParentFile = Io.failingProgressParentFile,
     .inheritParentDir = Io.failingInheritParentDir,
@@ -3167,36 +3224,58 @@ fn simAwait(
 
 fn awaitFuture(any_future: *Io.AnyFuture, result: []u8, cancelable: bool) void {
     const future: *AsyncFuture = @ptrCast(@alignCast(any_future));
-    // `await` is only called when `async` returned non-null, so a runtime
-    // was attached at spawn time.
-    const runtime = future.backend.task_runtime orelse unreachable;
-
-    if (!future.done) {
-        if (runtime.inTask()) {
-            var forwarded = false;
-            while (!future.done) {
-                if (!cancelable or forwarded) {
-                    runtime.block(future.completionKey());
-                    continue;
-                }
-                runtime.blockCancelable(future.completionKey()) catch |err| switch (err) {
-                    error.Canceled => {
-                        forwarded = true;
-                        runtime.requestCancel(future.task_id);
-                    },
-                    error.SchedulerFailed => runtime.abortFailed(),
-                };
-            }
-            // Await transfers cancellation responsibility to the child only
-            // when it acknowledges the request, matching std.Io.Threaded.
-            if (forwarded and !future.cancel_acknowledged) runtime.recancel();
-        } else {
-            runtime.runUntilDone(&future.done) catch runtime.abortFailed();
-        }
-    }
-
+    waitDone(future, if (cancelable) .forward else .uncancelable) catch unreachable;
     @memcpy(result, future.result.bytes[0..result.len]);
     releaseFuture(future);
+}
+
+const WaitMode = enum {
+    uncancelable,
+    /// Returns `error.Canceled` and leaves the task running.
+    cancelable,
+    /// Forwards the cancellation to the task and keeps waiting, as `await`
+    /// does.
+    forward,
+};
+
+fn waitDone(future: *AsyncFuture, mode: WaitMode) Io.Cancelable!void {
+    if (future.done) return;
+    // A future exists only when `async` or `concurrent` found a runtime.
+    const runtime = future.backend.task_runtime orelse unreachable;
+    if (!runtime.inTask()) {
+        runtime.runUntilDone(&future.done) catch runtime.abortFailed();
+        return;
+    }
+    var forwarded = false;
+    while (!future.done) {
+        if (mode == .uncancelable or forwarded) {
+            runtime.block(future.completionKey());
+            continue;
+        }
+        runtime.blockCancelable(future.completionKey()) catch |err| switch (err) {
+            error.Canceled => switch (mode) {
+                .cancelable => return error.Canceled,
+                .forward => {
+                    forwarded = true;
+                    runtime.requestCancel(future.task_id);
+                },
+                .uncancelable => unreachable,
+            },
+            error.SchedulerFailed => runtime.abortFailed(),
+        };
+    }
+    // Await transfers cancellation responsibility to the child only
+    // when it acknowledges the request, matching std.Io.Threaded.
+    if (forwarded and !future.cancel_acknowledged) runtime.recancel();
+}
+
+fn requestCancel(future: *AsyncFuture) void {
+    if (future.done) return;
+    // The task receives `error.Canceled` at its next cancellation point;
+    // cooperative tasks cannot be preempted mid-run, so a task that never
+    // reaches one runs to completion.
+    const runtime = future.backend.task_runtime orelse unreachable;
+    runtime.requestCancel(future.task_id);
 }
 
 fn simCancel(
@@ -3205,14 +3284,7 @@ fn simCancel(
     result: []u8,
     result_alignment: std.mem.Alignment,
 ) void {
-    const future: *AsyncFuture = @ptrCast(@alignCast(any_future));
-    if (!future.done) {
-        // The awaited task receives `error.Canceled` at its next cancellation
-        // point; cooperative tasks cannot be preempted mid-run, so a task
-        // that never reaches one runs to completion.
-        const runtime = future.backend.task_runtime orelse unreachable;
-        runtime.requestCancel(future.task_id);
-    }
+    requestCancel(@ptrCast(@alignCast(any_future)));
     _ = userdata;
     _ = result_alignment;
     // Explicit cancel joins without consuming the caller's cancellation.

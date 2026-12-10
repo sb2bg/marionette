@@ -73,3 +73,7 @@ test {
 test {
     _ = @import("model_fidelity_011.zig");
 }
+
+test {
+    if (@import("marionette").process.supported) _ = @import("processes.zig");
+}

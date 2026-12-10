@@ -5,11 +5,14 @@ const clock_module = @import("../clock.zig");
 const disk_module = @import("../disk/root.zig");
 const env_module = @import("../env.zig");
 const futex_module = @import("futex.zig");
+const pipe_module = @import("pipe.zig");
 const network_module = @import("../network/root.zig");
 const world_module = @import("../world.zig");
 const World = world_module.World;
 const Io = std.Io;
 const posix_modes = @hasDecl(std.Io.File.Permissions, "fromMode");
+const pipe_ops = pipe_module.Ops(Backend);
+const test_owner: pipe_module.Owner = .{ .pid = 1, .program = "test" };
 
 fn testIo(world: *World) Backend {
     return .init(std.testing.allocator, world, disk_module.Disk.unavailable(), 4096);
@@ -7041,4 +7044,74 @@ test "io: syncing a removed directory's handle does not make its replacement dur
 
     _ = try cwd.statFile(io, "dir", .{});
     try std.testing.expectError(error.FileNotFound, cwd.statFile(io, "dir/entry", .{}));
+}
+
+test "io: closing a pipe end that a task waits on wakes the task before the end is retired" {
+    if (!fiber_supported) return error.SkipZigTest;
+
+    const Reader = struct {
+        fn run(io: Io, file: Io.File) Io.File.ReadStreamingError!usize {
+            var buffer: [8]u8 = undefined;
+            return file.readStreaming(io, &.{&buffer});
+        }
+    };
+
+    var world = try World.init(task_world_allocator, .{ .seed = 0x91 });
+    defer world.deinit();
+    const sim = try world.simulate(.{});
+    const io = sim.env.io();
+    const backend = try world_module.internal.ioRuntime(sim).backendForNode(0);
+
+    const ends = try pipe_ops.create(backend, test_owner, .reader, true, true);
+    var future = try Io.concurrent(io, Reader.run, .{ io, ends.read.? });
+    try io.sleep(.fromMilliseconds(1), .awake);
+    try std.testing.expectEqual(@as(usize, 1), backend.pipeEnd(ends.read.?.handle).?.waiters);
+
+    ends.read.?.close(io);
+    try std.testing.expect(backend.pipeEnd(ends.read.?.handle) != null);
+    try std.testing.expectError(error.NotOpenForReading, future.await(io));
+    try std.testing.expectEqual(null, backend.pipeEnd(ends.read.?.handle));
+
+    ends.write.?.close(io);
+    try sim.control.checkResources();
+}
+
+test "io: a pipe write waits while the pipe is full" {
+    if (!fiber_supported) return error.SkipZigTest;
+
+    const Writer = struct {
+        fn run(io: Io, file: Io.File, bytes: []const u8) Io.File.Writer.Error!void {
+            try file.writeStreamingAll(io, bytes);
+            file.close(io);
+        }
+    };
+
+    var world = try World.init(task_world_allocator, .{ .seed = 0x92 });
+    defer world.deinit();
+    const sim = try world.simulate(.{});
+    const io = sim.env.io();
+    const backend = try world_module.internal.ioRuntime(sim).backendForNode(0);
+
+    const bytes = try std.testing.allocator.alloc(u8, pipe_module.capacity + 100);
+    defer std.testing.allocator.free(bytes);
+    for (bytes, 0..) |*byte, index| byte.* = @truncate(index);
+
+    const ends = try pipe_ops.create(backend, test_owner, .reader, true, true);
+    var future = try Io.concurrent(io, Writer.run, .{ io, ends.write.?, bytes });
+    try io.sleep(.fromMilliseconds(1), .awake);
+    try std.testing.expectEqual(@as(usize, pipe_module.capacity), backend.pipeEnd(ends.read.?.handle).?.pipe.buffer.items.len);
+
+    const received = try std.testing.allocator.alloc(u8, bytes.len + 1);
+    defer std.testing.allocator.free(received);
+    var len: usize = 0;
+    while (true) {
+        len += ends.read.?.readStreaming(io, &.{received[len..]}) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => |e| return e,
+        };
+    }
+    try future.await(io);
+    try std.testing.expectEqualSlices(u8, bytes, received[0..len]);
+    ends.read.?.close(io);
+    try sim.control.checkResources();
 }

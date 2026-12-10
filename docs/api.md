@@ -191,6 +191,10 @@ Traced harness/model randomness uses `World.randomU64`, `World.randomBool`,
 - `sim.endpoint(Payload, node)` opens an experimental typed endpoint;
 - process registration, kill, restart, and liveness transition helpers live on
   the simulation value.
+- `sim.installPrograms(programs)` makes simulated child processes available to
+  `std.process.spawn`. `sim.signal(node, target, signal)` signals them, and
+  `sim.inheritedOutput(node)` returns their inherited stdout and stderr. See
+  [Child Processes](#child-processes).
 
 `World.SimulateOptions` configures allocation faults, disk geometry/latency,
 optional network topology and model (`semantics`, `address_model`, `timing`,
@@ -204,6 +208,54 @@ replay from a borrowed `[]const Decision`. `chooseU64`, `chooseBool`, and
 the current entries, `cloneDecisionTape` returns owned storage, and
 `finishDecisionReplay` rejects an unconsumed replay suffix. See
 [Decision Tapes](decision-tapes.md).
+
+## Child Processes
+
+`std.process.spawn`, `Child.wait`, and `Child.kill` run simulated programs. A
+`mar.process.Program` has a `name` and a `main` function. `main` receives a
+`Program.Context` with the child's `Io`, process ID, argv, working directory,
+environment, and stdio, and returns the exit code. Spawn selects the program
+whose name equals `argv[0]` or its basename, and fails with `FileNotFound` when
+no program matches. With `exe = .explicit`, the explicit path takes the place
+of `argv[0]`. The program runs as a task on the spawning node, so a node
+kill also ends its children.
+
+Stdio are simulated pipes:
+
+- `.pipe` connects the child to the parent. A read waits for bytes or for the
+  write end to close. A write waits while the 64 KiB pipe is full, and fails
+  with `BrokenPipe` once the read end closes.
+- `.ignore` and `.close` give the child an empty stdin and discard its output.
+- `.inherit` gives the child an empty stdin. Its stdout and stderr go to
+  `sim.inheritedOutput(node)`.
+- `.file` is unsupported.
+
+A child spawned with `pgid = 0` leads a new process group. Otherwise it joins
+the given group, or the group of the program that spawned it.
+`sim.signal(node, .{ .process = pid }, signal)` or `.{ .group = pgid }` ends
+the selected children: Marionette closes their stdio and cancels their tasks.
+`Child.wait` then reports `.signal`. A program must return once an `Io` call
+fails with `error.Canceled`. `Program.ends_on_term = false` makes a program
+ignore `.term`. `Child.kill` sends `.term` and waits, as it does on a real
+system.
+
+`Child.wait` closes the parent's stdio and sets `id` and the stdio fields to
+null, as on a real system. After a node kill, `Child.wait` reports `.unknown`,
+and spawn on that node fails with `OperationUnsupported` until the node
+restarts.
+
+`sim.installPrograms` keeps the slice, so the programs must outlive the
+simulation. `sim.inheritedOutput` grows without limit, and further child
+output invalidates the slice that it returns. Do not let a program write
+without end to inherited output.
+
+Spawn fails with `OperationUnsupported` for `exe = .file`, `start_suspended`,
+and non-empty `inherit_files` or `inherit_dirs`. It ignores `uid`, `gid`,
+`expand_arg0`, `create_no_window`, `progress_node`, and
+`request_resource_usage_statistics`.
+
+Child processes are unavailable on Windows and WASI hosts, where
+`mar.process.supported` is false and spawn fails with `OperationUnsupported`.
 
 ## Control
 

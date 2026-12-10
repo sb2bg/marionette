@@ -1,9 +1,12 @@
 # Trace Format
 
 Opt-in handle checks add `run.resources enabled=true` and, on failure,
-`resource.leak node=<id> kind=<file|directory|listener|connection> handle=<id>
-path=<escaped-path>` events. Socket paths are `-`; file paths reflect current
-model metadata. Events follow process order and deterministic handle-table
+`resource.leak node=<id> kind=<file|directory|listener|connection|pipe|child>
+handle=<id> path=<escaped-path>` events. Socket paths are `-`; file paths
+reflect current model metadata. A `child` event has the child's process ID as
+`handle` and its program name as `path`. A `pipe` event has the program name of
+the child whose stdio the pipe carried, and is omitted while that child is
+itself reported. Events follow process order and deterministic handle-table
 order. These additive events consume no random decisions. A successful
 explicit checkpoint emits no events.
 

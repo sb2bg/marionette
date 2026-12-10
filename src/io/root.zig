@@ -2,6 +2,12 @@
 
 const backend = @import("backend.zig");
 const task = @import("task.zig");
+const child = @import("child.zig");
+
+pub const Program = child.Program;
+pub const Signal = child.Signal;
+pub const SignalTarget = child.SignalTarget;
+pub const process_supported = child.supported;
 
 /// Internal composition hooks for Marionette's world, scheduler, and backend.
 pub const internal = struct {
@@ -26,5 +32,7 @@ pub const internal = struct {
 test {
     _ = backend;
     _ = task;
+    _ = child;
+    _ = @import("pipe.zig");
     _ = @import("tests.zig");
 }

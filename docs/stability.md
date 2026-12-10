@@ -34,6 +34,7 @@ candidate.
 | `World` and its fields and methods | The engine behind `Control`. Harnesses should not need it. |
 | `SimDisk`, `SimClock`, direct model operations | Simulator contracts and white-box tests. |
 | `SimProfile` | Awaits workload evidence. |
+| Simulated child processes: `sim.installPrograms`, `sim.signal`, `sim.inheritedOutput`, `mar.process.{Program,Signal,SignalTarget,supported}` | No `.file` stdio, no pipes in `Batch`, no Windows or WASI hosts; see [Child Processes](api.md#child-processes). |
 
 ## Deprecated
 
