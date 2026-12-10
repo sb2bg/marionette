@@ -10,7 +10,55 @@ Marionette should make failures in Zig systems code reproducible, explainable,
 and reducible while keeping application code shaped around `std.Io` and narrow
 application-owned capabilities.
 
-## Next: Stabilization Candidates
+## 0.12
+
+Local IPC and processes closer to a real kernel, simulator decisions driven
+by a fuzzer, and hosts that disagree about time.
+
+- **Bounded Unix socket buffers and write backpressure.** A Unix stream
+  write waits while the peer's receive buffer is full, as on a real host,
+  instead of never blocking. Land it before Unix sockets become a
+  stabilization candidate.
+- **Subprocess `.file` stdio and descriptor inheritance.** `.file` stdio, and
+  `inherit_files` and `inherit_dirs`, which spawn now rejects as unmodeled.
+- **Stronger subprocess termination semantics.** Closer to what a real
+  kernel does when a program ends or is signaled.
+- **`std.testing.fuzz` input drives simulator decisions.** Coverage-guided
+  fuzzing steers faults, schedules, and application choices through the
+  decision tape, and the existing reducer shrinks what it finds. raftz, which
+  runs its nightly WAL fuzzing with Marionette only seeded from the fuzzer
+  today, is the first consumer.
+- **Required-reachability checks.** A test declares states it must reach at
+  least once, such as a crash between a write and its sync, and a sweep,
+  fuzz run, or campaign that never reaches one fails. Crash sweeps that
+  require effects and campaigns that count fault-free cases already do this
+  for faults.
+- **Independent clocks.** Last in this release, so it can move to 0.13 without
+  holding the rest back. Defaults keep every host on one clock, so 0.11
+  workloads replay unchanged.
+  - A per-host initial clock offset.
+  - Per-host clock drift in parts per million.
+  - Wall-clock jumps forward and backward.
+  - Distinct monotonic, boot, and real clock semantics.
+  - Timer firing delays.
+  - Seeded, replayable temporal fault injection.
+
+## 0.13
+
+- **UDP and datagram networking.** Datagrams under a declared delivery
+  contract, with `Endpoint(Message)` rebuilt on them. It lands with a pinned
+  datagram workload as its validation, as Unix sockets landed with Jig.
+- **Coverage-guided decision exploration and search efficiency.** Building on
+  0.12's fuzzer-driven decisions: steer exploration toward states a test
+  reports it is close to, and measure how many cases a known bug takes to
+  find.
+- **Windows build.** Close the open Windows compile finding in
+  `SIMULATOR_FINDINGS.md`, or narrow the supported targets explicitly.
+
+## Stabilization Candidates
+
+The candidates run alongside 0.12 and 0.13: their remaining gates are
+downstream adoption, not new features here.
 
 The public contract is complete as of 0.11: `portable_v2` storage durability,
 `tcp_v1` networking, the `mar.Harness` workflow, and per-host storage domains.
@@ -26,9 +74,10 @@ Work for the stabilization candidates, in order:
   once Jig has moved to it, which counts toward the independent-usability
   gate.
 - **Native Unix stream sockets.** Added as Experimental in 0.11. Mark them a
-  candidate once Jig drops its TCP shim and its round-trip, refusal, and
-  closed-peer checks pass on them; the shim's closed-peer write waited out a
-  60 s `FIN_WAIT_2` that a Unix socket does not have.
+  candidate once 0.12's bounded buffers land and Jig drops its TCP shim and
+  its round-trip, refusal, and closed-peer checks pass on them; the shim's
+  closed-peer write waited out a 60 s `FIN_WAIT_2` that a Unix socket does
+  not have.
 - **Allocator guidance.** Documented in 0.11 ([Choosing An
   Allocator](https://sb2bg.github.io/marionette/api/#choosing-an-allocator)).
   The measurements behind it belong to the support-and-performance gate
@@ -97,16 +146,14 @@ workflow. The release-candidate phase must close these evidence gates first.
   nondeterminism mismatches that may not regenerate on demand.
 
 PCT, bounded schedule exploration, linearizability checking, semantic coverage,
-campaign sharding, network nemesis and swarm profiles, targeted packet rules,
-datagrams, new transports, and broader platform support require concrete
-workload evidence. They are not prerequisites for a narrow, dependable 1.0.
+network nemesis and swarm profiles, targeted packet rules, and new transports
+require concrete workload evidence. They, and the 0.12 and 0.13 features, are
+not prerequisites for a narrow, dependable 1.0.
 
 ## Deferred Harness Work
 
 - Add allocation-site stacks and generic user-resource tracking beyond the
   existing simulated-handle checks.
-- Add independent host clock skew and drift for lease and timeout workloads;
-  0.11 delivered independent storage crash domains.
 - Reduce individual occurrences after site-level removal when a workload needs
   finer minimization. Preserve full failure identity and executable replay;
   today's minimality guarantee remains relative to whole site groups.
@@ -117,11 +164,6 @@ workload evidence. They are not prerequisites for a narrow, dependable 1.0.
   rules on 0.9's fault handles.
 - Model TCP keepalive, congestion control, and Nagle's algorithm in a later
   `tcp_v2` once a pinned workload depends on them.
-- Add datagrams, and rebuild `Endpoint(Message)` on them under a declared
-  delivery contract, once a pinned workload needs UDP.
-- Let `std.testing.fuzz` input drive simulator decisions, so coverage-guided
-  fuzzing can steer faults and schedules. raftz runs its nightly WAL fuzzing
-  this way, with Marionette only seeded from the fuzzer.
 
 ## Standing Decisions
 
@@ -137,14 +179,14 @@ bus. Harness fault powers stay out of application handles.
 glue. `Endpoint(Message)` explores protocol/state-machine behavior above the
 wire. It does not promise production transport parity. It stays experimental
 under a declared delivery and ownership contract, with a documented migration
-path to `std.Io.net`, and will be rebuilt on datagrams once a pinned workload
-needs UDP.
+path to `std.Io.net`, and will be rebuilt on datagrams in 0.13.
 
 ### Breadth Is SUT-Driven
 
 UDP, Unix sockets, richer DNS, new storage profiles, extension hooks, and wider
 protocol surfaces require evidence from a pinned SUT or concrete adopter. Unix
-stream sockets had one in Jig and landed in 0.11 as Experimental.
+stream sockets had one in Jig and landed in 0.11 as Experimental; UDP, planned
+for 0.13, lands with a pinned datagram workload.
 Graphical debugging, DPOR, and scheduler rewrites wait for mature artifacts or
 measurement.
 
