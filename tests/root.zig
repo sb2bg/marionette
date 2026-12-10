@@ -56,11 +56,14 @@ test {
 }
 
 test {
+    _ = @import("network_deadlines_090.zig");
     _ = @import("harness_api.zig");
 }
 
 test {
     _ = @import("diagnostics_010.zig");
+    _ = @import("release_review_010.zig");
+    _ = @import("regressions_0101.zig");
 }
 
 test {

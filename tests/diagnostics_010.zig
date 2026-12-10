@@ -85,6 +85,42 @@ test "diagnostics: a failure explains itself with fault effects and a bounded ta
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "disk.write ") != null);
 }
 
+const FullAfterFault = struct {
+    fn init(_: mar.Sim) @This() {
+        return .{};
+    }
+
+    fn scenario(case: *mar.SimCase(@This())) !void {
+        const io = case.env().io();
+        var file = try std.Io.Dir.cwd().createFile(io, "data", .{});
+        defer file.close(io);
+        // One injected write fault, handled by the application.
+        try case.control().disk.setFaults(.{ .write_error_rate = .always() });
+        file.writePositionalAll(io, "DATA", 0) catch {};
+        // Then no faults, only a full disk.
+        try case.control().disk.setFaults(.{ .capacity_bytes = 4 });
+        if (file.writePositionalAll(io, "DATADATA", 0)) |_| {
+            return error.ExpectedNoSpaceLeft;
+        } else |err| if (err != error.NoSpaceLeft) return err;
+    }
+};
+
+test "diagnostics: a full disk is not credited to an earlier fault" {
+    var report = try mar.runSimCase(.{
+        .allocator = std.testing.allocator,
+        .simulate = mar.World.SimulateOptions{ .disk = .{ .sector_size = 4 } },
+        .init = FullAfterFault.init,
+        .scenario = FullAfterFault.scenario,
+    });
+    defer report.deinit();
+    const trace = report.passed.trace;
+    try mar.expectTraceContains(trace, "status=no_space");
+    // Only the injected write error is a fault effect.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "io.fault_effect "));
+    try mar.expectTraceContains(trace, "io.fault_effect node=0 incarnation=0 operation=write cause=WriteError");
+    try std.testing.expect(std.mem.indexOf(u8, trace, "cause=NoSpaceLeft") == null);
+}
+
 const Unmodeled = struct {
     fn init(_: mar.Sim) @This() {
         return .{};
@@ -132,4 +168,37 @@ test "diagnostics: summaries count empty wakes without listing them" {
     for (summary.event_counts.items) |counter| {
         try std.testing.expect(!std.mem.eql(u8, counter.name, "scheduler.wake_empty"));
     }
+}
+
+test "partial writes preserve untouched bytes across power loss under transient read faults" {
+    var world = try mar.World.init(std.testing.allocator, .{ .seed = 5, .tick_ns = 10 });
+    defer world.deinit();
+    const sim = try world.simulate(.{ .disk = .{ .sector_size = 16 } });
+    const io = sim.env.io();
+    const cwd = std.Io.Dir.cwd();
+    {
+        const file = try cwd.createFile(io, "journal", .{ .read = true });
+        defer file.close(io);
+        try file.writePositionalAll(io, "0123456789abcdef", 0);
+        try file.sync(io);
+        try sim.control.disk.setFaults(.{ .corrupt_read_rate = .always() });
+        try file.writePositionalAll(io, "WXYZ", 8);
+        var probe: [16]u8 = undefined;
+        _ = try file.readPositionalAll(io, &probe, 0);
+        try std.testing.expect(probe[0] != '0');
+        try sim.control.disk.setFaults(.{ .read_error_rate = .always() });
+        try file.writePositionalAll(io, "AB", 12);
+        try std.testing.expectError(error.InputOutput, file.readPositionalAll(io, &probe, 0));
+        try sim.control.disk.setFaults(.{});
+        try file.sync(io);
+    }
+    try sim.env.disk.syncDir(.{ .path = "." });
+    try sim.control.disk.crashWith(.lost_write);
+    try sim.control.disk.restart();
+    try sim.control.process.restart(0);
+    const reopened = try cwd.openFile(io, "journal", .{});
+    defer reopened.close(io);
+    var recovered: [16]u8 = undefined;
+    const len = try reopened.readPositionalAll(io, &recovered, 0);
+    try std.testing.expectEqualSlices(u8, "01234567WXYZABef", recovered[0..len]);
 }

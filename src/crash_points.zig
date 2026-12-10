@@ -73,7 +73,7 @@ pub const Result = struct {
     /// Injected points whose crash changed pending data or namespace state.
     effective: u64 = 0,
     /// Effects of the sweep's tracked crashes, summed over every point run.
-    /// Unrelated setup, recovery, and other-domain crashes are excluded.
+    /// Unrelated setup, recovery, and replacement crashes are excluded.
     effects: trace_summary.CrashEffects = .{},
     /// First failing point's report. Its options carry the point, so its
     /// capsule replays that point.

@@ -14,44 +14,19 @@ domain, shared only on request.
   journals remain readable and resumable. `baseline-scaling` and
   `tools/compare-performance.py` provide reproducible before/after measurements.
 
-- **Model fidelity fixes.** `tcp_v1` samples round-trip time from each
-  segment's own ACK; it previously sampled from a later segment's, so idle
-  time between writes inflated the RTO to seconds on millisecond links.
-  A corrupt sector now reads damaged at every byte, not only its first, so
-  `std.Io` reads that skip the sector's first byte observe it, and rewriting
-  the whole sector repairs it once synced. A transient corrupt read damages
-  the whole returned buffer, and the `std.Io` adapter's page fill for an
-  unaligned write (`Disk.Read.internal`) takes no read fault, so it can no
-  longer write a transient fault back as durable corruption. A torn write
-  tears at a seeded sector boundary (`disk.fault.crash_torn_sectors`) instead
-  of always at its midpoint, and `disk.crash_write result=torn` adds
-  `landed_len`. These change replay within disk revision 3 and network model
-  version 2, neither of which has shipped in a tagged release.
-  `tests/model_fidelity_011.zig` holds the regressions.
+- **Breaking: disk model revision 6.** A corrupt sector now reads damaged at
+  every byte, not only its first, so `std.Io` reads that skip the sector's
+  first byte observe it, and rewriting the whole sector repairs it once
+  synced. A transient corrupt read damages the whole returned buffer. A torn
+  write tears at a seeded sector boundary (`disk.fault.crash_torn_sectors`)
+  instead of always at its midpoint, and `disk.crash_write result=torn` adds
+  `landed_len`. Replay and reduction reject capsules recorded under earlier
+  revisions. `tests/model_fidelity_011.zig` holds the regressions.
 
-- **Storage review fixes.** Torn writes now land in the same sequence as full
-  writes and length changes; a pending truncation no longer erases a later
-  torn prefix unless a reorder fault reverses them. Crash-point sweep counts
-  and effect requirements include only the sweep's tracked requests, excluding
-  setup, recovery, replacement, and other-domain crashes.
-- **Breaking: disk model revision 3.** The `portable_v2` contract is unchanged,
-  but its corrected crash ordering changes replay. Older disk revisions fail
-  replay and reduction with `IncompatibleDiskModel`; replay their capsules
-  using the original pinned build. Tracked crash summaries now carry the
-  arming event id, and `run.crash_point` identifies the sweep's request.
-
-- **Correctness follow-ups.** Fault registration transfers path ownership
-  exactly once on allocation and trace failures, including automatic
-  partitions. Typed endpoint construction also avoids duplicate cleanup if
-  runtime registration fails. The liveness transition clears faults on every
-  storage domain and restarts domains containing core hosts before reviving their processes;
-  non-core domains stay crashed. Typed endpoints honor overlapping and timed
-  holds, drop/reject precedence, and directed slow-fault latency, jitter, and
-  loss; `tcp_v1` preserves FIFO delivery on each typed-message path.
-  TCP latency sampling handles full-range jitter without overflowing its
-  random bound, and invalid host counts fail before storage-domain allocation.
-  Network model version 2 rejects capsules recorded under the earlier
-  endpoint behavior instead of silently changing their interpretation.
+- **Liveness across domains.** The liveness transition clears faults on
+  every storage domain and restarts each crashed domain that holds a core host
+  before reviving its processes; non-core domains stay crashed. Invalid host
+  counts fail before storage domains are allocated.
 
 - **Breaking: per-host storage by default.** With a network, every host gets
   its own simulated disk (`SimNetworkOptions.storage = .per_host`), so hosts
@@ -79,12 +54,55 @@ domain, shared only on request.
   host among three, explicitly shared hosts failing together, layout
   validation and encoding, and sweeps aimed at one host.
 
-## v0.10.0 - Unreleased
+## v0.10.1 - Unreleased
+
+- **Disk model revision 5 and network semantic version 5.** The fixes below
+  change what the same decisions replay to, so replay and reduction reject
+  capsules recorded with 0.10.0 instead of misreplaying them.
+- **Data that arrives after `close` resets the connection.** Under `tcp_v1`,
+  a socket in `FIN_WAIT` that can no longer read (closed, or shut down in
+  both directions) used to accept new data, so the peer's writes succeeded
+  until the 60 s `FIN_WAIT_2` timeout. As on Linux (`TCPAbortOnData`), it now
+  answers with an `RST`, and the peer's next write fails with
+  `ConnectionResetByPeer` a round trip later. A half-closed socket
+  (`shutdown(.send)`) still receives data.
+- **The accept backlog holds when handshakes complete together.** The limit
+  was checked only when a `SYN` arrived, so handshakes started together could
+  all complete and overfill the queue. As on Linux, a final `ACK` that finds
+  the queue full is now dropped (`tcp.ack_drop`); the half-open connection
+  retransmits its `SYN-ACK` and completes once there is room.
+- **A write past end of file that does not fit leaves no gap behind.** The
+  gap was zero-filled before the payload's capacity check, so a write that
+  failed with `NoSpaceLeft` still extended the file with zeros. The gap fill
+  now checks room for the whole write first (`DiskWrite.reserve_len`).
+- **A stale directory handle no longer reports its replacement.** `stat` on a
+  `Dir`, or on a directory opened as a `File`, looked the directory up by its
+  stored path. After the directory was removed and the path reused, it
+  reported the new directory's inode. It now reports `AccessDenied`, as a
+  deleted file's handle does.
+- **Disk latency options near the clock's end report `ClockOverflow`.** A
+  minimum latency plus jitter past the u64 range, or a full-range jitter,
+  overflowed with a panic instead.
+
+## v0.10.0 - 2026-12-09
 
 Harness and diagnostics: the common workflow, settled with the pinned
 validations as its acceptance test, and failures that explain their
 decisions and operations. The final API freeze follows 0.11.
 
+- Development and CI use Zig 0.17.1. `minimum_zig_version` stays 0.17.0.
+- **Disk model revision 4.** A partial write used to inject application read
+  faults into its internal sector fill. This could fail the write or persist
+  a transient read glitch in otherwise untouched bytes. Replay and reduction
+  reject capsules recorded with earlier disk revisions.
+- **Concurrent file writes no longer lose data.** Two tasks writing different
+  bytes of one sector could each read the old sector across disk latency and
+  write it back, so one write vanished with no fault injected. Two streaming
+  writes on one handle could start from the same position and overwrite each
+  other. Writes and length changes to a file now run one at a time, as under a
+  kernel's per-inode write lock, and streaming reads, writes, and seeks on a
+  handle run one at a time, as under its file position lock. Reads are not
+  blocked by writes, and uncontended operations trace exactly as before.
 - **A complete replicated-service example.** `examples/replicated_service.zig`
   replicates writes from a primary to two backups over `std.Io.net`, keeps
   durable logs, cuts power, restarts every replica as a managed process, and
@@ -94,8 +112,12 @@ decisions and operations. The final API freeze follows 0.11.
 - **Breaking: escaped structured recording.** `record(fmt, args)` validates
   its literal format text at compile time (a literal event name, literal keys,
   and `key=value` fields) and writes `{s}` string arguments with trace
-  escaping, so an ordinary string value cannot break trace syntax. A format
-  that cannot form a valid payload is now a compile error.
+  escaping, so no string value can break trace syntax. A field whose value
+  formats to nothing, such as an empty string or `key={s}{s}` with two empty
+  strings, is recorded as a lone `%` (`key=%`), in `record` and in structured
+  text fields, instead of failing the run; escaping never otherwise writes a lone `%`, and
+  literal format values may not contain one. A format that cannot form a valid
+  payload is now a compile error.
 - **Descriptive time errors.** `World.runFor`, `World.tick`, and
   `Control.runFor` return `DurationNotTickAligned` or `ClockOverflow` instead
   of asserting, before time moves; disk, network, and process options return
@@ -109,7 +131,8 @@ decisions and operations. The final API freeze follows 0.11.
   application code through `std.Io` records `io.fault_effect` with the node,
   its incarnation, the `std.Io` operation, the modeled cause, the mapped
   `std.Io` error, and the trace event and decision of the fired fault, even
-  when the application handles the error.
+  when the application handles the error. Only fired faults count: a
+  `NoSpaceLeft` from `capacity_bytes` records no fault effect.
 - **Failure diagnosis.** `RunFailure.print` and the CLI add, after the
   summary, the first differing events of both traces on a determinism
   mismatch, the observed fault effects with their causing events, and a
@@ -120,9 +143,10 @@ decisions and operations. The final API freeze follows 0.11.
   `empty_wakes` instead of listing them.
 - **Strict capability mode.** `SimulateOptions.strict_capabilities` fails a
   run as the new `unsupported_operation` kind when code touches an operation
-  the simulator does not model (symbolic and hard links, real paths,
-  ownership, memory maps, datagram and Unix-domain sockets), even if the
-  application handles its error. Without it the operation fails as a host
+  the simulator does not model (symbolic and hard links,
+  ownership, memory maps, datagram and Unix-domain sockets, including a
+  datagram `connect`), even if the application handles its error, and even
+  when the initializer returns the error the operation caused. Without it the operation fails as a host
   without the feature would and records `io.unmodeled`.
 - **Breaking:** `Endpoint.receive`, deprecated in 0.9, is removed; use `poll`
   or `awaitDelivery`.
@@ -139,11 +163,13 @@ decisions and operations. The final API freeze follows 0.11.
   config entry points remain for now.
 - **Outcome assertions.** A harness `capture(case, allocator)` returns an
   outcome from the app state when the scenario returns; `runCapture` hands it
-  back with the report.
+  back with the report. Capture runs in every execution, replay included, so
+  a capture error or recording replays like the rest of the scenario.
 - **Typed inputs.** A harness `Input` type makes a scenario parameterized:
   `Options.input` supplies it, `H.input()` reads it, and it is recorded as the
   `harness.input` run attribute, so replay and capsule reduction decode the
-  same input.
+  same input. A caller-supplied `harness.input` attribute is rejected with
+  `ReservedRunAttribute`.
 - **Fail a run from a task.** `Control.failRun(err)` fails the run from any
   task or the scenario. The scheduler stops dispatching and records
   `run.task_failure`; the runner reports the new `task_failed` kind with the
@@ -175,7 +201,10 @@ decisions and operations. The final API freeze follows 0.11.
   `ReplayIdentity` from it, and `Harness.fuzz` reruns exactly the requested
   seed. A fuzz failure prints the option that reruns it. `mar.cli.run`
   gives a downstream harness executable `rerun`, `replay`, and `reduce`
-  commands over a seed or a retained capsule.
+  commands over a seed or a retained capsule; `rerun --input <json>` supplies
+  a typed harness input, which `replay` and `reduce` read from the capsule.
+  `replay` exits 0 only when the capsule's recorded result reproduces and 1
+  when the run now passes, fails differently, or diverges.
 - **Precise errors.** Network control returns `ControlError` instead of
   `anyerror`.
 - **Toward the stabilization gates.** The [stability ledger](docs/stability.md)
@@ -190,8 +219,24 @@ decisions and operations. The final API freeze follows 0.11.
   hand-compared traces; the runner's exact second execution proves replay, and
   failures leave capsules. The Ochi harness is unchanged until it builds on
   Zig 0.17 again.
+- The runner's teardown of managed processes after the scenario records
+  `process.kill reason=run_end` instead of `reason=manual`, and fault
+  coverage no longer counts it as a process fault. The `0.10.0` fixtures
+  classify the change.
 
-## v0.9.0 - Unreleased
+- `Dir.realPath`, `Dir.realPathFile`, and `File.realPath` now work in
+  simulation. They return absolute paths under the logical root `/`, which is
+  the current directory, and follow a file across `rename`. A missing or
+  removed path reports `FileNotFound`. A buffer that is too short reports
+  `NameTooLong`. They previously reported `OperationUnsupported`.
+
+- **The simulator compiles for WASI.** On `wasm32-wasi`, simulations run
+  without fibers, as on other targets without fiber support. When Zig uses
+  zero-sized permissions, simulated permission setters are no-ops and stat
+  reports the defaults. `RealDisk.setMode` returns `OperationUnsupported` on
+  WASI. CI runs a WASI smoke test both with and without libc.
+
+## v0.9.0 - 2026-11-12
 
 The honest network. Faults no longer turn into invented errors, and endpoints
 no longer read each other's state.
@@ -278,10 +323,32 @@ no longer read each other's state.
   replaced models, 0.10 removes it; its capsules replay on 0.9 or earlier
   pinned builds.
 
-## v0.8.3 - 2026-11-04
+- **Release review fixes.** Fault registration and typed-endpoint creation
+  free their allocations exactly once on failure. Typed endpoints honor
+  overlapping and timed holds, drop/reject precedence, directed slow-fault
+  latency, jitter, and loss, and FIFO delivery on each `tcp_v1` message path.
+  TCP jitter accepts the full duration range without overflowing its draw
+  bound, and RTT estimates use each segment's own ACK instead of counting
+  idle time before a later write. Allocation-failure, fault-composition,
+  ordering, timing, and capsule replay regressions cover these corrections.
+- **Deadline ordering.** A TCP connect or blocked batch operation honors its
+  original deadline before accepting readiness at a rounded scheduler tick.
+  Timeouts do not consume late read data or newly available write capacity;
+  already-ready batch operations still support zero-time polling. Tests cover
+  relative and absolute deadlines, task and harness contexts, exact-deadline
+  ties, batch retries, and both read and write side effects.
+- **Socket-close wakeups.** Closing a TCP socket wakes all pending batch reads
+  and writes, including timed operations, so they observe `SocketUnconnected`
+  immediately instead of timing out or remaining blocked without a deadline.
+- **Candidate compatibility.** Network model version 4 rejects earlier
+  version-1, version-2, and version-3 candidate capsules with `IncompatibleNetworkModel`.
+  Disk revision 3 and both storage review fixes shipped in 0.8.3 are retained
+  unchanged.
+
+## v0.8.3 - 2026-11-11
 
 Storage correctness. The disk contract is now `portable_v2` (disk model
-version 2), which separates data durability from namespace durability. Two
+revision 3), which separates data durability from namespace durability. Two
 `portable_v1` behaviors hid missing-sync bugs: rename committed unsynced
 source data, and an empty creation was a pending zero-length write that a
 lost-write crash removed even after a parent-directory sync.
@@ -296,7 +363,7 @@ lost-write crash removed even after a parent-directory sync.
   outcomes for replacement, truncation, deletion, and recreation in
   `docs/disk-fault-model.md`.
 - **Versioned semantics.** `disk_semantic_contract` is `.portable_v2` and
-  `disk_semantic_version` is 2. Replaying or reducing a capsule recorded under
+  `disk_semantic_version` is 3. Replaying or reducing a capsule recorded under
   another disk version fails with the new `error.IncompatibleDiskModel`
   instead of `IncompatibleReplay`; `portable_v1` artifacts replay only on
   their pinned build. `disk.model` reports `lifecycle=identity_pending`.
@@ -318,6 +385,20 @@ lost-write crash removed even after a parent-directory sync.
   required effects. The pinned xitdb validation adds a commit crash-point
   sweep under `lost_write`, `torn_write`, and `mixed`, with a harness mutant
   that omits the parent sync.
+
+- **Release review fixes.** Torn writes land in the same issue order as full
+  writes and length changes, unless an explicit reorder fault reverses them.
+  A pending truncation can no longer erase a later torn prefix without that
+  fault. Crash-point counts and effect requirements include only the sweep's
+  tracked requests, excluding unrelated setup, recovery, and replacement
+  crashes. Tests cover both operation orders, reorder on/off, and sweep
+  accounting with and without watchdog isolation.
+- **Candidate compatibility.** Disk revision 3 rejects earlier revision-2
+  candidate capsules with `IncompatibleDiskModel`; replay them using their
+  original pinned build. Tracked crash summaries carry the arming event id,
+  and `run.crash_point` identifies the sweep's request. The earlier
+  `tests/fixtures/0.8.3` evidence remains intact; `0.8.3-revision3` changes only
+  the disk revision for those unchanged workloads.
 
 Changed expectations, classified:
 

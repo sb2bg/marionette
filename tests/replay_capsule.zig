@@ -378,7 +378,7 @@ test "replay capsule: earlier disk model revisions are rejected" {
     var report = try mar.runSimCase(.{ .allocator = std.testing.allocator, .simulate = mar.World.SimulateOptions{}, .init = App.init, .scenario = App.scenario });
     defer report.deinit();
     const config = .{ .allocator = std.testing.allocator, .init = App.init, .scenario = App.scenario };
-    inline for (.{ 1, 2 }) |revision| {
+    inline for (.{ 1, 2, 3, 4, 5 }) |revision| {
         const previous: mar.ReplayIdentity = .{ .build = "build", .sut = "sut", .disk_version = revision };
         const bytes = try mar.ReplayCapsule.encode(std.testing.allocator, &report, previous);
         defer std.testing.allocator.free(bytes);

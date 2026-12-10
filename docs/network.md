@@ -26,9 +26,14 @@ ported to `tcp_v1`. Capsules written before 0.9 name no model and decode as `leg
 A `tcp_v1` capsule carries `model_version`
 (`network_semantic_version`); replay rejects a capsule from another version with
 `error.IncompatibleNetworkModel`.
-Model version 2 corrects typed-endpoint hold, slow-fault, and per-path ordering
-behavior and full-range TCP latency jitter. Capsules recorded under model
-version 1 require their pinned build.
+Model version 2 corrects typed-endpoint holds, slow faults, per-path ordering,
+full-range TCP jitter, and RTT sampling. Model version 3 preserves raw
+application deadlines when scheduler waits round up to a tick. Model version 4
+wakes all pending batch reads and writes when their local socket closes.
+Model version 5 (0.10.1) drops a handshake's final `ACK` while the accept
+queue is full and resets a connection when data arrives after `close`.
+Capsules recorded under earlier versions, including 0.10.0's version 4,
+require their pinned build.
 
 ## Topology
 
@@ -98,7 +103,7 @@ A fault by itself produces silence. An application sees an error only from:
 | Error | Mechanism |
 | --- | --- |
 | `ConnectionRefused` | An `RST` answering a `SYN` to a port nobody listens on. |
-| `ConnectionResetByPeer` | An `RST`: the peer closed over unread data, a listener closed with the connection unaccepted, or a segment reached a socket that no longer exists. |
+| `ConnectionResetByPeer` | An `RST`: the peer closed over unread data or received data after it closed, a listener closed with the connection unaccepted, or a segment reached a socket that no longer exists. |
 | `Timeout` (connect) | SYN retries ran out (127 s under `.linux`), or the caller's own `connect` timeout. |
 | `ConnectionTimedOut` (read/write) | Data retransmissions ran out (`tcp_retries2`, 15), or window probes went unanswered as long. |
 | `HostUnreachable` | An ARP timeout, or a `reject` fault's unreachable signal (it aborts a connect at once; on an established connection it becomes the final error if retries run out). |
@@ -108,13 +113,17 @@ Without an application timeout, a read across a partition blocks. If nothing
 else can happen, the scheduler reports a deadlock, so a missing timeout is a
 finding, not a hang. Applications set timeouts the production way: a `connect`
 timeout, or `io.operateTimeout` around a read or write (`Batch` awaits are
-supported).
+supported). Scheduler waits round up to a clock tick, but an operation that
+has blocked still checks its original deadline before accepting readiness.
+The timeout wins when the wake is at or after that deadline; late reads do
+not consume data, and late writes do not consume send-buffer capacity. An
+already-ready batch operation may complete immediately with a zero timeout.
 
 ### Close, Kill, And Crash
 
 - `close` sends buffered data and a `FIN`; the kernel finishes the connection
   after the application lets go. Closing over unread data sends an `RST`
-  instead.
+  instead, and so does data that arrives after the close.
 - A process kill closes every socket that process held, the same way.
   The `FIN` crosses the fabric, so it waits behind a partition like any packet.
 - A disk crash is a machine crash: sockets vanish without sending anything.
@@ -219,8 +228,7 @@ asked. `control.network.recordNetstat(reason)` records one on demand.
 
 `Endpoint(Message)` stays experimental. It sends typed values over per-path
 queues and obeys the same fault handles (`drop` and `reject` discard, clogs
-and `hold` delay, and `slow` adds directed latency, jitter, and loss), but it
-has no wire, no flow control, and no connection lifecycle. raftz
+and `hold` delay, and `slow` adds directed latency, jitter, and loss), but it has no wire, no flow control, and no connection lifecycle. raftz
 builds cluster tests on it; it is not promoted to a stable surface. Retaining
 it requires the contract below.
 
@@ -243,8 +251,8 @@ virtual time. `awaitDelivery()` is the explicit harness-driver operation: it
 advances time to this endpoint's own next delivery, or returns null without
 advancing when no packet has a finite delivery time. An indefinite hold can
 therefore return null while messages remain queued; healing the hold makes
-them eligible again. 0.10 removed `receive()`, which
-could advance time to a delivery for any endpoint on the bus.
+them eligible again. 0.10 removed `receive()`, which could advance time to a
+delivery for any endpoint on the bus.
 
 Migration path: keep the protocol's state machine and its message type, add a
 codec, and carry the encoded messages over `std.Io.net` streams between

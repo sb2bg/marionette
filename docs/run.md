@@ -74,10 +74,13 @@ Optional spec fields:
 - `capture: fn (*SimCase(App), std.mem.Allocator) !Outcome` extracts an
   outcome from the app state when the scenario returns. `H.runCapture` returns
   the report and the outcome; an outcome with `deinit` owns its allocations.
+  Capture runs in every execution, replay included, so its errors and
+  recordings are part of the run; other entry points discard the outcome.
 - `Input: type` makes the scenario parameterized. Pass `.input` in the run
   options and read it with `H.input()` from `init`, the scenario, checks, or
   `capture`. It is recorded as the `harness.input` run attribute, so replay and
-  capsule reduction decode the same input.
+  capsule reduction decode the same input. Supplying that attribute yourself
+  fails with `ReservedRunAttribute`.
 
 ### Failing From A Task
 
@@ -100,6 +103,12 @@ reruns exactly the seed passed as `zig build test -Dmarionette-seed=<seed>`,
 and `mar.repro.identity(repro, sut)` builds a `ReplayIdentity` from the
 consumer's Git revision. A small executable around `mar.cli.run(H, ...)` gives
 `rerun <seed>`, `replay <capsule.json>`, and `reduce <capsule.json>` commands.
+`rerun` uses the harness's own simulation options; a harness with an `Input`
+type also takes `--input <json>`, the run's `harness.input` attribute.
+`replay` and `reduce` read the input from the capsule. `rerun` exits 1 when
+the run fails. `replay` exits 0 when the capsule's recorded result reproduces,
+including a recorded failure, and 1 when it does not: a run that now passes,
+fails differently, or diverges. Usage and input errors exit 2.
 
 ### Cleanup
 
@@ -261,8 +270,8 @@ naming a `TraceFocus`: `node:<id>` (`node=`, `host=`, `from=`, `to=`, `owner=`),
 Set `SimulateOptions.strict_capabilities = true` to fail a run as
 `unsupported_operation` when application code touches an operation the
 simulator does not model, even if the application handles the error. A passing
-run then cannot depend on an unmodeled fallback. `error_name` names the
-operation.
+run then cannot depend on an unmodeled fallback. This includes the initializer
+and an error it returns. `error_name` names the operation.
 
 Without the option, the operation fails as it would on a host without the
 feature and the trace records `io.unmodeled`. That keeps intentional

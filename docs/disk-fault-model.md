@@ -7,7 +7,7 @@ capability underneath that backend.
 
 ## Portable v2
 
-The current contract is `portable_v2`, model revision `3`. Its constants are
+The current contract is `portable_v2`, model revision `6`. Its constants are
 `mar.disk_semantic_contract` and `mar.disk_semantic_version`. Each simulated
 disk records a `disk.model` event containing the contract, version, sector
 size, tear model, reorder model, and lifecycle policy
@@ -65,7 +65,14 @@ claim. In particular, `rename` cannot stand in for a missing file sync.
 Revision 2 applied torn prefixes before pending length changes, which could
 erase a later write even without a reorder fault. Revision 3 preserves their
 issue order unless a reorder fault reverses the surviving operations.
-Revision-2 capsules replay only on their original pinned build.
+Revision 4 excludes the sector adapter’s internal read for a partial write
+from read-error and corrupt-read injection. Application reads still draw
+both faults. Revision 5 (0.10.1) checks room for a whole write before
+zero-filling a gap past end of file, and directory handles stat the
+directory they opened rather than whatever their path now names. Revision 6
+(0.11) damages every byte of a corrupt sector and tears a torn write at a
+seeded sector boundary. Earlier capsules replay on their original pinned
+builds.
 
 ### Crash outcomes
 
@@ -124,9 +131,8 @@ defer result.deinit();
 ```
 
 Sweep counts and requirements include only the sweep's tracked requests.
-Unrelated crashes in setup, recovery, or other storage domains do not count;
+Unrelated crashes in setup or recovery and replacement requests do not count;
 `crashEffects(trace)` still counts every crash in the supplied trace.
-
 ## Storage Domains
 
 A storage domain is one simulated disk: one namespace and one crash domain.
@@ -224,7 +230,13 @@ not enforced.
 `setLength` extension is zero-filled by the disk authority. It is one pending
 data operation, not a series of independently fallible sector writes.
 Extension allocates like a write, so under `capacity_bytes` it fails with
-`NoSpaceLeft`; `File.setLength` reports that as `FileTooBig`.
+`NoSpaceLeft`; `File.setLength` reports that as `FileTooBig`. A write that
+starts past end of file zero-fills the gap only after checking room for the
+gap and the payload together, so a write that does not fit changes nothing.
+
+A directory handle stats the directory it opened. If that directory is
+removed and its path reused, the handle reports `AccessDenied`, as a deleted
+file's handle does, rather than the replacement.
 
 ## Faults
 
@@ -316,7 +328,17 @@ Simulated `std.Io` supports:
   `File.Atomic.replace` and `link`;
 - `createDir`, `createDirPath`, `openDir`, iteration, `deleteDir`,
   `deleteTree`, and directory sync through a directory opened with
-  `allow_directory`.
+  `allow_directory`;
+- `realPath` and `realPathFile`, which return absolute paths under the logical
+  root `/`. The current directory is the root.
+
+Concurrent operations serialize the way a POSIX kernel does. Writes and length
+changes to one file run one at a time, as under a per-inode write lock, so a
+partial-sector write's read, merge, and write-back never interleaves with
+another write; reads do not wait for them. Streaming reads, streaming writes,
+and seeks on one open handle run one at a time, as under the file position
+lock, so each starts from the position the previous one left. An uncontended
+operation never waits and records nothing extra.
 
 Operations the model does not provide fail as a host without the feature
 would, never with a misleading `FileNotFound`:
@@ -325,7 +347,7 @@ would, never with a misleading `FileNotFound`:
 | --- | --- |
 | Creating a symbolic link | `PermissionDenied`, as on a filesystem without them |
 | `readLink` | `NotLink` for an existing path, `FileNotFound` otherwise |
-| Hard links, `realPath` | `OperationUnsupported` |
+| Hard links | `OperationUnsupported` |
 | Changing ownership | `PermissionDenied`; `stat` reports no owner |
 | Memory maps | `AccessDenied` |
 | Zero-copy file-to-file and file-to-socket transfer | `Unimplemented`, so the standard writer falls back to reading and writing |

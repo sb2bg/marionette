@@ -1196,10 +1196,6 @@ pub const Engine = struct {
     }
 
     fn acceptSyn(self: *Engine, listener: *Listener, segment: *const Segment) void {
-        var embryonic: usize = 0;
-        for (self.connections.values()) |conn| {
-            if (conn.listener == listener.id and conn.state == .syn_received) embryonic += 1;
-        }
         if (listener.accept_queue.items.len >= listener.backlog) {
             // Linux drops the SYN when the accept queue is full; the client
             // retransmits and may succeed once the application accepts.
@@ -1279,6 +1275,19 @@ pub const Engine = struct {
 
         if (conn.state == .syn_received) {
             if (segment.ack != 1) return;
+            if (conn.listener) |listener_id| {
+                if (self.listeners.get(listener_id)) |listener| {
+                    if (listener.accept_queue.items.len >= listener.backlog) {
+                        // Linux drops the handshake's final ACK while the
+                        // accept queue is full (ListenOverflows). The
+                        // connection stays half-open and retransmits its
+                        // SYN-ACK; the client's answering ACK completes it
+                        // once the application accepts.
+                        self.world().record("tcp.ack_drop conn={} sock={} reason=backlog_full accept_queue={}", .{ conn.id, listener.id, listener.accept_queue.items.len }) catch {};
+                        return;
+                    }
+                }
+            }
             conn.snd_una = 1;
             conn.retries = 0;
             self.sampleRtt(conn, segment.ack);
@@ -1373,7 +1382,20 @@ pub const Engine = struct {
             return;
         }
         switch (conn.state) {
-            .established, .fin_wait_1, .fin_wait_2 => {},
+            .established => {},
+            .fin_wait_1, .fin_wait_2 => if (conn.orphan or conn.read_shutdown) {
+                // New data for a socket that can no longer read it: Linux
+                // resets the connection (TCPAbortOnData), so the peer's
+                // write fails after one round trip.
+                if (segment.seq + segment.payload.len > conn.rcv_nxt) {
+                    if (conn.handle != null) {
+                        conn.err = .reset;
+                        conn.terminal = .reset;
+                    }
+                    self.resetConnection(conn, if (conn.orphan) "data_after_close" else "data_after_shutdown");
+                    return;
+                }
+            },
             else => {
                 // Data after our side saw the FIN, or on a dying socket.
                 self.sendAck(conn);

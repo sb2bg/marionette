@@ -43,7 +43,7 @@ test "011: hosts use the same local paths independently" {
     }
     // Each domain announces itself with its hosts.
     try mar.expectTraceContains(world.traceBytes(), "disk.model domain=0 contract=portable_v2");
-    try mar.expectTraceContains(world.traceBytes(), "disk.model domain=2 contract=portable_v2 version=3 sector_size=4 torn_write=sector_prefix reorder=crash_global_reverse lifecycle=identity_pending hosts=4");
+    try mar.expectTraceContains(world.traceBytes(), "disk.model domain=2 contract=portable_v2 version=6 sector_size=4 torn_write=sector_prefix reorder=crash_global_reverse lifecycle=identity_pending hosts=4");
 }
 
 test "011: crashing host A leaves B and C alive with their storage intact" {
@@ -98,7 +98,7 @@ test "011: explicitly shared hosts fail together as declared" {
     try mar.expectTraceContains(world.traceBytes(), "process.kill node=1 reason=disk_crash");
     try mar.expectTraceContains(world.traceBytes(), "process.kill node=2 reason=disk_crash");
     try std.testing.expect(std.mem.indexOf(u8, world.traceBytes(), "process.kill node=0 reason=disk_crash") == null);
-    try mar.expectTraceContains(world.traceBytes(), "disk.model domain=1 contract=portable_v2 version=3 sector_size=4 torn_write=sector_prefix reorder=crash_global_reverse lifecycle=identity_pending hosts=6");
+    try mar.expectTraceContains(world.traceBytes(), "disk.model domain=1 contract=portable_v2 version=6 sector_size=4 torn_write=sector_prefix reorder=crash_global_reverse lifecycle=identity_pending hosts=6");
 }
 
 test "011: storage layouts are validated and capsules record them" {

@@ -57,16 +57,20 @@ less_than=<u64> value=<u64>`. The site is the same identity the decision tape
 records, such as `disk.fault.crash_lost_write` or `network.typed_drop`.
 Version 5 also adds `io.fault_effect node=<u64> incarnation=<u64>
 operation=<std.Io operation> cause=<disk error> error=<std.Io error>
-fault_event=<u64|none> decision=<u64|none>` when a fault-induced disk error
-reaches application code, and `io.unmodeled operation=<name> node=<u64>
+fault_event=<u64> decision=<u64|none>` when a fault-induced disk error
+(`ReadError`, `WriteError`, or `DiskCrashed`) reaches application code; a
+capacity `NoSpaceLeft` is not a fault effect and records none. It also adds
+`io.unmodeled operation=<name> node=<u64>
 incarnation=<u64> strict=<bool>` when code touches an operation the simulator
 does not model. Version 4 capsules are rejected.
 
 `record(fmt, args)` validates its literal format text at compile time: the
 event name and keys must be literal and valid, and every field must be
-`key=value`. `{s}` string arguments are written with the escaping below, so an
-ordinary string value cannot break the grammar; other values must format
-without spaces, `=`, or control bytes, and an empty value is still invalid.
+`key=value`; literal values may not contain `%`, which is reserved for escapes.
+`{s}` string arguments are written with the escaping below, so no string value
+breaks the grammar: a field whose value is only placeholders that all format
+to nothing, such as `key={s}{s}` with two empty strings, is written as `%`.
+Other values must format without spaces, `=`, or control bytes.
 
 Every later line is one event:
 
@@ -109,6 +113,8 @@ Rules:
   Text values are percent-encoded byte-by-byte for ambiguous bytes: space,
   `=`, `%`, `\`, ASCII control bytes, and non-ASCII bytes become `%HH`.
   Existing unambiguous ASCII such as `scenario:smoke` remains readable.
+  An empty text value is written as a lone `%` (`path=%`). Escaping writes `%`
+  only as the start of a `%HH` triple, so the lone `%` is unambiguous.
 - Run attributes encode the Marionette scalar type in the value text:
   `string:<escaped-text>`, `int:<i64>`, `uint:<u64>`, `bool:<true|false>`, or
   `float:<f64>`.
@@ -159,9 +165,13 @@ Rules:
   framed bytes and `io.net.delivery_error` when a delivery-time topology fault
   is translated into a stream error.
 - Logical process lifecycle records use `process.kill node=<u64> reason=<literal>`
-  and `process.restart node=<u64>`.
+  and `process.restart node=<u64>`. Reasons are `manual` (the harness killed
+  it), `restart` (the kill before a harness restart), `auto_crash` (process
+  dynamics), `disk_crash` (part of a machine crash), and `run_end` (the
+  runner's teardown of managed processes after the scenario). Fault coverage
+  does not count `disk_crash` or `run_end`.
 - Simulated disks begin with
-  `disk.model contract=portable_v2 version=3 sector_size=<u64> torn_write=sector_prefix reorder=crash_global_reverse lifecycle=identity_pending`.
+  `disk.model contract=portable_v2 version=6 sector_size=<u64> torn_write=sector_prefix reorder=crash_global_reverse lifecycle=identity_pending`.
   A disk crash publishes all fault choices, per-metadata then per-data
   classifications (`disk.crash_metadata`, then `disk.crash_write` and
   `disk.crash_set_length`), its summary, and process-kill records
@@ -208,8 +218,9 @@ print as `10.0.0.1:7000` or `[fd00::1]:7000`.
 - `tcp.listen`, `tcp.listen_close`, `tcp.connect`, `tcp.accept`,
   `tcp.state conn=<id> host=<node> state=<SYN_SENT|SYN_RECV|ESTABLISHED|FIN_WAIT1|FIN_WAIT2|CLOSING|TIME_WAIT|CLOSE_WAIT|LAST_ACK|CLOSED>`,
   `tcp.retransmit conn=<id> seq=<u64> attempt=<u8> rto_ns=<ns>`,
-  `tcp.fast_retransmit`, `tcp.window_probe`, `tcp.syn_drop`, `tcp.reset
-  reason=<text>`, `tcp.error error=<refused|reset|timed_out|host_unreachable|...>`,
+  `tcp.fast_retransmit`, `tcp.window_probe`, `tcp.syn_drop`,
+  `tcp.ack_drop conn=<id> sock=<listener id> reason=backlog_full accept_queue=<u64>`,
+  `tcp.reset reason=<text>`, `tcp.error error=<refused|reset|timed_out|host_unreachable|...>`,
   `tcp.timeout`, `tcp.fin_wait2_timeout`, and `tcp.machine_crash host=<node>`.
 - `network.fault fault=<id> kind=<partition|isolate|cut|degrade|link|clog|auto_partition|auto_clog>
   mode=<drop|hold|slow|reject> paths=<u64> delay_ns=<ns> until_ns=<ns|0>`,

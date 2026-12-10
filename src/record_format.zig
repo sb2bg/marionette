@@ -2,6 +2,8 @@
 //! compile time into literal text and placeholders, rejects literal text that
 //! could not form a valid trace payload, and writes `{s}` string arguments
 //! with trace escaping, so an ordinary string value cannot break trace syntax.
+//! A field whose value is made only of placeholders and formats to nothing is
+//! written as `empty_text`.
 
 const std = @import("std");
 
@@ -11,6 +13,10 @@ pub const Segment = struct {
     text: []const u8,
     /// Argument index for placeholders.
     arg: usize = 0,
+    /// On the first of a run of placeholders that forms a field's entire
+    /// value, the run's length. If they all format to nothing, the field is
+    /// written as `empty_text`.
+    group_len: usize = 0,
 
     pub const Kind = enum { literal, value, escaped };
 };
@@ -48,6 +54,11 @@ pub fn segments(comptime fmt: []const u8, comptime Args: type) []const Segment {
         var shape: []const u8 = "";
         var next_arg: usize = 0;
         var index: usize = 0;
+        // Placeholder runs that form a whole field value: start index in
+        // `result` and length.
+        var groups: []const [2]usize = &.{};
+        var group_start: ?usize = null;
+        var group_len: usize = 0;
         while (index < fmt.len) {
             const char = fmt[index];
             if (char == '{' and index + 1 < fmt.len and fmt[index + 1] == '{') {
@@ -75,6 +86,14 @@ pub fn segments(comptime fmt: []const u8, comptime Args: type) []const Segment {
             if (spec.len != 0 and (spec[0] == '[' or std.ascii.isDigit(spec[0])))
                 @compileError("record formats take positional placeholders only: " ++ fmt);
             if (next_arg >= types.len) @compileError("record format has more placeholders than arguments: " ++ fmt);
+            if (literal.len != 0 and literal[literal.len - 1] == '=') {
+                group_start = result.len + 1;
+                group_len = 1;
+            } else if (literal.len == 0 and group_start != null) {
+                group_len += 1;
+            } else {
+                group_start = null;
+            }
             if (literal.len != 0) result = result ++ &[_]Segment{.{ .kind = .literal, .text = literal }};
             literal = "";
             const escaped = std.mem.eql(u8, spec, "s") and isStringType(types[next_arg]);
@@ -83,6 +102,10 @@ pub fn segments(comptime fmt: []const u8, comptime Args: type) []const Segment {
                 .text = spec,
                 .arg = next_arg,
             }};
+            if (close + 1 == fmt.len or fmt[close + 1] == ' ') {
+                if (group_start) |start| groups = groups ++ &[_][2]usize{.{ start, group_len }};
+                group_start = null;
+            }
             shape = shape ++ "X";
             next_arg += 1;
             index = close + 1;
@@ -90,7 +113,10 @@ pub fn segments(comptime fmt: []const u8, comptime Args: type) []const Segment {
         if (literal.len != 0) result = result ++ &[_]Segment{.{ .kind = .literal, .text = literal }};
         if (next_arg != types.len) @compileError("record format has fewer placeholders than arguments: " ++ fmt);
         validateShape(fmt, shape);
-        return result;
+        var marked: [result.len]Segment = result[0..result.len].*;
+        for (groups) |group| marked[group[0]].group_len = group[1];
+        const final = marked;
+        return &final;
     }
 }
 
@@ -120,7 +146,8 @@ fn validateShape(comptime fmt: []const u8, comptime shape: []const u8) void {
             };
             if (value.len == 0) @compileError("record field has an empty value: " ++ fmt);
             for (value) |char| switch (char) {
-                '=', '\n', '\r', '\t', '\\' => @compileError("record field value has an invalid literal character: " ++ fmt),
+                // `%` is reserved for escapes and the empty marker.
+                '=', '%', '\n', '\r', '\t', '\\' => @compileError("record field value has an invalid literal character: " ++ fmt),
                 else => {},
             };
         }
@@ -129,6 +156,9 @@ fn validateShape(comptime fmt: []const u8, comptime shape: []const u8) void {
 
 const hex = "0123456789ABCDEF";
 
+/// The trace value of an empty string. Escaping writes `%` only as the start
+/// of a `%HH` triple, so a lone `%` value cannot come from any other text.
+pub const empty_text = "%";
 /// `segments` has already checked the literal grammar. Nonempty escaped
 /// strings and these unpadded scalar formats cannot introduce an invalid
 /// field. Empty strings, custom formatters, characters, and width/alignment
@@ -163,8 +193,22 @@ fn isPlain(byte: u8) bool {
     };
 }
 
-/// Append one record payload to `list`. Empty escaped strings write nothing,
-/// so payload validation still rejects the empty value.
+/// Whether every placeholder in a whole-value run formats to nothing.
+fn groupEmpty(comptime group: []const Segment, args: anytype) bool {
+    inline for (group) |part| switch (part.kind) {
+        .literal => unreachable,
+        .value => if (std.fmt.count("{" ++ part.text ++ "}", .{args[part.arg]}) != 0) return false,
+        .escaped => {
+            const bytes: []const u8 = args[part.arg];
+            if (bytes.len != 0) return false;
+        },
+    };
+    return true;
+}
+
+/// Append one record payload to `list`. A field whose placeholders all format
+/// to nothing is written as `empty_text`; an empty string beside other text
+/// writes nothing.
 pub fn appendRecord(
     list: *std.ArrayList(u8),
     allocator: std.mem.Allocator,
@@ -172,21 +216,38 @@ pub fn appendRecord(
     args: anytype,
 ) std.mem.Allocator.Error!void {
     const parts = comptime segments(fmt, @TypeOf(args));
-    inline for (parts) |part| switch (part.kind) {
+    inline for (parts, 0..) |part, i| {
+        if (part.group_len != 0 and groupEmpty(parts[i..][0..part.group_len], args))
+            try list.appendSlice(allocator, empty_text);
+        try appendPart(list, allocator, part, args);
+    }
+}
+
+fn appendPart(
+    list: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    comptime part: Segment,
+    args: anytype,
+) std.mem.Allocator.Error!void {
+    switch (part.kind) {
         .literal => try list.appendSlice(allocator, part.text),
         .value => try list.print(allocator, "{" ++ part.text ++ "}", .{args[part.arg]}),
         .escaped => try appendEscaped(list, allocator, args[part.arg]),
-    };
+    }
 }
 
 /// Write one record payload to a fixed writer.
 pub fn writeRecord(writer: *std.Io.Writer, comptime fmt: []const u8, args: anytype) std.Io.Writer.Error!void {
     const parts = comptime segments(fmt, @TypeOf(args));
-    inline for (parts) |part| switch (part.kind) {
-        .literal => try writer.writeAll(part.text),
-        .value => try writer.print("{" ++ part.text ++ "}", .{args[part.arg]}),
-        .escaped => try writeEscaped(writer, args[part.arg]),
-    };
+    inline for (parts, 0..) |part, i| {
+        if (part.group_len != 0 and groupEmpty(parts[i..][0..part.group_len], args))
+            try writer.writeAll(empty_text);
+        switch (part.kind) {
+            .literal => try writer.writeAll(part.text),
+            .value => try writer.print("{" ++ part.text ++ "}", .{args[part.arg]}),
+            .escaped => try writeEscaped(writer, args[part.arg]),
+        }
+    }
 }
 
 /// Copy ordinary text in spans instead of growing/checking the list per byte.
@@ -243,4 +304,38 @@ test "record format keeps non-string specifiers and literal braces" {
     const Kind = enum { put, get };
     try appendRecord(&list, std.testing.allocator, "app.op kind={s} set={{a}} x={d}", .{ @tagName(Kind.put), 3 });
     try std.testing.expectEqualStrings("app.op kind=put set={a} x=3", list.items);
+}
+
+test "record format writes an empty whole value as the empty marker" {
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(std.testing.allocator);
+    try appendRecord(&list, std.testing.allocator, "app.put key={s} value={s}", .{ "", "v" });
+    try std.testing.expectEqualStrings("app.put key=% value=v", list.items);
+
+    // Inside a larger value an empty string adds nothing.
+    list.clearRetainingCapacity();
+    try appendRecord(&list, std.testing.allocator, "app.put key=k{s} tag={s}x", .{ "", "" });
+    try std.testing.expectEqualStrings("app.put key=k tag=x", list.items);
+
+    var buffer: [64]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    try writeRecord(&writer, "app.put key={s}", .{""});
+    try std.testing.expectEqualStrings("app.put key=%", writer.buffered());
+}
+
+test "record format decides the empty marker for the whole field" {
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(std.testing.allocator);
+    try appendRecord(&list, std.testing.allocator, "app.put key={s}{s} next={s}{s}", .{ "", "", "", "b" });
+    try std.testing.expectEqualStrings("app.put key=% next=b", list.items);
+
+    list.clearRetainingCapacity();
+    const none: ?[]const u8 = "";
+    try appendRecord(&list, std.testing.allocator, "app.put key={?s} n={}{s}", .{ none, @as(u8, 0), "" });
+    try std.testing.expectEqualStrings("app.put key=% n=0", list.items);
+
+    var buffer: [64]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    try writeRecord(&writer, "app.put key={s}{s}", .{ "", "" });
+    try std.testing.expectEqualStrings("app.put key=%", writer.buffered());
 }

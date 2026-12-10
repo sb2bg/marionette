@@ -117,8 +117,9 @@ pub const FaultCoverage = struct {
         } else if (std.mem.eql(u8, name, "process.kill")) {
             // A disk crash restarts every process; those kills are part of
             // the crash, so a crash with nothing pending is a clean restart.
+            // `run_end` is the runner's teardown of managed processes.
             const reason = event.field("reason") orelse return error.InvalidTraceEvent;
-            if (!std.mem.eql(u8, reason, "disk_crash")) self.process_kills += 1;
+            if (!std.mem.eql(u8, reason, "disk_crash") and !std.mem.eql(u8, reason, "run_end")) self.process_kills += 1;
         } else if (std.mem.startsWith(u8, name, "allocation.")) {
             if (!std.mem.eql(u8, event.field("status") orelse return, "fail")) return;
             // Overflow and unsupported in-place resizes are not injected.
@@ -190,8 +191,8 @@ pub fn crashEffects(trace_bytes: []const u8) TraceSummaryError!CrashEffects {
 }
 
 /// Internal sweep evidence: only crash summaries tied to the request
-/// identified by `run.crash_point`. Manual, replaced, setup, recovery, and
-/// other-domain requests have different (or absent) arming event ids.
+/// identified by `run.crash_point`. Manual, replaced, setup, and recovery
+/// requests have different (or absent) arming event ids.
 pub fn crashPointEffects(trace_bytes: []const u8) TraceSummaryError!CrashEffects {
     var effects: CrashEffects = .{};
     var armed_event: ?u64 = null;
@@ -587,6 +588,18 @@ test "trace summary: allocation failures roll back owned fields" {
         summarizeAllocationFailureSweep,
         .{},
     );
+}
+
+test "trace summary: teardown and crash kills are not process faults" {
+    const trace =
+        "event=0 process.kill node=0 reason=manual\n" ++
+        "event=1 process.kill node=1 reason=auto_crash\n" ++
+        "event=2 process.kill node=0 reason=disk_crash\n" ++
+        "event=3 process.kill node=0 reason=run_end\n" ++
+        "event=4 process.kill node=1 reason=run_end\n";
+    var summary = try summarize(std.testing.allocator, trace);
+    defer summary.deinit();
+    try std.testing.expectEqual(@as(u64, 2), summary.faults.process_kills);
 }
 
 test "trace summary: rejects malformed event prefix" {

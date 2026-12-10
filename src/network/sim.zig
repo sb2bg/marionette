@@ -1494,7 +1494,7 @@ fn TypedRuntime(comptime Payload: type) type {
             if (shared.tcp != null) {
                 for (shared.registry.faults.items) |*fault| {
                     if (fault.mode != .slow or !fault.covers(path)) continue;
-                    latency_ns = std.math.add(clock_module.Duration, latency_ns, fault.delay_ns) catch return error.ClockOverflow;
+                    latency_ns = std.math.add(clock_module.Duration, latency_ns, fault.delay_ns) catch return error.InvalidDuration;
                     if (fault.jitter_ns > 0) {
                         const tick = shared.world.clock().tick_ns;
                         const max_ticks = fault.jitter_ns / tick;
@@ -1502,7 +1502,7 @@ fn TypedRuntime(comptime Payload: type) type {
                             try shared.world.chooseU64("network.typed_degrade_latency")
                         else
                             try shared.world.chooseIntLessThan("network.typed_degrade_latency", u64, max_ticks + 1);
-                        latency_ns = std.math.add(clock_module.Duration, latency_ns, ticks * tick) catch return error.ClockOverflow;
+                        latency_ns = std.math.add(clock_module.Duration, latency_ns, ticks * tick) catch return error.InvalidDuration;
                     }
                     if (fault.drop_rate.numerator > 0) {
                         const roll = try shared.world.chooseIntLessThan("network.typed_degrade_drop", u32, fault.drop_rate.denominator);

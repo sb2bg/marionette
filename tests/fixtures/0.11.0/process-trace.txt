@@ -6,7 +6,7 @@ event=3 run.name value=managed%20lifecycle
 event=4 run.tag value=compatibility
 event=5 run.tag value=process
 event=6 run.attribute key=version value=uint:1
-event=7 disk.model contract=portable_v2 version=3 sector_size=4096 torn_write=sector_prefix reorder=crash_global_reverse lifecycle=identity_pending
+event=7 disk.model contract=portable_v2 version=6 sector_size=4096 torn_write=sector_prefix reorder=crash_global_reverse lifecycle=identity_pending
 event=8 world.run_for start_ns=0 duration_ns=1 end_ns=1
 event=9 disk.stat_dir op=0 path=state status=not_found latency_ns=1
 event=10 world.run_for start_ns=1 duration_ns=1 end_ns=2
@@ -72,5 +72,5 @@ event=69 network.lossiness drop_rate=0/1
 event=70 network.clog_faults path_clog_rate=0/1 path_clog_duration_ns=0
 event=71 network.partition_dynamics partition_rate=0/1 unpartition_rate=0/1 partition_stability_min_ns=0 unpartition_stability_min_ns=0
 event=72 network.liveness_restore core_count=2 restored_links=0 cleared_clogs=0 revived_nodes=0
-event=73 process.kill node=0 reason=manual
-event=74 process.kill node=1 reason=manual
+event=73 process.kill node=0 reason=run_end
+event=74 process.kill node=1 reason=run_end

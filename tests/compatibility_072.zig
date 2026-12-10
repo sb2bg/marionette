@@ -1,10 +1,10 @@
 //! Serialization fixtures. `fixtures/0.7.1` was captured before the 0.7.2
 //! cleanup under the `portable_v1` disk contract and is kept unchanged as
 //! historical evidence; `fixtures/0.8.3` is the same scenarios under
-//! `portable_v2`, and `fixtures/0.10.0` under trace format version 5, whose
-//! decision events name their choice site. `fixtures/0.11.0` advances the
-//! disk model revision to 3. Every difference between
-//! consecutive sets is classified below.
+//! `portable_v2` revision 2. `fixtures/0.8.3-revision3` preserves those
+//! scenarios under the corrected crash ordering. `fixtures/0.10.0` uses
+//! disk revision 4 and trace format version 5, whose decision events name
+//! their choice site and whose run-end teardown kills say `reason=run_end`. Each change between consecutive sets is classified below.
 const std = @import("std");
 const mar = @import("marionette");
 const examples = @import("examples");
@@ -176,13 +176,22 @@ test "0.8.3 compatibility: a portable_v1 capsule is rejected, not reinterpreted"
     );
 }
 
-/// 0.10 changes only the trace format: version 5 adds `site=<choice site>`
-/// as the first field of every `world.random_*` decision event. Removing that
-/// field and restoring the version 4 header must give the 0.8.3 bytes.
-fn expectOnlySiteFields(comptime file: []const u8) !void {
+/// These scenarios do not inject read faults. Reversing the model identity,
+/// trace-format, and teardown-kill reason changes must reproduce the released
+/// bytes exactly.
+fn expectClassified010Changes(comptime file: []const u8) !void {
     const allocator = std.testing.allocator;
-    const old = @embedFile("fixtures/0.8.3/" ++ file);
-    const new = @embedFile("fixtures/0.10.0/" ++ file);
+    const old = @embedFile("fixtures/0.8.3-revision3/" ++ file);
+    const current = @embedFile("fixtures/0.10.0/" ++ file);
+    const model = try std.mem.replaceOwned(u8, allocator, current, "contract=portable_v2 version=4", "contract=portable_v2 version=3");
+    defer allocator.free(model);
+    const compact = try std.mem.replaceOwned(u8, allocator, model, "\"disk_version\":4", "\"disk_version\":3");
+    defer allocator.free(compact);
+    const pretty = try std.mem.replaceOwned(u8, allocator, compact, "\"disk_version\": 4", "\"disk_version\": 3");
+    defer allocator.free(pretty);
+    // The runner's teardown kills were recorded as manual kills.
+    const new = try std.mem.replaceOwned(u8, allocator, pretty, "reason=run_end", "reason=manual");
+    defer allocator.free(new);
     var stripped: std.ArrayList(u8) = .empty;
     defer stripped.deinit(allocator);
     var sites: usize = 0;
@@ -214,10 +223,10 @@ fn expectOnlySiteFields(comptime file: []const u8) !void {
     if (std.mem.indexOf(u8, old, "world.random_") != null) try std.testing.expect(sites > 0);
 }
 
-test "0.10 compatibility: trace version 5 changes only decision site fields" {
+test "0.10 compatibility: fixtures change only the trace layout, disk revision, and teardown kills" {
     inline for (.{ "process", "reduced" }) |name| {
         inline for (.{ "-trace.txt", "-replay.json", "-manifest.json" }) |suffix| {
-            try expectOnlySiteFields(name ++ suffix);
+            try expectClassified010Changes(name ++ suffix);
         }
     }
 }
@@ -225,8 +234,40 @@ test "0.10 compatibility: trace version 5 changes only decision site fields" {
 test "0.11 compatibility: unchanged workloads differ only in disk revision" {
     inline for (.{ "process", "reduced" }) |name| {
         inline for (.{ "-trace.txt", "-replay.json", "-manifest.json" }) |suffix| {
-            const previous = @embedFile("fixtures/0.10.0/" ++ name ++ suffix);
+            const previous = @embedFile("fixtures/0.10.1/" ++ name ++ suffix);
             const current = @embedFile("fixtures/0.11.0/" ++ name ++ suffix);
+            const model = try std.mem.replaceOwned(u8, std.testing.allocator, current, "contract=portable_v2 version=6", "contract=portable_v2 version=5");
+            defer std.testing.allocator.free(model);
+            const compact = try std.mem.replaceOwned(u8, std.testing.allocator, model, "\"disk_version\":6", "\"disk_version\":5");
+            defer std.testing.allocator.free(compact);
+            const pretty = try std.mem.replaceOwned(u8, std.testing.allocator, compact, "\"disk_version\": 6", "\"disk_version\": 5");
+            defer std.testing.allocator.free(pretty);
+            try std.testing.expectEqualStrings(previous, pretty);
+        }
+    }
+}
+
+test "0.10.1 compatibility: unchanged workloads differ only in disk revision" {
+    inline for (.{ "process", "reduced" }) |name| {
+        inline for (.{ "-trace.txt", "-replay.json", "-manifest.json" }) |suffix| {
+            const previous = @embedFile("fixtures/0.10.0/" ++ name ++ suffix);
+            const current = @embedFile("fixtures/0.10.1/" ++ name ++ suffix);
+            const model = try std.mem.replaceOwned(u8, std.testing.allocator, current, "contract=portable_v2 version=5", "contract=portable_v2 version=4");
+            defer std.testing.allocator.free(model);
+            const compact = try std.mem.replaceOwned(u8, std.testing.allocator, model, "\"disk_version\":5", "\"disk_version\":4");
+            defer std.testing.allocator.free(compact);
+            const pretty = try std.mem.replaceOwned(u8, std.testing.allocator, compact, "\"disk_version\": 5", "\"disk_version\": 4");
+            defer std.testing.allocator.free(pretty);
+            try std.testing.expectEqualStrings(previous, pretty);
+        }
+    }
+}
+
+test "0.8.3 compatibility: unchanged workloads differ only in disk revision" {
+    inline for (.{ "process", "reduced" }) |name| {
+        inline for (.{ "-trace.txt", "-replay.json", "-manifest.json" }) |suffix| {
+            const previous = @embedFile("fixtures/0.8.3/" ++ name ++ suffix);
+            const current = @embedFile("fixtures/0.8.3-revision3/" ++ name ++ suffix);
             const model = try std.mem.replaceOwned(u8, std.testing.allocator, current, "contract=portable_v2 version=3", "contract=portable_v2 version=2");
             defer std.testing.allocator.free(model);
             const compact = try std.mem.replaceOwned(u8, std.testing.allocator, model, "\"disk_version\":3", "\"disk_version\":2");

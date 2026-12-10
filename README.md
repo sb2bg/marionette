@@ -164,7 +164,7 @@ boundaries and harness mistakes. That includes Marionette's own: a 5,000-case
 
 ## Install
 
-Marionette v0.11.0 requires Zig 0.17.x:
+Marionette v0.11.0 requires Zig 0.17 and is tested with Zig 0.17.1:
 
 ```sh
 zig fetch --save https://github.com/sb2bg/marionette/archive/refs/tags/v0.11.0.tar.gz

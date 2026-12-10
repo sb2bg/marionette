@@ -124,25 +124,6 @@ test "tcp_v1: connecting to a closed port is refused after one round trip" {
     try std.testing.expectEqual(@as(u64, 2 * ms), world.now());
 }
 
-test "tcp_v1: full-range TCP latency jitter preserves application timeouts" {
-    inline for (.{ false, true }) |degraded| {
-        var world = try mar.World.init(std.testing.allocator, .{ .seed = 7, .tick_ns = 1 });
-        defer world.deinit();
-        const sim = try world.simulate(.{ .network = .{ .nodes = 2 } });
-        const server_io = (try sim.envForNode(0)).io();
-        const client_io = (try sim.envForNode(1)).io();
-        try sim.control.network.setLatency(.{ .min_latency_ns = 0, .latency_jitter_ns = if (degraded) 0 else std.math.maxInt(u64) });
-        if (degraded) _ = try sim.control.network.degrade(1, 0, .{ .jitter_ns = std.math.maxInt(u64) });
-        var listener = try serverAddress(7000).listen(server_io, .{});
-        defer listener.deinit(server_io);
-        try std.testing.expectError(error.Timeout, serverAddress(7000).connect(client_io, .{
-            .mode = .stream,
-            .timeout = .{ .duration = .{ .raw = .fromNanoseconds(10), .clock = .awake } },
-        }));
-        try std.testing.expectEqual(@as(u64, 10), world.now());
-    }
-}
-
 const Pair = struct {
     sim: mar.Sim,
     server_io: std.Io,
@@ -496,9 +477,7 @@ test "tcp_v1: capsules record the network model and replay exactly" {
     const bytes = try mar.ReplayCapsule.encode(std.testing.allocator, &report, identity);
     defer std.testing.allocator.free(bytes);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\"semantics\":\"tcp_v1\"") != null);
-    const model_marker = try std.fmt.allocPrint(std.testing.allocator, "\"model_version\":{}", .{mar.net.semantic_version});
-    defer std.testing.allocator.free(model_marker);
-    try std.testing.expect(std.mem.indexOf(u8, bytes, model_marker) != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"model_version\":5") != null);
 
     var capsule = try mar.ReplayCapsule.decode(std.testing.allocator, bytes);
     defer capsule.deinit();
@@ -507,9 +486,11 @@ test "tcp_v1: capsules record the network model and replay exactly" {
     defer replay.deinit();
     try std.testing.expect(replay == .passed);
 
-    const changed = try std.mem.replaceOwned(u8, std.testing.allocator, bytes, model_marker, "\"model_version\":1");
-    defer std.testing.allocator.free(changed);
-    try std.testing.expectError(error.IncompatibleNetworkModel, mar.ReplayCapsule.decode(std.testing.allocator, changed));
+    inline for (.{ "\"model_version\":1", "\"model_version\":2", "\"model_version\":3", "\"model_version\":4" }) |old_model| {
+        const changed = try std.mem.replaceOwned(u8, std.testing.allocator, bytes, "\"model_version\":5", old_model);
+        defer std.testing.allocator.free(changed);
+        try std.testing.expectError(error.IncompatibleNetworkModel, mar.ReplayCapsule.decode(std.testing.allocator, changed));
+    }
 
     // A capsule written before 0.9 names no model and replays as legacy.
     const legacy = try std.mem.replaceOwned(u8, std.testing.allocator, bytes, "\"semantics\":\"tcp_v1\",", "");
@@ -517,43 +498,6 @@ test "tcp_v1: capsules record the network model and replay exactly" {
     var legacy_capsule = try mar.ReplayCapsule.decode(std.testing.allocator, legacy);
     defer legacy_capsule.deinit();
     try std.testing.expectEqual(mar.NetworkSemantics.legacy_v0, legacy_capsule.simulateOptions().network.?.semantics);
-}
-
-const TypedFaultApp = struct {
-    fn init(_: mar.Sim) @This() {
-        return .{};
-    }
-
-    fn scenario(case: *mar.SimCase(@This())) !void {
-        const sender = try case.sim.endpoint(u32, 0);
-        const receiver = try case.sim.endpoint(u32, 1);
-        try case.control().network.setLatency(.{ .min_latency_ns = 10 });
-        _ = try case.control().network.degrade(0, 1, .{ .delay_ns = 10, .jitter_ns = 20 });
-        _ = try case.control().network.cut(0, 1, .{ .mode = .hold, .duration_ns = 20 });
-        try sender.send(1, 1);
-        try sender.send(1, 2);
-        try std.testing.expectEqual(@as(u32, 1), (try receiver.awaitDelivery()).?.message);
-        try std.testing.expectEqual(@as(u32, 2), (try receiver.awaitDelivery()).?.message);
-    }
-};
-
-test "endpoint: composed faults record and replay through a capsule" {
-    const H = mar.Harness(.{
-        .init = TypedFaultApp.init,
-        .scenario = TypedFaultApp.scenario,
-        .simulate = mar.World.SimulateOptions{ .network = .{ .nodes = 2 } },
-    });
-    var report = try H.run(std.testing.allocator, .{ .seed = 0xFA017, .tick_ns = 10 });
-    defer report.deinit();
-    try std.testing.expect(report == .passed);
-    const identity: mar.ReplayIdentity = .{ .build = "typed-faults", .sut = "endpoint" };
-    const bytes = try mar.ReplayCapsule.encode(std.testing.allocator, &report, identity);
-    defer std.testing.allocator.free(bytes);
-    var capsule = try mar.ReplayCapsule.decode(std.testing.allocator, bytes);
-    defer capsule.deinit();
-    var replay = try H.replay(std.testing.allocator, &capsule, identity);
-    defer replay.deinit();
-    try std.testing.expect(replay == .passed);
 }
 
 test "tcp_v1: closing over unread data resets the peer" {
@@ -685,4 +629,209 @@ test "tcp_v1: a window probe recovers a lost window update" {
     try std.testing.expectEqual(@as(?anyerror, null), flood.write_error);
     try std.testing.expectEqual(@as(usize, Flood.total), received);
     try std.testing.expect(std.mem.indexOf(u8, world.traceBytes(), "tcp.window_probe conn=2") != null);
+}
+
+test "tcp_v1: full-range TCP latency jitter preserves application timeouts" {
+    inline for (.{ false, true }) |degraded| {
+        var world = try mar.World.init(std.testing.allocator, .{ .seed = 7, .tick_ns = 1 });
+        defer world.deinit();
+        const sim = try world.simulate(.{ .network = .{ .nodes = 2 } });
+        const server_io = (try sim.envForNode(0)).io();
+        const client_io = (try sim.envForNode(1)).io();
+        try sim.control.network.setLatency(.{ .min_latency_ns = 0, .latency_jitter_ns = if (degraded) 0 else std.math.maxInt(u64) });
+        if (degraded) _ = try sim.control.network.degrade(1, 0, .{ .jitter_ns = std.math.maxInt(u64) });
+        var listener = try serverAddress(7000).listen(server_io, .{});
+        defer listener.deinit(server_io);
+        try std.testing.expectError(error.Timeout, serverAddress(7000).connect(client_io, .{
+            .mode = .stream,
+            .timeout = .{ .duration = .{ .raw = .fromNanoseconds(10), .clock = .awake } },
+        }));
+        try std.testing.expectEqual(@as(u64, 10), world.now());
+    }
+}
+
+test "tcp_v1: idle time between writes is not sampled as round-trip time" {
+    var world = try mar.World.init(std.testing.allocator, .{ .seed = 1, .tick_ns = 1 * ms });
+    defer world.deinit();
+    const sim = try world.simulate(.{ .network = .{ .nodes = 2, .semantics = .tcp_v1 } });
+    try sim.control.network.setLatency(.{ .min_latency_ns = 1 * ms });
+    const server_io = (try sim.envForNode(0)).io();
+    const client_io = (try sim.envForNode(1)).io();
+    const address = mar.AnyNetworkControl.hostIp4(0, 7000);
+    var listener = try address.listen(server_io, .{});
+    const client = try address.connect(client_io, .{ .mode = .stream, .protocol = .tcp });
+    const server = try listener.accept(server_io);
+    var buffer: [64]u8 = undefined;
+
+    try writeAll(client_io, client, "first");
+    _ = try read(server_io, server, &buffer);
+    try sim.control.runFor(10 * s);
+    try writeAll(client_io, client, "second");
+    _ = try read(server_io, server, &buffer);
+    try sim.control.runFor(1 * s);
+
+    // Each segment's own ACK samples a 2 ms round trip, so the first
+    // retransmission waits the 200 ms minimum, not the 10 s of think time.
+    const fault = try sim.control.network.partition(&.{0}, &.{1}, .{});
+    try writeAll(client_io, client, "third");
+    try sim.control.runFor(1 * s);
+    try sim.control.network.healFault(fault);
+    try mar.expectTraceContains(world.traceBytes(), "tcp.retransmit conn=2 seq=12 attempt=1 rto_ns=400000000");
+
+    client.close(client_io);
+    server.close(server_io);
+    listener.deinit(server_io);
+}
+
+const TypedFaultApp = struct {
+    fn init(_: mar.Sim) @This() {
+        return .{};
+    }
+
+    fn scenario(case: *mar.SimCase(@This())) !void {
+        const sender = try case.sim.endpoint(u32, 0);
+        const receiver = try case.sim.endpoint(u32, 1);
+        try case.control().network.setLatency(.{ .min_latency_ns = 10 });
+        _ = try case.control().network.degrade(0, 1, .{ .delay_ns = 10, .jitter_ns = 20 });
+        _ = try case.control().network.cut(0, 1, .{ .mode = .hold, .duration_ns = 20 });
+        try sender.send(1, 1);
+        try sender.send(1, 2);
+        try std.testing.expectEqual(@as(u32, 1), (try receiver.awaitDelivery()).?.message);
+        try std.testing.expectEqual(@as(u32, 2), (try receiver.awaitDelivery()).?.message);
+    }
+};
+
+test "endpoint: composed faults record and replay through a capsule" {
+    const simulate: mar.World.SimulateOptions = .{ .network = .{ .nodes = 2 } };
+    var report = try mar.runSimCase(.{
+        .allocator = std.testing.allocator,
+        .seed = 0xFA017,
+        .tick_ns = 10,
+        .init = TypedFaultApp.init,
+        .scenario = TypedFaultApp.scenario,
+        .simulate = simulate,
+    });
+    defer report.deinit();
+    try std.testing.expect(report == .passed);
+    const identity: mar.ReplayIdentity = .{ .build = "typed-faults", .sut = "endpoint" };
+    const bytes = try mar.ReplayCapsule.encode(std.testing.allocator, &report, identity);
+    defer std.testing.allocator.free(bytes);
+    var capsule = try mar.ReplayCapsule.decode(std.testing.allocator, bytes);
+    defer capsule.deinit();
+    var replay = try mar.replaySimCase(.{ .allocator = std.testing.allocator, .init = TypedFaultApp.init, .scenario = TypedFaultApp.scenario }, &capsule, identity);
+    defer replay.deinit();
+    try std.testing.expect(replay == .passed);
+}
+
+const ClosingRead = struct {
+    io: std.Io,
+    stream: std.Io.net.Stream,
+    err: ?anyerror = null,
+    count: ?usize = null,
+    fn run(self: *@This()) void {
+        var bytes: [8]u8 = undefined;
+        var data: [1][]u8 = .{&bytes};
+        const result = self.io.operateTimeout(.{ .net_read = .{ .socket_handle = self.stream.socket.handle, .data = &data } }, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } }) catch |err| {
+            self.err = err;
+            return;
+        };
+        self.count = (result.net_read catch |err| {
+            self.err = err;
+            return;
+        }).data_len;
+    }
+};
+test "tcp_v1 close: closing a socket wakes its pending timed read" {
+    if (!fibers) return error.SkipZigTest;
+    var world = try newWorld(90);
+    defer world.deinit();
+    var pair = try Pair.init(&world, .{ .nodes = 2 });
+    defer pair.listener.deinit(pair.server_io);
+    defer pair.server.close(pair.server_io);
+    var reader: ClosingRead = .{ .io = pair.client_io, .stream = pair.client };
+    var future = try std.Io.concurrent(pair.client_io, ClosingRead.run, .{&reader});
+    defer future.cancel(pair.client_io);
+    try std.Io.sleep(pair.harness_io, .fromNanoseconds(5 * ms), .awake);
+    const closed_at = world.now();
+    pair.client.close(pair.client_io);
+    future.await(pair.client_io);
+    try std.testing.expectEqual(@as(?anyerror, error.SocketUnconnected), reader.err);
+    try std.testing.expectEqual(closed_at, world.now());
+}
+test "tcp_v1 close: receive shutdown wakes its pending timed read" {
+    if (!fibers) return error.SkipZigTest;
+    var world = try newWorld(91);
+    defer world.deinit();
+    var pair = try Pair.init(&world, .{ .nodes = 2 });
+    defer pair.listener.deinit(pair.server_io);
+    defer pair.server.close(pair.server_io);
+    defer pair.client.close(pair.client_io);
+    var reader: ClosingRead = .{ .io = pair.client_io, .stream = pair.client };
+    var future = try std.Io.concurrent(pair.client_io, ClosingRead.run, .{&reader});
+    defer future.cancel(pair.client_io);
+    try std.Io.sleep(pair.harness_io, .fromNanoseconds(5 * ms), .awake);
+    const closed_at = world.now();
+    try pair.client.shutdown(pair.client_io, .recv);
+    future.await(pair.client_io);
+    try std.testing.expectEqual(@as(?anyerror, null), reader.err);
+    try std.testing.expectEqual(@as(?usize, 0), reader.count);
+    try std.testing.expectEqual(closed_at, world.now());
+}
+
+const ClosingBatch = struct {
+    io: std.Io,
+    stream: std.Io.net.Stream,
+    concurrent: bool,
+    done: bool = false,
+
+    fn run(self: *@This()) !void {
+        var buffer: [1]u8 = undefined;
+        var data: [1][]u8 = .{&buffer};
+        const outgoing: [1][]const u8 = .{"b"};
+        var storage: [2]std.Io.Operation.Storage = undefined;
+        var batch = std.Io.Batch.init(&storage);
+        defer batch.cancel(self.io);
+        batch.addAt(0, .{ .net_read = .{ .socket_handle = self.stream.socket.handle, .data = &data } });
+        batch.addAt(1, .{ .net_write = .{ .socket_handle = self.stream.socket.handle, .header = "", .data = &outgoing, .splat = 1 } });
+        if (self.concurrent) {
+            try batch.awaitConcurrent(self.io, .none);
+        } else try batch.awaitAsync(self.io);
+        const read_result = batch.next().?;
+        try std.testing.expectEqual(@as(u32, 0), read_result.index);
+        try std.testing.expectError(error.SocketUnconnected, read_result.result.net_read);
+        const write_result = batch.next().?;
+        try std.testing.expectEqual(@as(u32, 1), write_result.index);
+        try std.testing.expectError(error.SocketUnconnected, write_result.result.net_write);
+        try std.testing.expect(batch.next() == null);
+        self.done = true;
+    }
+};
+
+test "tcp_v1 close: all untimed batches wake with closed read and write results" {
+    if (!fibers) return error.SkipZigTest;
+    inline for (.{ false, true }) |concurrent| {
+        var world = try newWorld(92);
+        defer world.deinit();
+        var pair = try Pair.init(&world, .{ .nodes = 2, .tcp = .{ .mss = 1, .send_buffer_bytes = 1, .receive_buffer_bytes = 1 } });
+        defer pair.listener.deinit(pair.server_io);
+        defer pair.server.close(pair.server_io);
+        // Keep the send buffer full and the read empty so both operations
+        // must park. Multiple batches share this socket's close notification.
+        _ = try pair.sim.control.network.partition(&.{0}, &.{1}, .{});
+        try writeAll(pair.client_io, pair.client, "a");
+        var first: ClosingBatch = .{ .io = pair.client_io, .stream = pair.client, .concurrent = concurrent };
+        var second = first;
+        var first_future = try std.Io.concurrent(pair.client_io, ClosingBatch.run, .{&first});
+        defer _ = first_future.cancel(pair.client_io) catch {};
+        var second_future = try std.Io.concurrent(pair.client_io, ClosingBatch.run, .{&second});
+        defer _ = second_future.cancel(pair.client_io) catch {};
+        try std.Io.sleep(pair.harness_io, .fromNanoseconds(5 * ms), .awake);
+        try std.testing.expect(!first.done and !second.done);
+        const closed_at = world.now();
+        pair.client.close(pair.client_io);
+        try first_future.await(pair.client_io);
+        try second_future.await(pair.client_io);
+        try std.testing.expect(first.done and second.done);
+        try std.testing.expectEqual(closed_at, world.now());
+    }
 }

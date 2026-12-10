@@ -431,6 +431,11 @@ pub fn Ops(comptime Backend: type) type {
             address: *const Io.net.IpAddress,
             options: Io.net.IpAddress.ConnectOptions,
         ) Io.net.IpAddress.ConnectError!Io.net.Socket {
+            if (options.mode == .dgram) {
+                // A host connects datagram sockets; the simulator does not.
+                backendFromUserdata(userdata).unmodeled("net_connect_datagram");
+                return error.SocketModeUnsupported;
+            }
             if (options.mode != .stream) return error.SocketModeUnsupported;
             if (options.protocol) |protocol| {
                 if (protocol != .tcp) return error.ProtocolUnsupportedBySystem;

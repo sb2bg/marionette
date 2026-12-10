@@ -1,6 +1,6 @@
 # Local Verification
 
-Use Zig 0.17.0 and run from a Git checkout. Set `ZIG=/path/to/zig` to select a
+Use Zig 0.17.1 and run from a Git checkout. Set `ZIG=/path/to/zig` to select a
 toolchain.
 
 ```sh

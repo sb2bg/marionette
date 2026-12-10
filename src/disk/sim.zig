@@ -927,7 +927,7 @@ pub const SimDisk = struct {
         }
         // Before the error roll, so a full disk consumes no decision.
         const written_end = options.logical_len orelse (endOffset(options.offset, options.bytes.len) catch std.math.maxInt(u64));
-        if (!self.hasSpaceFor(options.path, written_end)) {
+        if (!self.hasSpaceFor(options.path, @max(written_end, options.reserve_len orelse 0))) {
             try self.recordRangeOp(
                 "disk.write",
                 op_id,
@@ -1727,13 +1727,17 @@ pub const SimDisk = struct {
         const jitter_ns = self.options.latency_jitter_ns;
         if (jitter_ns == 0) return self.options.min_latency_ns;
 
+        // Options near the clock's range would overflow here, before
+        // `advanceLatency` can report the deadline past the clock's end.
         const tick_ns = self.world.clock().tick_ns;
+        const choices = std.math.add(clock_module.Duration, jitter_ns / tick_ns, 1) catch return error.ClockOverflow;
         const jitter_ticks = try self.world.chooseIntLessThan(
             "disk.latency",
             clock_module.Duration,
-            jitter_ns / tick_ns + 1,
+            choices,
         );
-        return self.options.min_latency_ns + jitter_ticks * tick_ns;
+        // `jitter_ticks * tick_ns` is at most `jitter_ns`.
+        return std.math.add(clock_module.Duration, self.options.min_latency_ns, jitter_ticks * tick_ns) catch error.ClockOverflow;
     }
 
     fn rollFault(

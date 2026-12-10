@@ -20,7 +20,7 @@ jobs:
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0
+          version: 0.17.1
 
       - name: Build
         run: zig build
@@ -37,7 +37,7 @@ jobs:
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0
+          version: 0.17.1
 
       - name: Check formatting
         run: tools/verify.sh fmt
@@ -61,7 +61,7 @@ jobs:
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0
+          version: 0.17.1
 
       - name: Test
         run: zig build test -Doptimize=${{ matrix.optimize }} --test-timeout 5m
@@ -93,7 +93,7 @@ jobs:
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0
+          version: 0.17.1
 
       - name: Validate
         run: zig build ${{ matrix.target }} -Doptimize=${{ matrix.optimize }} --test-timeout 5m
@@ -125,7 +125,7 @@ jobs:
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0
+          version: 0.17.1
 
       - name: Test
         run: zig build test -Doptimize=${{ matrix.optimize }} --test-timeout 5m
@@ -142,10 +142,23 @@ jobs:
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0
+          version: 0.17.1
 
       - name: Compile disabled Win64 fiber path
         run: zig test src/fiber.zig -target x86_64-windows-gnu -Osafe -fno-emit-bin
+
+      - name: Compile for WASI
+        run: zig test src/root.zig -target wasm32-wasi -Osafe -fno-emit-bin
+
+      - name: Run WASI smoke tests with and without libc
+        run: |
+          smoke() {
+            zig test -target wasm32-wasi -Osafe "$@" --dep marionette \
+              -Mroot=tests/wasi_smoke.zig -Mmarionette=src/root.zig \
+              --test-cmd node --test-cmd tests/run_wasi.mjs --test-cmd-bin
+          }
+          smoke
+          smoke -lc
 
       - name: Compile for SVE AArch64 Linux
         run: zig build check-sve

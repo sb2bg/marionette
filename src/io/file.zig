@@ -5,6 +5,7 @@ const std = @import("std");
 const disk_module = @import("../disk/root.zig");
 const errors = @import("errors.zig");
 const Io = std.Io;
+const posix_modes = @hasDecl(Io.File.Permissions, "fromMode");
 
 pub fn Ops(comptime Backend: type) type {
     return struct {
@@ -110,15 +111,19 @@ pub fn Ops(comptime Backend: type) type {
             return std.mem.eql(u8, sub_path, ".") and backend.directoryHandleRemoved(dir);
         }
 
+        /// The simulated disk stores permissions as POSIX modes.
         fn modeOf(permissions: Io.File.Permissions) u32 {
+            if (!posix_modes) return 0o666;
             return @intCast(permissions.toMode());
         }
 
         fn permissionsOf(mode: ?u32, default: Io.File.Permissions) Io.File.Permissions {
+            if (!posix_modes) return default;
             return if (mode) |value| .fromMode(@intCast(value)) else default;
         }
 
         pub fn simFileSetPermissions(userdata: ?*anyopaque, file: Io.File, permissions: Io.File.Permissions) Io.File.SetPermissionsError!void {
+            if (@sizeOf(Io.File.Permissions) == 0) return;
             const backend = backendFromUserdata(userdata);
             const state = backend.file(file.handle) orelse return error.AccessDenied;
             if (state.closed) return error.AccessDenied;
@@ -138,6 +143,7 @@ pub fn Ops(comptime Backend: type) type {
         }
 
         pub fn simDirSetPermissions(userdata: ?*anyopaque, dir: Io.Dir, permissions: Io.Dir.Permissions) Io.Dir.SetPermissionsError!void {
+            if (@sizeOf(Io.Dir.Permissions) == 0) return;
             const backend = backendFromUserdata(userdata);
             if (namesRemovedDirectory(backend, dir, ".")) return;
             const path = resolvePath(backend, dir, ".", .directory) catch |err| switch (err) {
@@ -155,6 +161,7 @@ pub fn Ops(comptime Backend: type) type {
             permissions: Io.File.Permissions,
             _: Io.Dir.SetFilePermissionsOptions,
         ) Io.Dir.SetFilePermissionsError!void {
+            if (@sizeOf(Io.File.Permissions) == 0) return;
             const backend = backendFromUserdata(userdata);
             if (namesRemovedDirectory(backend, dir, sub_path)) return;
             const path = resolvePath(backend, dir, sub_path, .directory) catch |err| switch (err) {
@@ -348,10 +355,26 @@ pub fn Ops(comptime Backend: type) type {
         ) Io.Dir.StatError!Io.Dir.Stat {
             const backend = backendFromUserdata(userdata);
             const path = backend.directoryPath(dir) orelse return error.AccessDenied;
+            return statOpenedDirectory(backend, path, backend.directoryHandleInode(dir));
+        }
+
+        /// Stat the directory a handle opened. Its stored path names it
+        /// only until the directory is removed; after that the path may
+        /// name a replacement, whose inode the handle must not report. Like
+        /// a deleted file's handle, a removed directory's reports
+        /// AccessDenied.
+        fn statOpenedDirectory(
+            backend: *Backend,
+            path: []const u8,
+            opened: ?u64,
+        ) error{ Canceled, AccessDenied }!Io.File.Stat {
             const stat = backend.disk.statDir(.{ .path = path }) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
                 else => return error.AccessDenied,
             };
+            if (opened) |inode| {
+                if (stat.inode != inode) return error.AccessDenied;
+            }
             return buildDirectoryStat(backend, stat);
         }
 
@@ -685,13 +708,7 @@ pub fn Ops(comptime Backend: type) type {
                     error.AccessDenied
                 else
                     buildFileStat(backend, file_index),
-                .directory => |directory| {
-                    const stat = backend.disk.statDir(.{ .path = directory.path }) catch |err| switch (err) {
-                        error.Canceled => return error.Canceled,
-                        else => return error.AccessDenied,
-                    };
-                    return buildDirectoryStat(backend, stat);
-                },
+                .directory => |directory| statOpenedDirectory(backend, directory.path, directory.inode),
             };
         }
 
@@ -784,6 +801,16 @@ pub fn Ops(comptime Backend: type) type {
                 error.Canceled => return error.Canceled,
             };
             defer lease.deinit();
+            // A partial-sector write reads, merges, and writes back its
+            // sector across disk latency; a second writer in that window
+            // would lose its bytes.
+            backend.lockFileWriter(lease.path) catch |err| switch (err) {
+                error.OutOfMemory => return error.SystemResources,
+                error.ProcessKilled => return error.NotOpenForWriting,
+                error.Canceled => return error.Canceled,
+            };
+            defer backend.unlockFileWriter(lease.path);
+            if (meta.deleted) return error.NotOpenForWriting;
             var cursor = offset;
             var total: usize = 0;
 
@@ -812,7 +839,17 @@ pub fn Ops(comptime Backend: type) type {
             if (Backend.fileDirectoryPath(state) != null) return error.IsDir;
             if (backend.fileMeta(state).deleted) return error.NotOpenForReading;
 
-            const cursor = state.cursor;
+            const open_id = state.open_id;
+            backend.lockFilePosition(open_id) catch |err| switch (err) {
+                error.OutOfMemory => return error.SystemResources,
+                error.ProcessKilled => return error.NotOpenForReading,
+                error.Canceled => return error.Canceled,
+            };
+            defer backend.unlockFilePosition(open_id);
+            // The handle may have been closed while this waited its turn.
+            const locked_state = backend.file(file.handle) orelse return error.NotOpenForReading;
+            if (locked_state.closed) return error.NotOpenForReading;
+            const cursor = locked_state.cursor;
             const read_len = simFileReadPositional(userdata, file, data, cursor) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
                 error.NotOpenForReading => return error.NotOpenForReading,
@@ -846,7 +883,17 @@ pub fn Ops(comptime Backend: type) type {
             if (Backend.fileDirectoryPath(state) != null) return error.NotOpenForWriting;
             if (backend.fileMeta(state).deleted) return error.NotOpenForWriting;
 
-            const cursor = state.cursor;
+            const open_id = state.open_id;
+            backend.lockFilePosition(open_id) catch |err| switch (err) {
+                error.OutOfMemory => return error.SystemResources,
+                error.ProcessKilled => return error.NotOpenForWriting,
+                error.Canceled => return error.Canceled,
+            };
+            defer backend.unlockFilePosition(open_id);
+            // The handle may have been closed while this waited its turn.
+            const locked_state = backend.file(file.handle) orelse return error.NotOpenForWriting;
+            if (locked_state.closed) return error.NotOpenForWriting;
+            const cursor = locked_state.cursor;
             const write_len = simFileWritePositional(userdata, file, header, data, splat, cursor) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
                 error.NotOpenForWriting => return error.NotOpenForWriting,
@@ -877,7 +924,21 @@ pub fn Ops(comptime Backend: type) type {
             if (state.closed) return error.AccessDenied;
             if (Backend.fileDirectoryPath(state) != null) return error.Unseekable;
             if (backend.fileMeta(state).deleted) return error.AccessDenied;
+            // A seek waits for a streaming operation in progress, so it
+            // applies after that operation's position update.
+            const open_id = state.open_id;
+            backend.lockFilePosition(open_id) catch |err| switch (err) {
+                error.OutOfMemory => return error.Unexpected,
+                error.ProcessKilled => return error.AccessDenied,
+                error.Canceled => return error.Canceled,
+            };
+            defer backend.unlockFilePosition(open_id);
+            const locked = backend.file(file.handle) orelse return error.AccessDenied;
+            if (locked.closed) return error.AccessDenied;
+            try seekBy(locked, relative_offset);
+        }
 
+        fn seekBy(state: *Backend.FileState, relative_offset: i64) error{Unseekable}!void {
             if (relative_offset < 0) {
                 if (relative_offset == std.math.minInt(i64)) return error.Unseekable;
                 const distance: u64 = @intCast(-relative_offset);
@@ -897,7 +958,16 @@ pub fn Ops(comptime Backend: type) type {
             if (state.closed) return error.AccessDenied;
             if (Backend.fileDirectoryPath(state) != null) return error.Unseekable;
             if (backend.fileMeta(state).deleted) return error.AccessDenied;
-            state.cursor = absolute_offset;
+            const open_id = state.open_id;
+            backend.lockFilePosition(open_id) catch |err| switch (err) {
+                error.OutOfMemory => return error.Unexpected,
+                error.ProcessKilled => return error.AccessDenied,
+                error.Canceled => return error.Canceled,
+            };
+            defer backend.unlockFilePosition(open_id);
+            const locked = backend.file(file.handle) orelse return error.AccessDenied;
+            if (locked.closed) return error.AccessDenied;
+            locked.cursor = absolute_offset;
         }
 
         // Operations the model does not provide. Each reports what a host
@@ -941,19 +1011,105 @@ pub fn Ops(comptime Backend: type) type {
             return error.OperationUnsupported;
         }
 
-        pub fn simDirRealPath(userdata: ?*anyopaque, _: Io.Dir, _: []u8) Io.Dir.RealPathError!usize {
-            backendFromUserdata(userdata).unmodeled("real_path");
-            return error.OperationUnsupported;
+        /// Writes the absolute form of a logical path: the logical root is `/`.
+        fn writeRealPath(path: []const u8, buffer: []u8) error{NameTooLong}!usize {
+            const relative = if (std.mem.eql(u8, path, ".")) "" else path;
+            if (buffer.len < relative.len + 1) return error.NameTooLong;
+            buffer[0] = '/';
+            @memcpy(buffer[1..][0..relative.len], relative);
+            return relative.len + 1;
         }
 
-        pub fn simDirRealPathFile(userdata: ?*anyopaque, _: Io.Dir, _: []const u8, _: []u8) Io.Dir.RealPathFileError!usize {
-            backendFromUserdata(userdata).unmodeled("real_path");
-            return error.OperationUnsupported;
+        pub fn simDirRealPath(userdata: ?*anyopaque, dir: Io.Dir, buffer: []u8) Io.Dir.RealPathError!usize {
+            const backend = backendFromUserdata(userdata);
+            const path = resolvePath(backend, dir, ".", .directory) catch |err| return err;
+            defer backend.freeOpScratch(path);
+            return writeRealPath(path, buffer);
         }
 
-        pub fn simFileRealPath(userdata: ?*anyopaque, _: Io.File, _: []u8) Io.File.RealPathError!usize {
-            backendFromUserdata(userdata).unmodeled("real_path");
-            return error.OperationUnsupported;
+        pub fn simDirRealPathFile(
+            userdata: ?*anyopaque,
+            dir: Io.Dir,
+            sub_path: []const u8,
+            buffer: []u8,
+        ) Io.Dir.RealPathFileError!usize {
+            const backend = backendFromUserdata(userdata);
+            if (!backend.processIsAlive()) return error.AccessDenied;
+            if (sub_path.len == 0) return error.FileNotFound;
+            const start_dir = if (sub_path[0] == '/') Io.Dir.cwd() else dir;
+            const base = backend.directoryPath(start_dir) orelse return error.AccessDenied;
+            if (backend.directoryHandleRemoved(start_dir)) return error.FileNotFound;
+
+            // A prefix can be longer than the result (e.g. "long/..").
+            // Keep it in operation scratch across disk-latency waits.
+            const scratch = backend.allocOpScratch(base.len + 1 + sub_path.len) catch return error.SystemResources;
+            defer backend.freeOpScratch(scratch);
+            var path: std.ArrayList(u8) = .initBuffer(scratch);
+            if (!std.mem.eql(u8, base, ".")) path.appendSliceAssumeCapacity(base);
+
+            var components = std.mem.tokenizeScalar(u8, sub_path, '/');
+            var component = components.next() orelse "."; // "/" names the root.
+            while (true) {
+                var require_dir = true;
+                if (std.mem.eql(u8, component, "..")) {
+                    path.shrinkRetainingCapacity(std.mem.lastIndexOfScalar(u8, path.items, '/') orelse 0);
+                } else if (!std.mem.eql(u8, component, ".")) {
+                    if (path.items.len != 0) path.appendAssumeCapacity('/');
+                    path.appendSliceAssumeCapacity(component);
+                    require_dir = components.index < sub_path.len; // Includes a trailing slash.
+                }
+                const logical_path = if (path.items.len == 0) "." else path.items;
+                try checkRealPathEntry(backend, logical_path, require_dir);
+                component = components.next() orelse break;
+            }
+            if (backend.directoryHandleRemoved(start_dir)) return error.FileNotFound;
+            return writeRealPath(path.items, buffer);
+        }
+
+        fn checkRealPathEntry(backend: *Backend, path: []const u8, require_dir: bool) Io.Dir.RealPathFileError!void {
+            backend.acquireFilePathLease(path) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                error.OutOfMemory => return error.SystemResources,
+                error.ProcessKilled => return error.AccessDenied,
+            };
+            defer backend.releaseFilePathLease(path);
+            const is_directory = backend.directoryExists(path) catch |err| switch (err) {
+                error.NotDir => false,
+                else => return mapRealPathDiskError(err),
+            };
+            if (is_directory) return;
+            _ = backend.disk.stat(.{ .path = path }) catch |err| return mapRealPathDiskError(err);
+            if (require_dir) return error.NotDir;
+        }
+
+        fn mapRealPathDiskError(err: disk_module.DiskError) Io.Dir.RealPathFileError {
+            return switch (err) {
+                error.FileNotFound, error.InvalidPath => error.FileNotFound,
+                error.NotDir => error.NotDir,
+                error.Canceled => error.Canceled,
+                error.OutOfMemory => error.SystemResources,
+                else => error.InputOutput,
+            };
+        }
+
+        pub fn simFileRealPath(userdata: ?*anyopaque, file: Io.File, buffer: []u8) Io.File.RealPathError!usize {
+            const backend = backendFromUserdata(userdata);
+            if (!backend.processIsAlive()) return error.AccessDenied;
+            // Unlink and rename-over retire the handle along with the old name.
+            const state = backend.file(file.handle) orelse return error.FileNotFound;
+            if (state.closed) return error.AccessDenied;
+            const path = switch (state.target) {
+                .file => path: {
+                    const meta = backend.fileMeta(state);
+                    if (meta.deleted) return error.FileNotFound;
+                    break :path backend.currentFilePath(meta);
+                },
+                .directory => |directory| path: {
+                    if (backend.fileDirectoryRemoved(state)) return error.FileNotFound;
+                    break :path directory.path;
+                },
+            };
+            return writeRealPath(path, buffer);
         }
 
         // Ownership is not modeled and `stat` reports none; an unprivileged
@@ -1106,6 +1262,13 @@ pub fn Ops(comptime Backend: type) type {
                 error.Canceled => return error.Canceled,
             };
             defer lease.deinit();
+            backend.lockFileWriter(lease.path) catch |err| switch (err) {
+                error.OutOfMemory => return backend.faultEffect("set_length", error.OutOfMemory, errors.mapDiskSetLengthError(error.OutOfMemory)),
+                error.ProcessKilled => return error.AccessDenied,
+                error.Canceled => return error.Canceled,
+            };
+            defer backend.unlockFileWriter(lease.path);
+            if (meta.deleted) return error.AccessDenied;
             const old_len = meta.len;
             backend.disk.setLength(.{ .path = lease.path, .len = new_length }) catch |err| switch (err) {
                 error.FileNotFound => {
@@ -1221,13 +1384,15 @@ pub fn Ops(comptime Backend: type) type {
             total: *usize,
         ) disk_module.DiskError!void {
             if (bytes.len == 0) return;
-            if (cursor.* > meta.len) {
-                try zeroDiskBytes(backend, path, meta.len, cursor.* - meta.len);
-            }
             const len_u64: u64 = @intCast(bytes.len);
             if (std.math.maxInt(u64) - cursor.* < len_u64) return error.InvalidRange;
+            if (cursor.* > meta.len) {
+                // The gap fill checks room for the payload too, so a write
+                // that cannot fit leaves no zeros behind.
+                try zeroDiskBytes(backend, path, meta.len, cursor.* - meta.len, cursor.* + len_u64);
+            }
             const logical_len = @max(meta.len, cursor.* + len_u64);
-            try writeDiskBytes(backend, path, bytes, cursor.*, logical_len);
+            try writeDiskBytes(backend, path, bytes, cursor.*, logical_len, null);
             cursor.* += len_u64;
             total.* += bytes.len;
             meta.len = @max(meta.len, cursor.*);
@@ -1359,6 +1524,7 @@ pub fn Ops(comptime Backend: type) type {
             src: []const u8,
             offset: u64,
             logical_len: u64,
+            reserve_len: ?u64,
         ) disk_module.DiskError!void {
             if (src.len == 0) return;
             const sector_size = try sectorSizeUsize(backend);
@@ -1368,6 +1534,7 @@ pub fn Ops(comptime Backend: type) type {
                     .offset = offset,
                     .bytes = src,
                     .logical_len = logical_len,
+                    .reserve_len = reserve_len,
                 });
                 return;
             }
@@ -1402,6 +1569,7 @@ pub fn Ops(comptime Backend: type) type {
                     .offset = sector_start,
                     .bytes = sector,
                     .logical_len = sector_logical_len,
+                    .reserve_len = reserve_len,
                 });
 
                 remaining = remaining[copy_len..];
@@ -1414,6 +1582,7 @@ pub fn Ops(comptime Backend: type) type {
             path: []const u8,
             offset: u64,
             len: u64,
+            reserve_len: u64,
         ) disk_module.DiskError!void {
             if (len == 0) return;
             const sector_size = try sectorSizeUsize(backend);
@@ -1433,6 +1602,7 @@ pub fn Ops(comptime Backend: type) type {
                     zeros[0..write_len],
                     cursor,
                     logical_len,
+                    reserve_len,
                 );
                 cursor += write_len;
                 remaining -= write_len;

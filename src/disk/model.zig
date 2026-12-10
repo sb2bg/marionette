@@ -24,9 +24,12 @@ pub const DiskSemanticContract = enum {
 };
 
 pub const disk_semantic_contract: DiskSemanticContract = .portable_v2;
-/// Model revision 3 preserves issue order between torn writes and length
-/// changes, and correlates tracked crash summaries with their requests.
-pub const disk_semantic_version: u32 = 3;
+/// Revision 4 excludes internal sector fills from transient read faults.
+/// Revision 5 checks room for a whole write before zero-filling a gap past
+/// end of file, and directory handles stat the directory they opened.
+/// Revision 6 damages every byte of a corrupt sector and tears torn writes at
+/// a seeded sector boundary.
+pub const disk_semantic_version: u32 = 6;
 
 /// Errors shared by every disk implementation and control operation.
 pub const DiskError = error{
@@ -49,6 +52,7 @@ pub const DiskError = error{
     Canceled,
     ReadError,
     WriteError,
+    OperationUnsupported,
 } || std.mem.Allocator.Error || @import("../world.zig").TraceError || @import("../world.zig").DecisionError;
 
 /// Scheduler hook used by `SimDisk` to suspend task-side operations until
@@ -408,6 +412,11 @@ pub const DiskWrite = struct {
     /// this when a short application write is represented by a full-sector
     /// read-modify-write.
     logical_len: ?u64 = null,
+    /// Length the file must have room to reach, or the write fails with
+    /// `NoSpaceLeft` before changing anything. A write past end of file
+    /// sets this on its gap fill, so a payload that cannot fit leaves no
+    /// zeros behind. Capacity is simulated; the real disk ignores this.
+    reserve_len: ?u64 = null,
 };
 
 pub const DiskSync = struct {
