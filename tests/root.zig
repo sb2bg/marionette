@@ -78,3 +78,7 @@ test {
 test {
     _ = @import("fuzz_input.zig");
 }
+
+test {
+    _ = @import("reachability.zig");
+}

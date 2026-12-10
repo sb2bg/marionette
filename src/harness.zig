@@ -10,6 +10,9 @@
 //! and crash-point sweeps) uses the same initializer, scenario, and checks, so
 //! a capsule can never be replayed against different checks. Simulation
 //! options default to the harness's `simulate`, or to `.{}`.
+//!
+//! `must_reach` lists states (`Env.reach`) that a seed loop, crash sweep, or
+//! campaign must reach at least once.
 
 const std = @import("std");
 
@@ -20,6 +23,8 @@ const reduce_module = @import("reduce.zig");
 const replay_module = @import("replay.zig");
 const run_module = @import("run.zig");
 const testing_module = @import("testing.zig");
+const env_module = @import("env.zig");
+const trace_summary = @import("trace_summary.zig");
 const run_types = @import("run_types.zig");
 const seed_module = @import("seed.zig");
 const World = @import("world.zig").World;
@@ -33,7 +38,7 @@ pub fn Harness(comptime spec: anytype) type {
             const known = std.mem.eql(u8, name, "init") or std.mem.eql(u8, name, "scenario") or
                 std.mem.eql(u8, name, "checks") or std.mem.eql(u8, name, "simulate") or
                 std.mem.eql(u8, name, "name") or std.mem.eql(u8, name, "capture") or
-                std.mem.eql(u8, name, "Input");
+                std.mem.eql(u8, name, "Input") or std.mem.eql(u8, name, "must_reach");
             if (!known) @compileError("Harness spec has unknown field `" ++ name ++ "`");
         }
     }
@@ -142,6 +147,11 @@ pub fn Harness(comptime spec: anytype) type {
         pub const checks: []const Check = if (@hasField(Spec, "checks")) spec.checks else &.{};
         pub const default_simulate: World.SimulateOptions = if (@hasField(Spec, "simulate")) spec.simulate else .{};
         pub const default_name: ?[]const u8 = if (@hasField(Spec, "name")) spec.name else null;
+        /// States that `fuzz`, `sweepCrashPoints`, and `campaign` must reach.
+        pub const must_reach: []const []const u8 = if (@hasField(Spec, "must_reach")) blk: {
+            for (spec.must_reach) |name| env_module.validateReachName(name);
+            break :blk spec.must_reach;
+        } else &.{};
 
         /// Per-run options. Everything else comes from the harness.
         pub const Options = struct {
@@ -348,7 +358,9 @@ pub fn Harness(comptime spec: anytype) type {
         };
 
         /// Run many deterministic seeds, or rerun one. A failure prints its
-        /// summary and the build option that reruns it.
+        /// summary and the build option that reruns it. When every seed
+        /// passes, a state in `must_reach` that none reached fails with
+        /// `RequiredStateUnreached`; a shard checks only its own seeds.
         pub fn fuzz(allocator: std.mem.Allocator, options: Options, fuzz_options: FuzzOptions) !void {
             if (fuzz_options.rerun) |seed| {
                 var rerun_options = options;
@@ -357,6 +369,7 @@ pub fn Harness(comptime spec: anytype) type {
             }
             if (fuzz_options.seeds == 0) return error.InvalidSeedCount;
             try fuzz_options.shard.validate();
+            var seen: [must_reach.len]bool = @splat(false);
             var ordinal: u64 = 0;
             while (fuzz_options.shard.caseIndex(fuzz_options.seeds, ordinal)) |iteration| : (ordinal += 1) {
                 var iteration_options = options;
@@ -364,7 +377,7 @@ pub fn Harness(comptime spec: anytype) type {
                 var report = try run(allocator, iteration_options);
                 defer report.deinit();
                 switch (report) {
-                    .passed => {},
+                    .passed => |passed| trace_summary.markReached(passed.trace, must_reach, &seen) catch {},
                     .failed => |failure| {
                         std.debug.print(
                             "marionette harness fuzz failure: seed={} iteration={}; rerun with -Dmarionette-seed={}\n",
@@ -375,6 +388,8 @@ pub fn Harness(comptime spec: anytype) type {
                     },
                 }
             }
+            if (ordinal == 0) return;
+            try run_module.requireReached("harness fuzz", must_reach, &seen);
         }
 
         /// Run one case whose simulator decisions come from
@@ -474,10 +489,12 @@ pub fn Harness(comptime spec: anytype) type {
             options: Options,
             campaign_options: campaign_module.Options,
         ) !campaign_module.Summary {
-            if (!has_input) return campaign_module.runCampaign(config(allocator, options), campaign_options);
+            var with = campaign_options;
+            if (with.must_reach.len == 0) with.must_reach = must_reach;
+            if (!has_input) return campaign_module.runCampaign(config(allocator, options), with);
             var scope = try InputScope.begin(allocator, options);
             defer scope.end();
-            return campaign_module.runCampaign(config(allocator, scope.options), campaign_options);
+            return campaign_module.runCampaign(config(allocator, scope.options), with);
         }
 
         /// Sweep disk crash points across the scenario's armed region.
@@ -486,10 +503,12 @@ pub fn Harness(comptime spec: anytype) type {
             options: Options,
             sweep: crash_points_module.Options,
         ) !crash_points_module.Result {
-            if (!has_input) return crash_points_module.sweepCrashPoints(config(allocator, options), sweep);
+            var with = sweep;
+            if (with.must_reach.len == 0) with.must_reach = must_reach;
+            if (!has_input) return crash_points_module.sweepCrashPoints(config(allocator, options), with);
             var scope = try InputScope.begin(allocator, options);
             defer scope.end();
-            return crash_points_module.sweepCrashPoints(config(allocator, scope.options), sweep);
+            return crash_points_module.sweepCrashPoints(config(allocator, scope.options), with);
         }
 
         /// Expect every crash point to pass.

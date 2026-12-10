@@ -123,6 +123,13 @@ where no injected fault had an observable effect. A campaign that passes with
 model, which usually means a fault rate or schedule is not reaching the
 workload. Both are stored in the journal and restored on resume.
 
+`Summary.reached` counts, for each state in `Options.must_reach` (or the
+harness's `must_reach`), the cases whose trace reached it, and
+`Summary.unreached()` names the first that no case reached. See
+[Required States](run.md#required-states). The counts are stored in the
+journal, and a resumed campaign that requires different states returns
+`IncompatibleCampaign`.
+
 ## Journal and resume
 
 `campaign.json` is the campaign's journal: identity, base seed, planned and

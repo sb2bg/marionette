@@ -143,6 +143,23 @@ pub fn faultCoverage(trace_bytes: []const u8) TraceSummaryError!FaultCoverage {
     return coverage;
 }
 
+/// Set `seen[i]` for each `names[i]` the trace marks with `run.reach`
+/// (`Env.reach`, `Control.reach`).
+pub fn markReached(trace_bytes: []const u8, names: []const []const u8, seen: []bool) TraceSummaryError!void {
+    std.debug.assert(names.len == seen.len);
+    if (names.len == 0) return;
+    var lines = std.mem.splitScalar(u8, trace_bytes, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0 or std.mem.startsWith(u8, line, "marionette.trace ")) continue;
+        const event = try parseEventLine(line);
+        if (!std.mem.eql(u8, event.name, "run.reach")) continue;
+        const name = event.field("name") orelse return error.InvalidTraceLine;
+        for (names, seen) |wanted, *flag| {
+            if (std.mem.eql(u8, wanted, name)) flag.* = true;
+        }
+    }
+}
+
 /// Crash injections, whether each had anything to act on, and the storage
 /// effects they produced. An injection is not an effect: a crash with no
 /// eligible pending state, or one whose profile kept everything, is evidence

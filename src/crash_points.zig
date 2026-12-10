@@ -47,6 +47,9 @@ pub const Options = struct {
     /// Upper bound on points, so an operation that never completes cannot
     /// sweep forever.
     max_points: u64 = 1024,
+    /// States (`Env.reach`) that some point must reach. Checked when no
+    /// point fails. `Harness` fills it from the spec's `must_reach`.
+    must_reach: []const []const u8 = &.{},
 };
 
 pub const Error = run.RunError || error{
@@ -60,6 +63,8 @@ pub const Error = run.RunError || error{
     /// `config.artifacts.include_passes` asks for every passing point, but a
     /// sweep writes only its failing point to the one named directory.
     InvalidCrashSweepArtifacts,
+    /// Every point passed, but none reached a state in `must_reach`.
+    RequiredStateUnreached,
 };
 
 /// Outcome of a sweep. Owns the first failing report, if any.
@@ -105,6 +110,9 @@ pub fn sweepCrashPoints(config: anytype, options: Options) Error!Result {
         if (config.artifacts.include_passes) return error.InvalidCrashSweepArtifacts;
     }
     var result: Result = .{};
+    const seen = try config.allocator.alloc(bool, options.must_reach.len);
+    defer config.allocator.free(seen);
+    @memset(seen, false);
     while (result.points < options.max_points) {
         const point = result.points;
         var report = try run.runCrashPoint(config, point, options.profile, options.host);
@@ -119,8 +127,10 @@ pub fn sweepCrashPoints(config: anytype, options: Options) Error!Result {
         defer report.deinit();
         const fired = report.passed.crash_point_fired orelse return error.CrashPointNotArmed;
         result.record(report.passed.trace);
+        trace_summary.markReached(report.passed.trace, options.must_reach, seen) catch {};
         if (!fired) {
             if (!options.require.metBy(result.effects)) return error.CrashEffectRequirementUnmet;
+            try run.requireReached("crash sweep", options.must_reach, seen);
             return result;
         }
     }

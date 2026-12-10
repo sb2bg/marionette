@@ -608,6 +608,15 @@ fn appHasDeinit(comptime App: type) bool {
     };
 }
 
+/// Fail with `RequiredStateUnreached`, naming the first unreached state.
+pub fn requireReached(comptime runner: []const u8, names: []const []const u8, seen: []const bool) error{RequiredStateUnreached}!void {
+    for (names, seen) |name, reached| {
+        if (reached) continue;
+        std.debug.print("marionette " ++ runner ++ ": required state never reached: {s}\n", .{name});
+        return error.RequiredStateUnreached;
+    }
+}
+
 /// Supplies the decisions of the next run's first execution, which records
 /// them; its second execution replays that tape. `Harness.runFuzzInput` sets
 /// it for one run. Thread-local, so runs on other threads are unaffected.

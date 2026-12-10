@@ -130,6 +130,8 @@ Rules:
   `float:<f64>`.
 - BUGGIFY events use
   `buggify hook=<comptime-tag> rate=<numerator>/<denominator> roll=<value> fired=<bool>`.
+- Required-state marks (`Env.reach`, `Control.reach`) use
+  `run.reach name=<comptime-name>`.
 - Allocation authority events use `allocation.alloc`, `allocation.resize`,
   `allocation.remap`, and `allocation.free` with `op`, length, `align`,
   `status`, `reason`, `roll`, `live_bytes`, and `successful_allocations`

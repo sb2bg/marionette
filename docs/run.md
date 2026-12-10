@@ -386,6 +386,44 @@ is a clean restart and does not make `fired()` true.
 `trace.faults` line. Campaigns total coverage across cases; see
 [Campaigns](campaigns.md#fault-coverage).
 
+## Required States
+
+Fault coverage counts what the simulator injected. A test can also name the
+states it must reach, such as a crash between a write and its sync, so a run
+of seeds that never gets there fails instead of passing quietly. Mark a state
+with `Env.reach` from application code or `Control.reach` from the scenario,
+and list the required ones in the harness's `must_reach`:
+
+```zig
+fn commit(env: mar.Env) !void {
+    try env.disk.write(.{ .path = "log", .offset = 0, .bytes = record });
+    env.disk.sync(.{ .path = "log" }) catch |err| {
+        env.reach("crash.after_write_before_sync");
+        return err;
+    };
+}
+
+const H = mar.Harness(.{
+    .init = App.init,
+    .scenario = App.scenario,
+    .must_reach = &.{"crash.after_write_before_sync"},
+});
+```
+
+A reach records a `run.reach name=...` trace event. Names use letters, digits,
+and `._-:`, and are checked at compile time. Production environments record
+nothing.
+
+| Runner | When it checks |
+| --- | --- |
+| `H.fuzz` | After every seed passes. `RequiredStateUnreached` names the first state no seed reached. A shard checks only its seeds; `rerun` does not check. |
+| `H.sweepCrashPoints` | After every point passes. `CrashSweepOptions.must_reach` replaces the harness's list. |
+| `H.campaign` | Never fails the campaign. `Summary.reached` counts the cases that reached each state, and `Summary.unreached()` names the first with none. The counts are kept in the journal; a resumed campaign must require the same states. |
+
+Single runs (`run`, `runFuzzInput`) do not check: one case need not reach
+every state. `mar.trace.markReached(trace, names, seen)` reads a trace for
+code that checks its own runs.
+
 ## Crash-Point Sweeps
 
 Durable code is usually correct or wrong at a specific crash point: after the

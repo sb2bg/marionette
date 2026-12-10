@@ -518,6 +518,7 @@ pub const trace = struct {
     pub const summarize = trace_summary_module.summarize;
     pub const FaultCoverage = trace_summary_module.FaultCoverage;
     pub const faultCoverage = trace_summary_module.faultCoverage;
+    pub const markReached = trace_summary_module.markReached;
 };
 
 /// Unattended seed campaigns.
@@ -530,6 +531,7 @@ pub const campaign = struct {
     pub const Failure = @import("campaign.zig").DistinctFailure;
     pub const CaseError = @import("campaign.zig").CaseError;
     pub const CasePhase = @import("campaign.zig").CasePhase;
+    pub const ReachCount = @import("campaign.zig").ReachCount;
     pub const Reduction = @import("campaign.zig").Reduction;
     pub const Metrics = @import("campaign.zig").Metrics;
     pub const loadSummary = @import("campaign.zig").loadSummary;

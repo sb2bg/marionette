@@ -13,6 +13,14 @@
   reading. A zero buffer is `InvalidUnixStreamBuffer`. Replay rejects network
   capsules recorded under version 5.
 
+- **Required states.** `Env.reach` and `Control.reach` mark a state a run
+  reached, and a harness's `must_reach` lists the ones a seed loop, crash
+  sweep, or campaign must reach at least once. `H.fuzz` and
+  `H.sweepCrashPoints` fail with `RequiredStateUnreached` when none of their
+  cases reached one; campaigns count the cases per state in
+  `Summary.reached`, keep the counts in the journal, and name the first
+  unreached state with `Summary.unreached()`.
+
 - **Fuzzer input drives simulator decisions.** `H.runFuzzInput`,
   `H.runFuzzInputWithArtifacts`, and `H.expectFuzzInputPass` run a case
   whose decisions come from `std.testing.fuzz` input: scheduling, wakeups,

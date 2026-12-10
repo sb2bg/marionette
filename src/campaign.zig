@@ -45,6 +45,16 @@ pub const Options = struct {
     reduction: ?reduce.Options = null,
     /// Directory for per-failure artifacts and the `campaign.json` journal.
     artifacts: ?Artifacts = null,
+    /// States (`Env.reach`) the campaign must reach. `Summary.reached` counts
+    /// the cases that reached each, and `Summary.unreached` names the first
+    /// with none. `Harness` fills it from the spec's `must_reach`.
+    must_reach: []const []const u8 = &.{},
+};
+
+/// Cases whose trace reached one required state.
+pub const ReachCount = struct {
+    name: []const u8,
+    cases: u64 = 0,
 };
 
 pub const Artifacts = struct {
@@ -144,10 +154,13 @@ pub const Summary = struct {
     /// A campaign that passes with this equal to `executed_cases` never
     /// exercised its fault model.
     cases_without_faults: u64 = 0,
+    /// One entry per `Options.must_reach` name, in order.
+    reached: []ReachCount = &.{},
     failures: []DistinctFailure = &.{},
     errors: []CaseError = &.{},
 
     pub fn deinit(self: *Summary) void {
+        freeReached(self.allocator, self.reached);
         for (self.failures) |failure| deinitFailure(self.allocator, failure);
         self.allocator.free(self.failures);
         for (self.errors) |case_error| self.allocator.free(case_error.error_name);
@@ -158,7 +171,30 @@ pub const Summary = struct {
     pub fn metrics(self: *const Summary) Metrics {
         return computeMetrics(self.executed_cases, self.elapsed_ns, self.failures);
     }
+
+    /// The first required state no case reached, if any. A shard counts only
+    /// its own cases.
+    pub fn unreached(self: *const Summary) ?[]const u8 {
+        for (self.reached) |count| if (count.cases == 0) return count.name;
+        return null;
+    }
 };
+
+fn freeReached(allocator: std.mem.Allocator, reached: []ReachCount) void {
+    for (reached) |count| allocator.free(count.name);
+    allocator.free(reached);
+}
+
+fn initReached(allocator: std.mem.Allocator, names: []const []const u8) std.mem.Allocator.Error![]ReachCount {
+    const reached = try allocator.alloc(ReachCount, names.len);
+    var filled: usize = 0;
+    errdefer freeReached(allocator, reached[0..filled]);
+    for (names) |name| {
+        reached[filled] = .{ .name = try allocator.dupe(u8, name) };
+        filled += 1;
+    }
+    return reached;
+}
 
 const journal_name = "campaign.json";
 const journal_format = "marionette.campaign";
@@ -180,6 +216,7 @@ const Journal = struct {
     elapsed_ns: u64,
     faults: trace_summary.FaultCoverage = .{},
     cases_without_faults: u64 = 0,
+    reached: []const ReachCount = &.{},
     /// Derived from the fields above when written; ignored when read.
     metrics: ?Metrics = null,
     failures: []const DistinctFailure,
@@ -210,6 +247,7 @@ pub fn runCampaign(config: anytype, options: Options) Error!Summary {
         .summary = .{ .allocator = config.allocator, .base_seed = run.configSeed(config), .planned_cases = options.cases, .shard = options.shard },
     };
     defer campaign.deinit();
+    campaign.summary.reached = try initReached(config.allocator, options.must_reach);
     if (options.artifacts) |target| try campaign.open(target);
 
     const prior_elapsed = campaign.summary.elapsed_ns;
@@ -248,6 +286,7 @@ pub fn loadSummary(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) Er
         .io = io,
         .name = null,
         .summary = .{ .allocator = allocator, .base_seed = 0, .planned_cases = 0 },
+        .loading_summary = true,
     };
     defer campaign.deinit();
     const journal = try campaign.readJournal(dir);
@@ -270,8 +309,11 @@ const Campaign = struct {
     errors: std.ArrayList(CaseError) = .empty,
     directory: ?std.Io.Dir = null,
     identity: replay.Identity = undefined,
+    /// `loadSummary`: take the journal's required states.
+    loading_summary: bool = false,
 
     fn deinit(self: *Campaign) void {
+        freeReached(self.allocator, self.summary.reached);
         for (self.failures.items) |failure| deinitFailure(self.allocator, failure);
         self.failures.deinit(self.allocator);
         for (self.errors.items) |case_error| self.allocator.free(case_error.error_name);
@@ -285,6 +327,7 @@ const Campaign = struct {
         summary.failures = try self.failures.toOwnedSlice(self.allocator);
         errdefer self.failures = .fromOwnedSlice(summary.failures);
         summary.errors = try self.errors.toOwnedSlice(self.allocator);
+        self.summary.reached = &.{};
         return summary;
     }
 
@@ -344,6 +387,7 @@ const Campaign = struct {
         self.summary.elapsed_ns = journal.elapsed_ns;
         self.summary.faults = journal.faults;
         self.summary.cases_without_faults = journal.cases_without_faults;
+        try self.restoreReached(journal);
         try self.failures.ensureTotalCapacity(self.allocator, journal.failures.len);
         for (journal.failures) |failure| {
             var owned = failure;
@@ -358,6 +402,20 @@ const Campaign = struct {
             var owned = case_error;
             owned.error_name = try self.allocator.dupe(u8, case_error.error_name);
             self.errors.appendAssumeCapacity(owned);
+        }
+    }
+
+    fn countReached(self: *Campaign, trace: []const u8) Error!void {
+        if (self.summary.reached.len == 0) return;
+        const names = try self.allocator.alloc([]const u8, self.summary.reached.len);
+        defer self.allocator.free(names);
+        const seen = try self.allocator.alloc(bool, names.len);
+        defer self.allocator.free(seen);
+        for (self.summary.reached, names) |count, *name| name.* = count.name;
+        @memset(seen, false);
+        trace_summary.markReached(trace, names, seen) catch {};
+        for (self.summary.reached, seen) |*count, reached| {
+            if (reached) count.cases += 1;
         }
     }
 
@@ -384,6 +442,10 @@ const Campaign = struct {
         });
         self.summary.faults.add(coverage);
         if (!coverage.fired()) self.summary.cases_without_faults += 1;
+        try self.countReached(switch (report) {
+            .passed => |passed| passed.trace,
+            .failed => |failed| failed.first_trace,
+        });
         if (report == .passed) {
             self.summary.passed_cases += 1;
             return false;
@@ -465,6 +527,22 @@ const Campaign = struct {
         };
     }
 
+    /// A resumed campaign requires the same states as its journal. A loaded
+    /// summary takes the journal's.
+    fn restoreReached(self: *Campaign, journal: Journal) Error!void {
+        if (self.loading_summary) {
+            const names = try self.allocator.alloc([]const u8, journal.reached.len);
+            defer self.allocator.free(names);
+            for (journal.reached, names) |count, *name| name.* = count.name;
+            self.summary.reached = try initReached(self.allocator, names);
+        }
+        if (self.summary.reached.len != journal.reached.len) return error.IncompatibleCampaign;
+        for (self.summary.reached, journal.reached) |*count, recorded| {
+            if (!std.mem.eql(u8, count.name, recorded.name)) return error.IncompatibleCampaign;
+            count.cases = recorded.cases;
+        }
+    }
+
     /// Atomically replace the journal so a kill leaves the previous checkpoint.
     fn checkpoint(self: *Campaign, stop_reason: ?StopReason) Error!void {
         const dir = self.directory.?;
@@ -481,6 +559,7 @@ const Campaign = struct {
             .elapsed_ns = self.summary.elapsed_ns,
             .faults = self.summary.faults,
             .cases_without_faults = self.summary.cases_without_faults,
+            .reached = self.summary.reached,
             .metrics = computeMetrics(self.summary.executed_cases, self.summary.elapsed_ns, self.failures.items),
             .failures = self.failures.items,
             .errors = self.errors.items,

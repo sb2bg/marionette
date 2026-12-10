@@ -210,6 +210,17 @@ pub const Env = struct {
         self.recorder().record(fmt, args);
     }
 
+    /// Mark a state the run reached, such as a crash between a write and
+    /// its sync. A harness that lists `name` in `must_reach` fails a fuzz
+    /// loop, crash sweep, or campaign that never reaches it. `name` uses
+    /// letters, digits, and `._-:`. Production envs record nothing.
+    pub fn reach(self: Env, comptime name: []const u8) void {
+        comptime validateReachName(name);
+        if (self.trace.world) |world| {
+            world.record("run.reach name={s}", .{name}) catch |err| world.latchRecordingFailure(err);
+        }
+    }
+
     /// Draw and trace a simulation-only fault hook.
     ///
     /// User code places these hooks at domain-specific fault points. The
@@ -241,6 +252,15 @@ pub const Env = struct {
         return fired;
     }
 };
+
+/// A reach name is one trace token: letters, digits, and `._-:`.
+pub fn validateReachName(comptime name: []const u8) void {
+    if (name.len == 0 or name.len > 128) @compileError("reach name must be 1 to 128 characters");
+    for (name) |byte| switch (byte) {
+        'a'...'z', 'A'...'Z', '0'...'9', '.', '_', '-', ':' => {},
+        else => @compileError("reach name '" ++ name ++ "' may use only letters, digits, and ._-:"),
+    };
+}
 
 /// Composition root for production capabilities: host I/O, a real disk
 /// rooted below a caller-owned directory, allocation, and tracing.
@@ -501,6 +521,12 @@ pub const SimControl = struct {
     /// failure is latched and the runner reports `recording_failed`.
     pub fn record(self: SimControl, comptime fmt: []const u8, args: anytype) void {
         self.world.record(fmt, args) catch |err| self.world.latchRecordingFailure(err);
+    }
+
+    /// Mark a state the run reached; see `Env.reach`.
+    pub fn reach(self: SimControl, comptime name: []const u8) void {
+        comptime validateReachName(name);
+        self.record("run.reach name={s}", .{name});
     }
 
     /// The harness trace recorded so far. Invalidated by later events.

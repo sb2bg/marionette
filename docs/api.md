@@ -159,7 +159,9 @@ See [Property Lifecycle](run.md#property-lifecycle) for ordering and cleanup.
 - `recorder()` returns a narrow `Recorder`;
 - `record` writes one structured trace event and never fails at the call
   site;
-- `buggify` evaluates a named simulation-only fault hook.
+- `buggify` evaluates a named simulation-only fault hook;
+- `reach` marks a state the run reached, for
+  [required states](run.md#required-states).
 
 `Recorder.none()` drops events, and `Recorder.fromSink(sink)` hands each
 formatted line to a production sink. Simulation environments return a recorder
