@@ -224,7 +224,7 @@ test "clocks: a capsule carries clock options and replays" {
         .scenario = Skewed.scenario,
         .simulate = mar.World.SimulateOptions{
             .network = .{ .nodes = 2 },
-            .clocks = .{ .max_offset_ns = 20, .max_timer_delay_ns = 5 },
+            .clocks = .{ .hosts = &.{.{ .drift_ppm = 3 }}, .max_offset_ns = 20, .max_timer_delay_ns = 5 },
         },
     });
     const identity: mar.replay.Identity = .{ .build = "clocks", .sut = "skew" };
@@ -237,6 +237,7 @@ test "clocks: a capsule carries clock options and replays" {
         const encoded = try mar.replay.Capsule.encode(std.testing.allocator, &report, identity);
         defer std.testing.allocator.free(encoded);
         try std.testing.expect(std.mem.indexOf(u8, encoded, "\"max_offset_ns\":20") != null);
+        try std.testing.expect(std.mem.indexOf(u8, encoded, "\"drift_ppm\":3") != null);
         var capsule = try mar.replay.Capsule.decode(std.testing.allocator, encoded);
         defer capsule.deinit();
         var replayed = try H.replay(std.testing.allocator, &capsule, identity);
