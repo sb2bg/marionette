@@ -458,11 +458,8 @@ pub const TaskScheduler = struct {
         };
         if (task.state != .running) @panic("block from a non-running task");
         const effective_deadline_ns = if (deadline_ns) |deadline| b: {
-            const now = self.world.now();
-            if (deadline <= now) return .timed_out;
-            const duration = self.world.clock().ceilDuration(deadline - now);
-            break :b std.math.add(u64, now, duration) catch
-                @panic("scheduled deadline exceeds clock range");
+            if (deadline <= self.world.now()) return .timed_out;
+            break :b self.roundDeadline(deadline);
         } else null;
 
         var message: SwitchMessage = .{
@@ -564,7 +561,7 @@ pub const TaskScheduler = struct {
             if (clock_deadline) |deadline| if (retargets != self.retargets) {
                 retargets = self.retargets;
                 effective_deadline_ns = self.roundDeadline(deadline.trueNs());
-                if (effective_deadline_ns.? <= self.world.now()) return .timed_out;
+                if (effective_deadline_ns) |at| if (at <= self.world.now()) return .timed_out;
             };
 
             switch (self.stepOnce() catch |err| {
@@ -608,11 +605,15 @@ pub const TaskScheduler = struct {
 
     /// A deadline rounded up to the next tick boundary from now, or now once
     /// it has passed.
-    fn roundDeadline(self: *Self, deadline: u64) u64 {
+    /// The first tick at or after `deadline`, or null when no tick in the
+    /// clock's range reaches it, so the wait never times out.
+    fn roundDeadline(self: *Self, deadline: u64) ?u64 {
         const now = self.world.now();
         if (deadline <= now) return now;
-        const duration = self.world.clock().ceilDuration(deadline - now);
-        return std.math.add(u64, now, duration) catch @panic("scheduled deadline exceeds clock range");
+        const tick = self.world.clock().tick_ns;
+        const remainder = (deadline - now) % tick;
+        if (remainder == 0) return deadline;
+        return std.math.add(u64, deadline, tick - remainder) catch null;
     }
 
     /// Reproject every armed host-clock deadline after a clock fault, and

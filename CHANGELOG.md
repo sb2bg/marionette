@@ -59,6 +59,11 @@
   or is signaled, as a process's threads end with it. They used to resolve
   paths against the root and run on after the program ended. Children it
   spawned still outlive it.
+- **Timeouts past the clock's range never fire.** A sleep, futex wait,
+  connect, or batch wait whose timeout lies past the end of the simulated
+  clock, or past its last tick on a coarse `tick_ns`, now waits until woken
+  or canceled. Sleeps and coarse-tick waits used to panic, and some waits
+  past the range timed out at once.
 
 ## v0.11.0 - 2026-12-10
 

@@ -501,3 +501,33 @@ test "clocks: a far-future absolute deadline waits instead of expiring" {
     sleeping.cancel(io);
     long_sleep.cancel(io);
 }
+
+test "clocks: an absolute deadline near the end of time on a coarse tick waits" {
+    if (!fibers) return error.SkipZigTest;
+    var world = try mar.World.init(std.testing.allocator, .{ .seed = 0, .tick_ns = 10 });
+    defer world.deinit();
+    const sim = try world.simulate(.{});
+    const io = sim.env.io();
+    const late: Io.Timeout = .{ .deadline = .{ .raw = .fromNanoseconds(std.math.maxInt(u64) - 3), .clock = .awake } };
+    var waiter: FutexWaiter = .{ .io = io, .world = &world, .timeout = late };
+    var task = try io.concurrent(FutexWaiter.run, .{&waiter});
+    try Io.sleep(io, .fromNanoseconds(100), .awake);
+    io.futexWake(u32, &waiter.word, 1);
+    task.await(io);
+    try std.testing.expectEqual(@as(?u64, 100), waiter.woke_at);
+}
+
+test "clocks: a deadline a slow host's clock never reaches waits" {
+    if (!fibers) return error.SkipZigTest;
+    var world = try mar.World.init(std.testing.allocator, .{ .seed = 0 });
+    defer world.deinit();
+    const sim = try world.simulate(.{ .clocks = .{ .hosts = &.{.{ .offset_ns = -1000 }} } });
+    const io = sim.env.io();
+    const late: Io.Timeout = .{ .deadline = .{ .raw = .fromNanoseconds(std.math.maxInt(u64) - 3), .clock = .awake } };
+    var waiter: FutexWaiter = .{ .io = io, .world = &world, .timeout = late };
+    var task = try io.concurrent(FutexWaiter.run, .{&waiter});
+    try Io.sleep(io, .fromNanoseconds(100), .awake);
+    io.futexWake(u32, &waiter.word, 1);
+    task.await(io);
+    try std.testing.expectEqual(@as(?u64, 100), waiter.woke_at);
+}
