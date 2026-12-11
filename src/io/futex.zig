@@ -180,22 +180,7 @@ pub fn Ops(comptime Backend: type) type {
 
         fn simFutexDeadline(backend: *Backend, timeout: Io.Timeout) ?u64 {
             if (timeout != .none and !supportsClock(clocks_module.baseClock(timeout))) return null;
-            return switch (timeout) {
-                .none => null,
-                .duration => |duration| {
-                    if (!supportsClock(duration.clock)) return null;
-                    if (duration.raw.nanoseconds <= 0) return backend.world.now();
-
-                    const now = backend.world.now();
-                    const delta: u64 = std.math.cast(u64, duration.raw.nanoseconds) orelse return null;
-                    if (std.math.maxInt(u64) - now < delta) return null;
-                    return now + delta;
-                },
-                .deadline => |deadline| {
-                    if (!supportsClock(deadline.clock)) return null;
-                    return std.math.cast(u64, deadline.raw.nanoseconds) orelse backend.world.now();
-                },
-            };
+            return backend.singleClockDeadline(timeout);
         }
 
         pub fn simFutexWaitUncancelable(userdata: ?*anyopaque, ptr: *const u32, expected: u32) void {

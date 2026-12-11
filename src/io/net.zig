@@ -37,25 +37,7 @@ pub fn Ops(comptime Backend: type) type {
             timeout: Io.Timeout,
         ) error{OptionUnsupported}!?u64 {
             if (timeout != .none and !simulatedClockSupported(clocks_module.baseClock(timeout))) return error.OptionUnsupported;
-            const timestamp = switch (timeout) {
-                .none => return null,
-                .duration => |duration| blk: {
-                    if (!simulatedClockSupported(duration.clock)) return error.OptionUnsupported;
-                    break :blk Io.Timestamp.fromNanoseconds(
-                        std.math.add(
-                            i96,
-                            @intCast(backend.world.now()),
-                            duration.raw.nanoseconds,
-                        ) catch std.math.maxInt(i96),
-                    );
-                },
-                .deadline => |deadline| blk: {
-                    if (!simulatedClockSupported(deadline.clock)) return error.OptionUnsupported;
-                    break :blk deadline.raw;
-                },
-            };
-            if (timestamp.nanoseconds <= 0) return 0;
-            return std.math.cast(u64, timestamp.nanoseconds) orelse std.math.maxInt(u64);
+            return backend.singleClockDeadline(timeout);
         }
 
         fn simulatedClockSupported(clock: Io.Clock) bool {

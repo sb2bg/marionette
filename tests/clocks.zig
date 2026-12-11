@@ -466,3 +466,38 @@ test "clocks: a timer that fired stays fired when the clock steps back" {
     task.await(io);
     try std.testing.expectEqual(@as(?u64, 1000), sleeper.woke_at);
 }
+
+test "clocks: CPU clocks are not host clocks" {
+    var world = try mar.World.init(std.testing.allocator, .{ .seed = 0 });
+    defer world.deinit();
+    const sim = try world.simulate(.{ .clocks = .{ .hosts = &.{.{ .offset_ns = 5 }} } });
+    try std.testing.expectError(error.ClockUnavailable, sim.control.hostClock(0, .cpu_process));
+    try std.testing.expectError(error.ClockUnavailable, sim.control.hostClock(0, .cpu_thread));
+}
+
+test "clocks: a far-future absolute deadline waits instead of expiring" {
+    if (!fibers) return error.SkipZigTest;
+    var world = try mar.World.init(std.testing.allocator, .{ .seed = 0 });
+    defer world.deinit();
+    const sim = try world.simulate(.{});
+    const io = sim.env.io();
+    const never: Io.Timeout = .{ .deadline = .{ .raw = .fromNanoseconds(std.math.maxInt(i96)), .clock = .awake } };
+
+    var waiter: FutexWaiter = .{ .io = io, .world = &world, .timeout = never };
+    var task = try io.concurrent(FutexWaiter.run, .{&waiter});
+    var sleeper: Sleeper = .{ .io = io, .world = &world, .timeout = never };
+    var sleeping = try io.concurrent(Sleeper.run, .{&sleeper});
+    // A duration past the clock's range used to panic.
+    var long: Sleeper = .{ .io = io, .world = &world, .timeout = .{ .duration = .{ .raw = .fromNanoseconds(std.math.maxInt(i96)), .clock = .awake } } };
+    var long_sleep = try io.concurrent(Sleeper.run, .{&long});
+    try Io.sleep(io, .fromNanoseconds(100), .awake);
+    try std.testing.expectEqual(@as(?u64, null), waiter.woke_at);
+    try std.testing.expectEqual(@as(?u64, null), sleeper.woke_at);
+    try std.testing.expectEqual(@as(?u64, null), long.woke_at);
+    try std.testing.expectEqual(@as(usize, 3), sim.control.blockedTaskCount());
+    io.futexWake(u32, &waiter.word, 1);
+    task.await(io);
+    try std.testing.expectEqual(@as(?u64, 100), waiter.woke_at);
+    sleeping.cancel(io);
+    long_sleep.cancel(io);
+}

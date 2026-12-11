@@ -553,9 +553,14 @@ pub const SimControl = struct {
         self.tasks.retargetDeadlines();
     }
 
-    /// What `clock` reads on `host` now.
+    /// What `clock` reads on `host` now. CPU-time clocks are not simulated
+    /// and return `ClockUnavailable`.
     pub fn hostClock(self: SimControl, host: usize, clock: std.Io.Clock) !i128 {
         if (host >= self.world.host_count) return error.InvalidNode;
+        switch (clock) {
+            .real, .awake, .boot => {},
+            .cpu_process, .cpu_thread => return error.ClockUnavailable,
+        }
         return self.world.hostClockNow(host, clock);
     }
 

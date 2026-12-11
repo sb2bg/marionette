@@ -24,15 +24,7 @@ pub fn Ops(comptime Backend: type) type {
         }
 
         fn deadlineFor(backend: *Backend, timeout: Io.Timeout) ?u64 {
-            const timestamp = switch (timeout) {
-                .none => return null,
-                .duration => |duration| Io.Timestamp.fromNanoseconds(
-                    std.math.add(i96, @intCast(backend.world.now()), duration.raw.nanoseconds) catch std.math.maxInt(i96),
-                ),
-                .deadline => |deadline| deadline.raw,
-            };
-            if (timestamp.nanoseconds <= 0) return 0;
-            return std.math.cast(u64, timestamp.nanoseconds) orelse std.math.maxInt(u64);
+            return backend.singleClockDeadline(timeout);
         }
 
         fn timeoutClockSupported(timeout: Io.Timeout) bool {
