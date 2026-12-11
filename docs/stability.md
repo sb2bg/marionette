@@ -37,7 +37,7 @@ candidate.
 | `mar.testing.Seeds` | Becomes a candidate once Jig has moved to it, which counts toward independent usability. |
 | Unix-domain stream sockets, `SimulateOptions.unix_stream_buffer_bytes` | Jig is the pinned validation. A full backlog refuses; see [Unix-Domain Streams](std-io-net-conformance.md#unix-domain-streams). |
 | Simulated child processes: `sim.installPrograms`, `sim.signal`, `sim.inheritedOutput`, `mar.process.{Program,Signal,SignalTarget,supported}` | No `exe = .file` or `start_suspended`, no Windows or WASI hosts; see [Child Processes](api.md#child-processes). |
-| Host clocks: `SimulateOptions.clocks` (`mar.ClockOptions`), `Control.jumpClock`, `suspendClock`, `setClockDrift`, `hostClock` | New in 0.12. Waits other than sleeps keep the deadline they armed with. See [Host Clocks](clocks.md). |
+| Host clocks: `SimulateOptions.clocks` (`mar.ClockOptions`), `Control.jumpClock`, `suspendClock`, `setClockDrift`, `hostClock` | New in 0.12. See [Host Clocks](clocks.md). |
 | Required states: `Env.reach`, `Control.reach`, the harness's `must_reach`, `CrashSweepOptions.must_reach`, `campaign.Options.must_reach`, `Summary.reached`, `mar.trace.markReached` | New in 0.12. See [Required States](run.md#required-states). |
 | Fuzz input: `H.runFuzzInput`, `H.runFuzzInputWithArtifacts`, `H.expectFuzzInputPass`, `mar.testing.fuzzDecisions`, `World.DecisionSource` | New in 0.12; follows `std.testing.fuzz`, which is still changing. See [Fuzz Input](run.md#fuzz-input). |
 

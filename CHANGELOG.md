@@ -17,8 +17,9 @@
   its own `real`, `awake`, and `boot` clocks over the shared timeline: fixed
   or seeded offsets and drift, and timer delays drawn per sleep or timed
   wait. `Control.jumpClock`, `suspendClock`, and `setClockDrift` inject
-  wall-clock jumps, suspends, and drift changes, and `hostClock` reads a
-  host's clock. Every draw is on the decision tape and the options travel in
+  wall-clock jumps, suspends, and drift changes, and move every armed
+  timeout to the true time its host's clock now reaches it. `hostClock`
+  reads a host's clock. Every draw is on the decision tape and the options travel in
   capsules. Without them no clock model exists, so 0.11 traces, tapes, and
   capsules replay unchanged. See [Host Clocks](docs/clocks.md).
 

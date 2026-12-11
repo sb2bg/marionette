@@ -45,6 +45,9 @@ pub const FutexWaitSet = struct {
         /// consumed and delivered as `.canceled`, either at entry or by
         /// interrupting the wait.
         block_until_cancelable: *const fn (ptr: *anyopaque, key: usize, deadline_ns: ?u64) FutexWaitResult,
+        /// Park until woken or a host-clock deadline passes; a clock fault
+        /// reprojects the deadline while parked.
+        block_until_deadline: *const fn (ptr: *anyopaque, key: usize, deadline: *const clocks_module.Deadline, cancelable: bool) FutexWaitResult,
         wake: *const fn (ptr: *anyopaque, key: usize, max_count: usize) usize,
     };
 
@@ -58,6 +61,13 @@ pub const FutexWaitSet = struct {
 
     pub fn blockUntilCancelable(self: FutexWaitSet, key: usize, deadline_ns: ?u64) FutexWaitResult {
         return self.vtable.block_until_cancelable(self.ptr, key, deadline_ns);
+    }
+
+    /// `blockUntil` or `blockUntilCancelable` on an armed host-clock
+    /// deadline, or with none.
+    pub fn blockUntilDeadline(self: FutexWaitSet, key: usize, deadline: ?*const clocks_module.Deadline, cancelable: bool) FutexWaitResult {
+        const armed = deadline orelse return if (cancelable) self.blockUntilCancelable(key, null) else self.blockUntil(key, null);
+        return self.vtable.block_until_deadline(self.ptr, key, armed, cancelable);
     }
 
     pub fn wake(self: FutexWaitSet, key: usize, max_count: usize) usize {
@@ -147,15 +157,20 @@ pub fn Ops(comptime Backend: type) type {
                 if (runtime.takeCancelRequest()) return error.Canceled;
             }
             if (@atomicLoad(u32, ptr, .monotonic) != expected) return;
-            const deadline_ns = simFutexDeadline(backend, timeout);
-            if (deadline_ns != null and deadline_ns.? <= backend.world.now()) return;
+            var armed: clocks_module.Deadline = undefined;
+            const deadline: ?*clocks_module.Deadline = if (simFutexDeadline(backend, timeout)) |single_clock_ns| blk: {
+                backend.armDeadline(&armed, timeout, single_clock_ns);
+                break :blk &armed;
+            } else null;
+            defer if (deadline) |active| backend.disarmDeadline(active);
+            if (deadline) |active| if (active.trueNs() <= backend.world.now()) return;
 
             // Cooperative atomicity: no task can run between this value check
             // and the park unless this function yields.
             const wait_set = backend.futex_wait_set orelse @panic("sim futex wait requires an attached scheduler");
             const key = backend.beginFutexWait(ptr);
             defer backend.endFutexWait(ptr);
-            switch (wait_set.blockUntilCancelable(key, deadline_ns)) {
+            switch (wait_set.blockUntilDeadline(key, deadline, true)) {
                 .woken => {},
                 .timed_out => {},
                 .canceled => return error.Canceled,
@@ -165,7 +180,6 @@ pub fn Ops(comptime Backend: type) type {
 
         fn simFutexDeadline(backend: *Backend, timeout: Io.Timeout) ?u64 {
             if (timeout != .none and !supportsClock(clocks_module.baseClock(timeout))) return null;
-            if (backend.independentDeadline(timeout)) |deadline| return deadline;
             return switch (timeout) {
                 .none => null,
                 .duration => |duration| {

@@ -5,6 +5,7 @@
 //! reports readiness, and translates engine outcomes into `std.Io` errors.
 
 const std = @import("std");
+const clocks_module = @import("../clocks.zig");
 
 const network_module = @import("../network/root.zig");
 const Io = std.Io;
@@ -23,7 +24,6 @@ pub fn Ops(comptime Backend: type) type {
         }
 
         fn deadlineFor(backend: *Backend, timeout: Io.Timeout) ?u64 {
-            if (backend.independentDeadline(timeout)) |deadline| return deadline;
             const timestamp = switch (timeout) {
                 .none => return null,
                 .duration => |duration| Io.Timestamp.fromNanoseconds(
@@ -123,8 +123,13 @@ pub fn Ops(comptime Backend: type) type {
             try takeCancel(backend);
             if (!backend.processIsAlive()) return error.NetworkDown;
             if (!timeoutClockSupported(options.timeout)) return error.OptionUnsupported;
-            const deadline = deadlineFor(backend, options.timeout);
-            if (deadline) |at| if (at <= backend.world.now()) return error.Timeout;
+            var armed: clocks_module.Deadline = undefined;
+            const deadline: ?*clocks_module.Deadline = if (deadlineFor(backend, options.timeout)) |single_clock_ns| blk: {
+                backend.armDeadline(&armed, options.timeout, single_clock_ns);
+                break :blk &armed;
+            } else null;
+            defer if (deadline) |active| backend.disarmDeadline(active);
+            if (deadline) |at| if (at.trueNs() <= backend.world.now()) return error.Timeout;
             const node = try host(backend);
 
             const connection = backend.allocator.create(Backend.ConnectionState) catch return error.SystemResources;
@@ -147,7 +152,7 @@ pub fn Ops(comptime Backend: type) type {
             while (true) {
                 // Scheduler waits round up to a tick. A handshake becoming
                 // ready at that tick must not beat its earlier raw deadline.
-                if (deadline) |at| if (at <= backend.world.now()) {
+                if (deadline) |at| if (at.trueNs() <= backend.world.now()) {
                     backend.world.record("io.net.connect_timeout handle={} conn={}", .{ handle, conn_id }) catch {};
                     engine.abort(conn_id);
                     backend.retireNetHandle(handle);
@@ -177,7 +182,7 @@ pub fn Ops(comptime Backend: type) type {
                     return error.WouldBlock;
                 };
                 connection.waiters += 1;
-                const result = wait_set.blockUntilCancelable(backend.connectionWaitKey(handle), deadline);
+                const result = wait_set.blockUntilDeadline(backend.connectionWaitKey(handle), deadline, true);
                 connection.waiters -= 1;
                 switch (result) {
                     .woken, .timed_out => {},

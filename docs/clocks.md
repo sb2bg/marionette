@@ -70,11 +70,13 @@ const reading = try control.hostClock(1, .real);
   not stop meanwhile.
 - `setClockDrift` changes the rate from now on; readings stay continuous.
 
-Each records an event (`clock.jump`, `clock.suspend`, `clock.drift`). Each
-wakes sleepers so they reread their clock: a sleep whose deadline a jump
-passed fires then, after its timer delay. A futex, connect, or batch wait
-keeps the true deadline it computed when it armed. A fault in a run without
-clock options starts the clocks then, every host on true time. To inject
+Each records an event (`clock.jump`, `clock.suspend`, `clock.drift`) and
+moves every armed timeout, parked or not: a sleep, futex wait, connect, or
+batch wait fires when its host's clock reaches the reading it waits for. A
+fault that carries the clock past that reading fires it then, after its
+timer delay; a timeout that already fired stays fired when the clock later
+steps back. A fault in a run without clock options starts the clocks then,
+every host on true time, and moves timeouts armed before it too. To inject
 faults at seeded times and sizes, draw them with `Control.chooseIntLessThan`
 in the scenario, so they are on the tape.
 

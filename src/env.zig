@@ -525,14 +525,13 @@ pub const SimControl = struct {
     }
 
     /// Jump `host`'s real clock by `delta_ns`, forward or backward. Its
-    /// awake and boot clocks do not move. Sleepers on an absolute real-clock
-    /// deadline wake when it passes; other waits keep the deadline they
-    /// computed. Recorded as `clock.jump`.
+    /// awake and boot clocks do not move, and a wait times out when its
+    /// absolute real-clock deadline passes. Recorded as `clock.jump`.
     pub fn jumpClock(self: SimControl, host: usize, delta_ns: i64) !void {
         const model = try self.clockModel(host);
         model.hosts[host].jumped += delta_ns;
         try self.world.record("clock.jump host={} delta_ns={}", .{ host, delta_ns });
-        try self.tasks.wakeSleepers();
+        self.tasks.retargetDeadlines();
     }
 
     /// Account `duration_ns` of suspend on `host`: its boot and real clocks
@@ -542,7 +541,7 @@ pub const SimControl = struct {
         const model = try self.clockModel(host);
         model.hosts[host].suspended += duration_ns;
         try self.world.record("clock.suspend host={} duration_ns={}", .{ host, duration_ns });
-        try self.tasks.wakeSleepers();
+        self.tasks.retargetDeadlines();
     }
 
     /// Change `host`'s clock drift from now on. Recorded as `clock.drift`.
@@ -551,7 +550,7 @@ pub const SimControl = struct {
         const model = try self.clockModel(host);
         model.hosts[host].setDrift(drift_ppm, self.world.now());
         try self.world.record("clock.drift host={} drift_ppm={}", .{ host, drift_ppm });
-        try self.tasks.wakeSleepers();
+        self.tasks.retargetDeadlines();
     }
 
     /// What `clock` reads on `host` now.

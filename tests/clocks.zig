@@ -289,3 +289,180 @@ test "clocks: network timeouts run on the host's clock" {
     // clock's rounding.
     try std.testing.expect(world.now() - start >= 99 and world.now() - start <= 100);
 }
+
+fn realAt(ns: i96) Io.Timeout {
+    return .{ .deadline = .{ .raw = .fromNanoseconds(ns), .clock = .real } };
+}
+
+const FutexWaiter = struct {
+    io: Io,
+    world: *mar.World,
+    timeout: Io.Timeout,
+    word: u32 = 0,
+    woke_at: ?u64 = null,
+
+    fn run(self: *FutexWaiter) void {
+        self.io.futexWaitTimeout(u32, &self.word, 0, self.timeout) catch return;
+        self.woke_at = self.world.now();
+    }
+};
+
+test "clocks: a jump moves a parked futex wait's deadline either way" {
+    if (!fibers) return error.SkipZigTest;
+    var world = try mar.World.init(std.testing.allocator, .{ .seed = 0 });
+    defer world.deinit();
+    const sim = try world.simulate(.{});
+    const io = sim.env.io();
+
+    var earlier: FutexWaiter = .{ .io = io, .world = &world, .timeout = realAt(1000) };
+    var first = try io.concurrent(FutexWaiter.run, .{&earlier});
+    try Io.sleep(io, .fromNanoseconds(100), .awake);
+    try sim.control.jumpClock(0, 600);
+    first.await(io);
+    try std.testing.expectEqual(@as(?u64, 400), earlier.woke_at);
+
+    // Real reads 1000 at true 400; wait for 1500, then step back 300.
+    var later: FutexWaiter = .{ .io = io, .world = &world, .timeout = realAt(1500) };
+    var second = try io.concurrent(FutexWaiter.run, .{&later});
+    try Io.sleep(io, .fromNanoseconds(100), .awake);
+    try sim.control.jumpClock(0, -300);
+    second.await(io);
+    try std.testing.expectEqual(@as(?u64, 1200), later.woke_at);
+    try std.testing.expect(world.armed_deadlines.head == null);
+}
+
+const Jumper = struct {
+    control: mar.Control,
+    io: Io,
+
+    fn run(self: *Jumper) void {
+        Io.sleep(self.io, .fromNanoseconds(100), .awake) catch return;
+        self.control.jumpClock(0, 600) catch return;
+    }
+};
+
+test "clocks: a jump moves the main context's parked deadline" {
+    if (!fibers) return error.SkipZigTest;
+    var world = try mar.World.init(std.testing.allocator, .{ .seed = 0 });
+    defer world.deinit();
+    const sim = try world.simulate(.{});
+    const io = sim.env.io();
+    var jumper: Jumper = .{ .control = sim.control, .io = io };
+    var task = try io.concurrent(Jumper.run, .{&jumper});
+    var word: u32 = 0;
+    try io.futexWaitTimeout(u32, &word, 0, realAt(1000));
+    try std.testing.expectEqual(@as(u64, 400), world.now());
+    task.await(io);
+}
+
+const Connector = struct {
+    io: Io,
+    world: *mar.World,
+    result: ?anyerror = null,
+    at: u64 = 0,
+
+    fn run(self: *Connector) void {
+        if (mar.AnyNetworkControl.hostIp4(0, 7000).connect(self.io, .{ .mode = .stream, .timeout = realAt(1000) })) |stream| {
+            stream.close(self.io);
+        } else |err| self.result = err;
+        self.at = self.world.now();
+    }
+};
+
+test "clocks: a jump moves a parked connect's deadline" {
+    if (!fibers) return error.SkipZigTest;
+    var world = try mar.World.init(std.testing.allocator, .{ .seed = 7 });
+    defer world.deinit();
+    const sim = try world.simulate(.{ .network = .{ .nodes = 2 } });
+    const server_io = (try sim.envForNode(0)).io();
+    const client_io = (try sim.envForNode(1)).io();
+    var listener = try mar.AnyNetworkControl.hostIp4(0, 7000).listen(server_io, .{});
+    defer listener.deinit(server_io);
+    try sim.control.network.setLatency(.{ .min_latency_ns = 0, .latency_jitter_ns = std.math.maxInt(u64) });
+
+    var connector: Connector = .{ .io = client_io, .world = &world };
+    var task = try client_io.concurrent(Connector.run, .{&connector});
+    try Io.sleep(server_io, .fromNanoseconds(100), .awake);
+    try sim.control.jumpClock(1, 600);
+    task.await(client_io);
+    try std.testing.expectEqual(@as(?anyerror, error.Timeout), connector.result);
+    try std.testing.expectEqual(@as(u64, 400), connector.at);
+}
+
+const BatchReader = struct {
+    io: Io,
+    world: *mar.World,
+    handle: Io.net.Socket.Handle,
+    timed_out: bool = false,
+    at: u64 = 0,
+
+    fn run(self: *BatchReader) void {
+        var buffer: [1]u8 = undefined;
+        var data = [_][]u8{&buffer};
+        var storage: [1]Io.Operation.Storage = undefined;
+        var batch = Io.Batch.init(&storage);
+        defer batch.cancel(self.io);
+        _ = batch.add(.{ .net_read = .{ .socket_handle = self.handle, .data = &data } });
+        if (batch.awaitConcurrent(self.io, realAt(1000))) |_| {} else |err| self.timed_out = err == error.Timeout;
+        self.at = self.world.now();
+    }
+};
+
+test "clocks: a backward jump delays a parked batch's deadline" {
+    if (!fibers) return error.SkipZigTest;
+    var world = try mar.World.init(std.testing.allocator, .{ .seed = 7 });
+    defer world.deinit();
+    const sim = try world.simulate(.{ .network = .{ .nodes = 2 } });
+    const server_io = (try sim.envForNode(0)).io();
+    const client_io = (try sim.envForNode(1)).io();
+    try sim.control.network.setLatency(.{ .min_latency_ns = 1 });
+    const address = mar.AnyNetworkControl.hostIp4(0, 7000);
+    var listener = try address.listen(server_io, .{});
+    defer listener.deinit(server_io);
+    const client = try address.connect(client_io, .{ .mode = .stream });
+    defer client.close(client_io);
+    const server = try listener.accept(server_io);
+    defer server.close(server_io);
+
+    const start = world.now();
+    var reader: BatchReader = .{ .io = server_io, .world = &world, .handle = server.socket.handle };
+    var task = try server_io.concurrent(BatchReader.run, .{&reader});
+    try Io.sleep(client_io, .fromNanoseconds(100), .awake);
+    try sim.control.jumpClock(0, -200);
+    task.await(server_io);
+    try std.testing.expect(reader.timed_out);
+    try std.testing.expectEqual(@as(u64, 1200), reader.at);
+    try std.testing.expect(start < 1000);
+}
+
+test "clocks: a killed task's armed deadline is disarmed" {
+    if (!fibers) return error.SkipZigTest;
+    var world = try mar.World.init(std.testing.allocator, .{ .seed = 0 });
+    defer world.deinit();
+    const sim = try world.simulate(.{ .network = .{ .nodes = 2 } });
+    const io = (try sim.envForNode(1)).io();
+    var waiter: FutexWaiter = .{ .io = io, .world = &world, .timeout = realAt(1000) };
+    _ = try io.concurrent(FutexWaiter.run, .{&waiter});
+    try Io.sleep(sim.env.io(), .fromNanoseconds(100), .awake);
+    try std.testing.expect(world.armed_deadlines.head != null);
+    try sim.control.process.kill(1);
+    try std.testing.expect(world.armed_deadlines.head == null);
+    try sim.control.jumpClock(1, 600);
+    try std.testing.expectEqual(@as(?u64, null), waiter.woke_at);
+}
+
+test "clocks: a timer that fired stays fired when the clock steps back" {
+    if (!fibers) return error.SkipZigTest;
+    var world = try mar.World.init(std.testing.allocator, .{ .seed = 0 });
+    defer world.deinit();
+    const sim = try world.simulate(.{});
+    const io = sim.env.io();
+    var sleeper: Sleeper = .{ .io = io, .world = &world, .timeout = realAt(1000) };
+    var task = try io.concurrent(Sleeper.run, .{&sleeper});
+    // The main context's wait ends at 1000 before the sleeper, which fired
+    // at the same time, runs again.
+    try Io.sleep(io, .fromNanoseconds(1000), .awake);
+    try sim.control.jumpClock(0, -500);
+    task.await(io);
+    try std.testing.expectEqual(@as(?u64, 1000), sleeper.woke_at);
+}

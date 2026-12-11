@@ -186,6 +186,8 @@ pub const World = struct {
     host_count: usize = 1,
     /// Per-host clocks, created by clock options or the first clock fault.
     clock_model: ?clocks_module.Model = null,
+    /// Timeouts armed on host clocks, reprojected by clock faults.
+    armed_deadlines: clocks_module.DeadlineList = .{},
     /// First unmodeled operation touched under strict capabilities.
     unsupported_operation: ?[]const u8 = null,
 
@@ -1125,21 +1127,44 @@ pub const World = struct {
         return model.hosts[host].read(which, self.now());
     }
 
-    /// The true time at which `host`'s clock passes `timeout`, with a drawn
-    /// timer delay; null for no timeout. Requires the clock model and a
-    /// supported clock.
-    pub fn hostDeadline(self: *World, host: usize, timeout: std.Io.Timeout) ?u64 {
-        const model = &self.clock_model.?;
-        const state = model.hosts[host];
+    /// Arm `timeout` (not `.none`, on a supported clock) on `host`'s clocks
+    /// and register it, so clock faults reproject it until `disarmDeadline`.
+    /// Without a clock model every clock reads true time, and the
+    /// deadline is the caller's own true-time arithmetic, `single_clock_ns`.
+    /// With one, the timer delay is drawn when the deadline is still ahead.
+    pub fn armDeadline(self: *World, deadline: *clocks_module.Deadline, task: ?u64, host: usize, timeout: std.Io.Timeout, single_clock_ns: u64) void {
         const base = clocks_module.baseClock(timeout);
-        const now_ns = self.now();
-        const at = switch (timeout) {
-            .none => return null,
-            .duration => |duration| state.trueTimeAt(base, state.read(base, now_ns) + duration.raw.nanoseconds, now_ns),
-            .deadline => |deadline| state.trueTimeAt(base, deadline.raw.nanoseconds, now_ns),
-        };
-        if (at <= now_ns) return at;
-        return at +| self.timerDelay();
+        if (self.clock_model) |*model| {
+            const state = model.hosts[host];
+            const now_ns = self.now();
+            const target: i128 = switch (timeout) {
+                .none => unreachable,
+                .duration => |duration| state.read(base, now_ns) + duration.raw.nanoseconds,
+                .deadline => |at| at.raw.nanoseconds,
+            };
+            const due = state.trueTimeAt(base, target, now_ns);
+            deadline.* = .{ .host = host, .base = base, .target = target, .due = due };
+            if (due > now_ns) deadline.delay = self.timerDelay();
+        } else {
+            deadline.* = .{ .host = host, .base = base, .target = single_clock_ns, .due = single_clock_ns };
+        }
+        deadline.task = task;
+        self.armed_deadlines.arm(deadline);
+    }
+
+    /// Disarm the deadlines on a retired task's discarded stack.
+    pub fn disarmTaskDeadlines(self: *World, task: u64) void {
+        self.armed_deadlines.disarmTask(task);
+    }
+
+    pub fn disarmDeadline(self: *World, deadline: *clocks_module.Deadline) void {
+        self.armed_deadlines.disarm(deadline);
+    }
+
+    /// Reproject every armed deadline after a clock fault.
+    pub fn refreshDeadlines(self: *World) void {
+        const model = &(self.clock_model orelse return);
+        self.armed_deadlines.refresh(model, self.now());
     }
 
     /// A drawn timer delay, or zero.

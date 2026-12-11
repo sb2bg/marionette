@@ -67,6 +67,72 @@ pub fn baseClock(timeout: Io.Timeout) Io.Clock {
     };
 }
 
+/// A timeout armed on one host's clock. Its true time moves when a clock
+/// fault changes when that clock reaches the target, until it has passed.
+/// Armed deadlines are registered with the world, so they must stay at one
+/// address until disarmed.
+pub const Deadline = struct {
+    host: usize,
+    base: Io.Clock,
+    /// The base clock reading the timeout waits for.
+    target: i128,
+    /// The true time the base clock reaches `target`, as last projected.
+    /// Fixed once it has passed.
+    due: u64,
+    /// Timer delay after `due`.
+    delay: u64 = 0,
+    /// The scheduler task whose stack holds this deadline; null for the
+    /// main context. A killed task's stack is discarded without unwinding,
+    /// so the scheduler disarms its deadlines when it retires it.
+    task: ?u64 = null,
+    next: ?*Deadline = null,
+    prev: ?*Deadline = null,
+
+    /// The true time the timeout fires.
+    pub fn trueNs(self: *const Deadline) u64 {
+        return self.due +| self.delay;
+    }
+
+    /// Reproject `due` after a clock fault at `now`.
+    pub fn refresh(self: *Deadline, model: *const Model, now: u64) void {
+        if (self.due <= now) return;
+        self.due = model.hosts[self.host].trueTimeAt(self.base, self.target, now);
+    }
+};
+
+/// Every armed deadline, so a clock fault can reproject them.
+pub const DeadlineList = struct {
+    head: ?*Deadline = null,
+
+    pub fn arm(self: *DeadlineList, deadline: *Deadline) void {
+        deadline.prev = null;
+        deadline.next = self.head;
+        if (self.head) |head| head.prev = deadline;
+        self.head = deadline;
+    }
+
+    pub fn disarm(self: *DeadlineList, deadline: *Deadline) void {
+        if (deadline.prev) |prev| prev.next = deadline.next else self.head = deadline.next;
+        if (deadline.next) |next| next.prev = deadline.prev;
+        deadline.next = null;
+        deadline.prev = null;
+    }
+
+    /// Disarm every deadline on `task`'s stack.
+    pub fn disarmTask(self: *DeadlineList, task: u64) void {
+        var cursor = self.head;
+        while (cursor) |deadline| {
+            cursor = deadline.next;
+            if (deadline.task == task) self.disarm(deadline);
+        }
+    }
+
+    pub fn refresh(self: *DeadlineList, model: *const Model, now: u64) void {
+        var cursor = self.head;
+        while (cursor) |deadline| : (cursor = deadline.next) deadline.refresh(model, now);
+    }
+};
+
 pub const Model = struct {
     hosts: []State,
     max_timer_delay_ns: u64,

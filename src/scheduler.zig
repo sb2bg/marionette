@@ -6,6 +6,7 @@ const disk_module = @import("disk/root.zig");
 const env_module = @import("env.zig");
 const fiber = @import("fiber.zig");
 const futex_module = @import("io/futex.zig");
+const clocks_module = @import("clocks.zig");
 const io_internal = @import("io/root.zig").internal;
 const network_module = @import("network/root.zig");
 const world_module = @import("world.zig");
@@ -76,6 +77,8 @@ pub const TaskScheduler = struct {
     /// Active main-context wait, if the harness/scenario itself is blocked
     /// inside a wait-set call and driving the scheduler. See `driveMainUntil`.
     main_wait: ?MainWait = null,
+    /// Counts `retargetDeadlines`, so a main-context wait sees a fault.
+    retargets: u64 = 0,
     next_task_id: TaskId = 0,
     completed_task_count: usize = 0,
     /// Cancel-protection state for the main (non-task) context. Nothing can
@@ -162,6 +165,7 @@ pub const TaskScheduler = struct {
         reason: SwitchReason,
         key: WaitKey = 0,
         deadline_ns: ?u64 = null,
+        clock_deadline: ?*const clocks_module.Deadline = null,
         cancelable: bool = false,
         wait_result: WaitResult = .woken,
     };
@@ -179,6 +183,9 @@ pub const TaskScheduler = struct {
         state: TaskState = .ready,
         blocked_key: ?WaitKey = null,
         blocked_deadline_ns: ?u64 = null,
+        /// The host-clock deadline behind `blocked_deadline_ns`, which a
+        /// clock fault reprojects.
+        blocked_clock: ?*const clocks_module.Deadline = null,
         /// Whether the active blocked wait is a cancellation point that a
         /// `requestCancel` may interrupt. Only meaningful while blocked.
         blocked_cancelable: bool = false,
@@ -236,15 +243,17 @@ pub const TaskScheduler = struct {
             self.state = state;
             self.blocked_key = null;
             self.blocked_deadline_ns = null;
+            self.blocked_clock = null;
             self.blocked_cancelable = false;
             self.wait_result = result;
         }
 
         /// Park the task on `key`, optionally with a timeout deadline.
-        fn block(self: *Task, key: WaitKey, deadline_ns: ?u64, cancelable: bool) void {
+        fn block(self: *Task, key: WaitKey, deadline_ns: ?u64, clock_deadline: ?*const clocks_module.Deadline, cancelable: bool) void {
             self.state = .blocked;
             self.blocked_key = key;
             self.blocked_deadline_ns = deadline_ns;
+            self.blocked_clock = clock_deadline;
             self.blocked_cancelable = cancelable;
             self.wait_result = .woken;
         }
@@ -277,6 +286,7 @@ pub const TaskScheduler = struct {
     pub fn deinit(self: *Self) void {
         if (self.callback_fiber) |callback_fiber| callback_fiber.destroy();
         for (self.tasks.items) |task| {
+            self.world.disarmTaskDeadlines(task.id);
             if (task.fiber_instance) |fiber_instance| fiber_instance.destroy();
             self.allocator.destroy(task);
         }
@@ -407,7 +417,7 @@ pub const TaskScheduler = struct {
 
     // Same optimizer boundary rule as `yieldCurrent`.
     pub noinline fn blockCurrentUntil(self: *Self, key: WaitKey, deadline_ns: ?u64) WaitResult {
-        return self.blockCurrentImpl(key, deadline_ns, false);
+        return self.blockCurrentImpl(key, deadline_ns, null, false);
     }
 
     /// Park the current task on `key` as a cancellation point.
@@ -418,6 +428,18 @@ pub const TaskScheduler = struct {
     /// `.canceled`. Main-context waits are never cancelable.
     // Same optimizer boundary rule as `yieldCurrent`.
     pub noinline fn blockCurrentCancelableUntil(self: *Self, key: WaitKey, deadline_ns: ?u64) WaitResult {
+        return self.blockCurrentCancelableImpl(key, deadline_ns, null);
+    }
+
+    /// Park until `key` is woken or a host-clock deadline passes. A clock
+    /// fault reprojects the deadline while the wait is parked.
+    // Same optimizer boundary rule as `yieldCurrent`.
+    pub noinline fn blockCurrentUntilDeadline(self: *Self, key: WaitKey, deadline: *const clocks_module.Deadline, cancelable: bool) WaitResult {
+        if (cancelable) return self.blockCurrentCancelableImpl(key, deadline.trueNs(), deadline);
+        return self.blockCurrentImpl(key, deadline.trueNs(), deadline, false);
+    }
+
+    fn blockCurrentCancelableImpl(self: *Self, key: WaitKey, deadline_ns: ?u64, clock_deadline: ?*const clocks_module.Deadline) WaitResult {
         if (self.current) |task| {
             if (task.cancelDeliverable()) {
                 task.consumeCancel();
@@ -425,14 +447,14 @@ pub const TaskScheduler = struct {
                 return .canceled;
             }
         }
-        return self.blockCurrentImpl(key, deadline_ns, true);
+        return self.blockCurrentImpl(key, deadline_ns, clock_deadline, true);
     }
 
     // Same optimizer boundary rule as `yieldCurrent`.
-    noinline fn blockCurrentImpl(self: *Self, key: WaitKey, deadline_ns: ?u64, cancelable: bool) WaitResult {
+    noinline fn blockCurrentImpl(self: *Self, key: WaitKey, deadline_ns: ?u64, clock_deadline: ?*const clocks_module.Deadline, cancelable: bool) WaitResult {
         const task = self.current orelse {
             if (self.failure != null) return .failed;
-            return self.driveMainUntil(key, deadline_ns);
+            return self.driveMainUntil(key, deadline_ns, clock_deadline);
         };
         if (task.state != .running) @panic("block from a non-running task");
         const effective_deadline_ns = if (deadline_ns) |deadline| b: {
@@ -453,6 +475,7 @@ pub const TaskScheduler = struct {
             .reason = .blocked,
             .key = key,
             .deadline_ns = effective_deadline_ns,
+            .clock_deadline = clock_deadline,
             .cancelable = cancelable,
         };
         const resume_message = fiber.contextSwitchMessage(SwitchMessage, &message);
@@ -523,22 +546,26 @@ pub const TaskScheduler = struct {
     /// own deadline is reached. The main context blocking forever with no
     /// runnable work and no pending deadline is a deterministic deadlock and
     /// fails loudly.
-    fn driveMainUntil(self: *Self, key: WaitKey, deadline_ns: ?u64) WaitResult {
+    fn driveMainUntil(self: *Self, key: WaitKey, deadline_ns: ?u64, clock_deadline: ?*const clocks_module.Deadline) WaitResult {
         std.debug.assert(self.main_wait == null); // main-context waits cannot nest
 
-        const effective_deadline_ns = if (deadline_ns) |deadline| b: {
+        var effective_deadline_ns = if (deadline_ns) |deadline| b: {
             const now = self.world.now();
             if (deadline <= now) return .timed_out;
-            const duration = self.world.clock().ceilDuration(deadline - now);
-            break :b std.math.add(u64, now, duration) catch
-                @panic("scheduled deadline exceeds clock range");
+            break :b self.roundDeadline(deadline);
         } else null;
 
         self.main_wait = .{ .key = key };
         defer self.main_wait = null;
+        var retargets = self.retargets;
 
         while (true) {
             if (self.main_wait.?.woken) return .woken;
+            if (clock_deadline) |deadline| if (retargets != self.retargets) {
+                retargets = self.retargets;
+                effective_deadline_ns = self.roundDeadline(deadline.trueNs());
+                if (effective_deadline_ns.? <= self.world.now()) return .timed_out;
+            };
 
             switch (self.stepOnce() catch |err| {
                 self.latchSchedulerError(err);
@@ -577,6 +604,28 @@ pub const TaskScheduler = struct {
                 if (self.world.now() >= main_ns) return .timed_out;
             }
         }
+    }
+
+    /// A deadline rounded up to the next tick boundary from now, or now once
+    /// it has passed.
+    fn roundDeadline(self: *Self, deadline: u64) u64 {
+        const now = self.world.now();
+        if (deadline <= now) return now;
+        const duration = self.world.clock().ceilDuration(deadline - now);
+        return std.math.add(u64, now, duration) catch @panic("scheduled deadline exceeds clock range");
+    }
+
+    /// Reproject every armed host-clock deadline after a clock fault, and
+    /// move parked waits to their new deadlines. A wait whose deadline the
+    /// fault passed times out at the next scheduling step.
+    pub fn retargetDeadlines(self: *Self) void {
+        self.world.refreshDeadlines();
+        for (self.tasks.items) |task| {
+            if (task.state != .blocked) continue;
+            const deadline = task.blocked_clock orelse continue;
+            task.blocked_deadline_ns = self.roundDeadline(deadline.trueNs());
+        }
+        self.retargets +%= 1;
     }
 
     /// Move every blocked task whose deadline has passed into the ready set.
@@ -743,6 +792,7 @@ pub const TaskScheduler = struct {
                     returned_task.block(
                         returned_message.key,
                         returned_message.deadline_ns,
+                        returned_message.clock_deadline,
                         returned_message.cancelable,
                     );
                     try scheduler.recordBlock(returned_task.id, returned_message.key, returned_message.deadline_ns);
@@ -799,6 +849,8 @@ pub const TaskScheduler = struct {
         // are back on the scheduler stack. Nothing can resume this task, so the
         // active table can forget the full record while stable task ids remain
         // represented by `next_task_id` and `completed_task_count`.
+        // Deadlines live on the task's stack: unlink them before freeing it.
+        self.world.disarmTaskDeadlines(task.id);
         if (task.fiber_instance) |fiber_instance| fiber_instance.destroy();
         if (task.opaque_entry) |adapter| self.releaseOpaqueEntry(adapter);
 
@@ -1281,6 +1333,16 @@ fn waitSetBlockUntilCancelable(ptr: *anyopaque, key: usize, deadline_ns: ?u64) i
     };
 }
 
+fn waitSetBlockUntilDeadline(ptr: *anyopaque, key: usize, deadline: *const clocks_module.Deadline, cancelable: bool) io_internal.FutexWaitResult {
+    const scheduler: *TaskScheduler = @ptrCast(@alignCast(ptr));
+    return switch (scheduler.blockCurrentUntilDeadline(key, deadline, cancelable)) {
+        .woken => .woken,
+        .timed_out => .timed_out,
+        .canceled => .canceled,
+        .failed => .failed,
+    };
+}
+
 fn waitSetWake(ptr: *anyopaque, key: usize, max_count: usize) usize {
     const scheduler: *TaskScheduler = @ptrCast(@alignCast(ptr));
     return scheduler.wake(key, max_count) catch @panic("scheduler wake failed");
@@ -1290,6 +1352,7 @@ const futex_wait_set_vtable: io_internal.FutexWaitSet.VTable = .{
     .block = waitSetBlock,
     .block_until = waitSetBlockUntil,
     .block_until_cancelable = waitSetBlockUntilCancelable,
+    .block_until_deadline = waitSetBlockUntilDeadline,
     .wake = waitSetWake,
 };
 
@@ -1414,12 +1477,12 @@ const task_control_vtable: io_internal.TaskControl.VTable = .{
     .failure = taskControlFailure,
     .invoke = taskControlInvoke,
     .fail_run = taskControlFailRun,
-    .wake_sleepers = taskControlWakeSleepers,
+    .retarget_deadlines = taskControlRetargetDeadlines,
 };
 
-fn taskControlWakeSleepers(ptr: *anyopaque) anyerror!void {
+fn taskControlRetargetDeadlines(ptr: *anyopaque) void {
     const scheduler: *TaskScheduler = @ptrCast(@alignCast(ptr));
-    _ = try scheduler.wake(futex_module.waitKey(.sleep, 0), std.math.maxInt(usize));
+    scheduler.retargetDeadlines();
 }
 
 fn processTaskControlKillProcess(ptr: *anyopaque, process_id: io_internal.ProcessId) void {

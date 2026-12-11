@@ -167,13 +167,13 @@ pub const TaskControl = struct {
         failure: *const fn (ptr: *const anyopaque) ?Failure,
         invoke: ?*const fn (ptr: *anyopaque, entry: *const fn (*anyopaque) void, arg: *anyopaque) CallbackError!void = null,
         fail_run: ?*const fn (ptr: *anyopaque, err: anyerror) void = null,
-        wake_sleepers: ?*const fn (ptr: *anyopaque) anyerror!void = null,
+        retarget_deadlines: ?*const fn (ptr: *anyopaque) void = null,
     };
 
-    /// Wake every sleeping task so it rereads its host's clock, after a
-    /// clock jump, suspend, or drift change.
-    pub fn wakeSleepers(self: TaskControl) !void {
-        if (self.vtable.wake_sleepers) |wake| try wake(self.ptr);
+    /// Reproject every timeout armed on a host clock, and move parked waits
+    /// to their new deadlines, after a clock jump, suspend, or drift change.
+    pub fn retargetDeadlines(self: TaskControl) void {
+        if (self.vtable.retarget_deadlines) |retarget| retarget(self.ptr);
     }
 
     /// Fail the run from the current task or the scenario. The first terminal
