@@ -57,7 +57,11 @@ fn run(code: usize, immediate: bool, raw_clock: bool) !History {
 test "4096 four-operation histories give the same outcome with prompt, delayed and lazy resolution" {
     for (0..8 * 8 * 8 * 8) |code| {
         // Read the octal digits from right to left to recover the actions.
-        errdefer std.debug.print("network history {o}\n", .{code});
+        errdefer {
+            var buffer: [64]u8 = undefined;
+            const message = std.fmt.bufPrint(&buffer, "network history {o}\n", .{code}) catch unreachable;
+            std.Io.File.stderr().writeStreamingAll(std.testing.io, message) catch {};
+        }
         const expected = try run(code, true, false);
         try std.testing.expectEqualDeep(expected, try run(code, false, false));
         try std.testing.expectEqualDeep(expected, try run(code, false, true));
