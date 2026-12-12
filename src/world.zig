@@ -1087,7 +1087,7 @@ pub const World = struct {
         std.debug.assert(self.clock_model == null);
         const hosts = try self.allocator.alloc(clocks_module.Model.State, self.host_count);
         const now_ns = self.now();
-        for (hosts) |*state| state.* = .{ .anchor_true = now_ns, .anchor_awake = now_ns, .drift_ppm = 0 };
+        for (hosts) |*state| state.* = .{ .anchor_true = now_ns, .anchor_scaled = @as(i128, now_ns) * clocks_module.ppm_scale, .drift_ppm = 0 };
         self.clock_model = .{ .hosts = hosts, .max_timer_delay_ns = options.max_timer_delay_ns };
         errdefer self.dropClockModel();
         for (hosts, 0..) |*state, host| {
@@ -1104,7 +1104,7 @@ pub const World = struct {
                     settings.drift_ppm = @intCast(@as(i64, draw) - options.max_drift_ppm);
                 }
             }
-            state.anchor_awake += settings.offset_ns;
+            state.anchor_scaled += @as(i128, settings.offset_ns) * clocks_module.ppm_scale;
             state.drift_ppm = settings.drift_ppm;
             if (settings.offset_ns != 0 or settings.drift_ppm != 0) {
                 try self.record("clock.host host={} offset_ns={} drift_ppm={}", .{ host, settings.offset_ns, settings.drift_ppm });
@@ -1129,27 +1129,31 @@ pub const World = struct {
         return model.hosts[host].read(which, self.now());
     }
 
+    /// One wall clock per storage domain, chosen by its lowest host ID.
+    /// The disk model stores unsigned nanoseconds, even for negative offsets.
+    pub fn storageTimestamp(self: *const World, domain: ?u16) u64 {
+        const wall = self.hostClockNow(domain orelse 0, .real);
+        return @intCast(std.math.clamp(wall, 0, std.math.maxInt(u64)));
+    }
+
     /// Arm `timeout` (not `.none`, on a supported clock) on `host`'s clocks
     /// and register it, so clock faults reproject it until `disarmDeadline`.
-    /// Without a clock model every clock reads true time, and the
-    /// deadline is the caller's own true-time arithmetic, `single_clock_ns`.
-    /// With one, the timer delay is drawn when the deadline is still ahead.
-    pub fn armDeadline(self: *World, deadline: *clocks_module.Deadline, task: ?u64, host: usize, timeout: std.Io.Timeout, single_clock_ns: u64) void {
+    /// Keep even an unreachable deadline armed. A later change of rate or
+    /// a wall-clock jump can bring it back into range.
+    pub fn armDeadline(self: *World, deadline: *clocks_module.Deadline, task: ?u64, host: usize, timeout: std.Io.Timeout) void {
         const base = clocks_module.baseClock(timeout);
-        if (self.clock_model) |*model| {
-            const state = model.hosts[host];
-            const now_ns = self.now();
-            const target: i128 = switch (timeout) {
-                .none => unreachable,
-                .duration => |duration| state.read(base, now_ns) + duration.raw.nanoseconds,
-                .deadline => |at| at.raw.nanoseconds,
-            };
-            const due = state.trueTimeAt(base, target, now_ns);
-            deadline.* = .{ .host = host, .base = base, .target = target, .due = due };
-            if (due > now_ns) deadline.delay = self.timerDelay();
-        } else {
-            deadline.* = .{ .host = host, .base = base, .target = single_clock_ns, .due = single_clock_ns };
-        }
+        const now_ns = self.now();
+        const target: i128 = switch (timeout) {
+            .none => unreachable,
+            .duration => |duration| self.hostClockNow(host, base) + duration.raw.nanoseconds,
+            .deadline => |at| at.raw.nanoseconds,
+        };
+        const due = if (self.clock_model) |model|
+            model.hosts[host].trueTimeAt(base, target, now_ns)
+        else
+            std.math.cast(u64, @max(target, 0));
+        deadline.* = .{ .host = host, .base = base, .target = target, .due = due };
+        if (due == null or due.? > now_ns) deadline.delay = self.timerDelay();
         deadline.task = task;
         self.armed_deadlines.arm(deadline);
     }
@@ -1173,8 +1177,11 @@ pub const World = struct {
     pub fn timerDelay(self: *World) u64 {
         const model = self.clock_model orelse return 0;
         if (model.max_timer_delay_ns == 0) return 0;
-        const bound = if (model.max_timer_delay_ns == std.math.maxInt(u64)) model.max_timer_delay_ns else model.max_timer_delay_ns + 1;
-        return self.chooseIntLessThan("clock.timer_delay", u64, bound) catch |err| {
+        const draw = if (model.max_timer_delay_ns == std.math.maxInt(u64))
+            self.chooseU64("clock.timer_delay")
+        else
+            self.chooseIntLessThan("clock.timer_delay", u64, model.max_timer_delay_ns + 1);
+        return draw catch |err| {
             self.latchRecordingFailure(err);
             return 0;
         };

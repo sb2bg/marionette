@@ -531,3 +531,57 @@ test "clocks: a deadline a slow host's clock never reaches waits" {
     task.await(io);
     try std.testing.expectEqual(@as(?u64, 100), waiter.woke_at);
 }
+
+test "clocks: a wall jump brings an out-of-range target back onto the timeline" {
+    if (!fibers) return error.SkipZigTest;
+    const end = std.math.maxInt(u64);
+    var world = try mar.World.init(std.testing.allocator, .{ .seed = 0, .start_ns = end - 10 });
+    defer world.deinit();
+    const sim = try world.simulate(.{});
+    const io = sim.env.io();
+    var sleeper: Sleeper = .{ .io = io, .world = &world, .timeout = realAt(@as(i96, end) + 4) };
+    var future = try io.concurrent(Sleeper.run, .{&sleeper});
+    try io.sleep(.fromNanoseconds(2), .awake);
+    try sim.control.jumpClock(0, 4);
+    future.await(io);
+    try std.testing.expectEqual(@as(?u64, end), sleeper.woke_at);
+}
+
+test "clocks: shared storage timestamps come from the domain owner and clamp before the epoch" {
+    var world = try mar.World.init(std.testing.allocator, .{ .seed = 0 });
+    defer world.deinit();
+    const sim = try world.simulate(.{
+        .network = .{ .nodes = 2, .storage = .shared },
+        .clocks = .{ .hosts = &.{ .{ .offset_ns = -500 }, .{ .offset_ns = 800 } } },
+    });
+    const io = (try sim.envForNode(1)).io();
+    const file = try Io.Dir.cwd().createFile(io, "shared", .{});
+    defer file.close(io);
+    try file.writeStreamingAll(io, "data");
+    try std.testing.expectEqual(@as(i96, 0), (try file.stat(io)).mtime.nanoseconds);
+    try sim.control.jumpClock(0, 1000);
+    try file.setLength(io, 2);
+    const time = (try file.stat(io)).mtime.nanoseconds;
+    try std.testing.expectEqual(@as(i128, time), try sim.control.hostClock(0, .real));
+    try file.setTimestamps(io, .{ .modify_timestamp = .now, .access_timestamp = .unchanged });
+    try std.testing.expectEqual(time, (try file.stat(io)).mtime.nanoseconds);
+}
+
+test "clocks: coverage distinguishes changes from no-ops and delay draws" {
+    var world = try mar.World.init(std.testing.allocator, .{ .seed = 1 });
+    defer world.deinit();
+    const sim = try world.simulate(.{});
+    try sim.control.jumpClock(0, 0);
+    try sim.control.suspendClock(0, 0);
+    try sim.control.setClockDrift(0, 0);
+    try std.testing.expect(!(try mar.faultCoverage(world.traceBytes())).fired());
+    try sim.control.jumpClock(0, -12);
+    try sim.control.suspendClock(0, 7);
+    try sim.control.setClockDrift(0, 100);
+    const coverage = try mar.faultCoverage(world.traceBytes());
+    try std.testing.expectEqual(@as(u64, 3), coverage.clock_changes);
+    try std.testing.expect(coverage.fired());
+    const draw = try mar.faultCoverage("event=0 world.random_u64 site=clock.timer_delay value=1\n");
+    try std.testing.expectEqual(@as(u64, 1), draw.timer_delays_drawn);
+    try std.testing.expect(!draw.fired());
+}

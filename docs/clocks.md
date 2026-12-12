@@ -54,6 +54,16 @@ Drift is bounded by 500,000 ppm so every clock keeps moving forward. More
 `clock.host host=<n> offset_ns=<offset> drift_ppm=<drift>` when the
 simulation starts.
 
+A storage domain uses the real clock of its lowest-numbered host. This
+applies to automatic modification times and explicit `.now` timestamps
+regardless of which host writes. Readings outside the disk's unsigned
+nanosecond range clamp to the nearest endpoint. Explicit `.new` values
+outside that range still fail. Storage latency uses the shared timeline.
+
+A projected timeout past the last tick stays armed without a finite
+wake time. A later change to its clock can bring the target into range.
+Changing drift preserves the fractional reading.
+
 ## Clock Faults
 
 ```zig
@@ -82,7 +92,7 @@ in the scenario, so they are on the tape.
 
 ## Replay
 
-Without clock options or clock faults no clock model exists: traces, tapes,
-and capsules are the same as before 0.12. Clock options are part of
+Default clocks add no events or choices. Replay still requires a compatible
+build and disk and network versions. Clock options are part of
 `SimulateOptions`, so a capsule carries them, and every draw is a decision,
 so a capsule replays the same clocks.

@@ -716,6 +716,10 @@ pub const SimDisk = struct {
         hosts: u64,
     };
 
+    fn timestamp(self: *const Self) u64 {
+        return self.world.storageTimestamp(if (self.domain) |domain| domain.id else null);
+    }
+
     /// Construct an empty simulated disk over the world's clock, random
     /// stream, and trace. Latency values must be tick-aligned.
     pub fn init(world: *World, options: DiskOptions) DiskError!Self {
@@ -1054,7 +1058,7 @@ pub const SimDisk = struct {
         self.directories.appendAssumeCapacity(.{
             .id = id,
             .path = owned_path,
-            .mtime_ns = self.world.now(),
+            .mtime_ns = self.timestamp(),
             .metadata_durable = false,
         });
         self.pending_metadata.appendAssumeCapacity(.{
@@ -1322,7 +1326,7 @@ pub const SimDisk = struct {
         try self.recordMetadataOp("disk.set_length", op_id, options.path, options.len, "ok", latency_ns);
 
         const file = self.findFile(options.path).?;
-        if (visible_len != options.len) file.mtime_ns = self.world.now();
+        if (visible_len != options.len) file.mtime_ns = self.timestamp();
         self.pending_writes.appendAssumeCapacity(.{
             .op_id = op_id,
             .file_id = file.id,
@@ -1842,6 +1846,7 @@ pub const SimDisk = struct {
             .id = id,
             .inode = self.allocateFileInode(),
             .path = owned_path,
+            .mtime_ns = self.timestamp(),
             .metadata_durable = false,
         });
         self.pending_metadata.appendAssumeCapacity(.{
@@ -1876,7 +1881,7 @@ pub const SimDisk = struct {
         }
 
         const file = self.findFile(options.path) orelse try self.createFileIdentity(op_id, options.path);
-        if (options.bytes.len != 0) file.mtime_ns = self.world.now();
+        if (options.bytes.len != 0) file.mtime_ns = self.timestamp();
         if (pending) |*owned| {
             owned.file_id = file.id;
             self.pending_writes.appendAssumeCapacity(owned.*);

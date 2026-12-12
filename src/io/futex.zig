@@ -158,12 +158,12 @@ pub fn Ops(comptime Backend: type) type {
             }
             if (@atomicLoad(u32, ptr, .monotonic) != expected) return;
             var armed: clocks_module.Deadline = undefined;
-            const deadline: ?*clocks_module.Deadline = if (simFutexDeadline(backend, timeout)) |single_clock_ns| blk: {
-                backend.armDeadline(&armed, timeout, single_clock_ns);
+            const deadline: ?*clocks_module.Deadline = if (timeout != .none and supportsClock(clocks_module.baseClock(timeout))) blk: {
+                backend.armDeadline(&armed, timeout);
                 break :blk &armed;
             } else null;
             defer if (deadline) |active| backend.disarmDeadline(active);
-            if (deadline) |active| if (active.trueNs() <= backend.world.now()) return;
+            if (deadline) |active| if (active.expired(backend.world.now())) return;
 
             // Cooperative atomicity: no task can run between this value check
             // and the park unless this function yields.
@@ -176,11 +176,6 @@ pub fn Ops(comptime Backend: type) type {
                 .canceled => return error.Canceled,
                 .failed => return error.Canceled,
             }
-        }
-
-        fn simFutexDeadline(backend: *Backend, timeout: Io.Timeout) ?u64 {
-            if (timeout != .none and !supportsClock(clocks_module.baseClock(timeout))) return null;
-            return backend.singleClockDeadline(timeout);
         }
 
         pub fn simFutexWaitUncancelable(userdata: ?*anyopaque, ptr: *const u32, expected: u32) void {

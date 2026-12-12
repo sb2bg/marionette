@@ -55,7 +55,7 @@ pub fn validateDrift(ppm: i32) error{InvalidClockOptions}!void {
     if (@abs(ppm) > max_drift_ppm) return error.InvalidClockOptions;
 }
 
-const ppm_scale: i128 = 1_000_000;
+pub const ppm_scale: i128 = 1_000_000;
 
 /// The clock a timeout is measured on. A relative timeout on the real clock
 /// measures elapsed time, which a wall-clock jump does not change.
@@ -78,7 +78,8 @@ pub const Deadline = struct {
     target: i128,
     /// The true time the base clock reaches `target`, as last projected.
     /// Fixed once it has passed.
-    due: u64,
+    /// Null while the target lies beyond the representable timeline.
+    due: ?u64,
     /// Timer delay after `due`.
     delay: u64 = 0,
     /// The scheduler task whose stack holds this deadline; null for the
@@ -89,13 +90,17 @@ pub const Deadline = struct {
     prev: ?*Deadline = null,
 
     /// The true time the timeout fires.
-    pub fn trueNs(self: *const Deadline) u64 {
-        return self.due +| self.delay;
+    pub fn trueNs(self: *const Deadline) ?u64 {
+        return std.math.add(u64, self.due orelse return null, self.delay) catch null;
+    }
+
+    pub fn expired(self: *const Deadline, now: u64) bool {
+        return (self.trueNs() orelse return false) <= now;
     }
 
     /// Reproject `due` after a clock fault at `now`.
     pub fn refresh(self: *Deadline, model: *const Model, now: u64) void {
-        if (self.due <= now) return;
+        if (self.due) |due| if (due <= now) return;
         self.due = model.hosts[self.host].trueTimeAt(self.base, self.target, now);
     }
 };
@@ -140,17 +145,22 @@ pub const Model = struct {
     pub const State = struct {
         /// True time of the last drift change.
         anchor_true: u64,
-        /// `awake` at `anchor_true`.
-        anchor_awake: i128,
+        /// Awake time in millionths of a nanosecond. Carry the fractional
+        /// part across rate changes, rounding only when reading the clock.
+        anchor_scaled: i128,
         drift_ppm: i32,
         /// Time spent suspended.
         suspended: i128 = 0,
         /// Net wall-clock jumps.
         jumped: i128 = 0,
 
-        fn awake(self: State, true_ns: u64) i128 {
+        fn scaled(self: State, true_ns: u64) i128 {
             const elapsed: i128 = true_ns -| self.anchor_true;
-            return self.anchor_awake + @divFloor(elapsed * (ppm_scale + self.drift_ppm), ppm_scale);
+            return self.anchor_scaled + elapsed * (ppm_scale + self.drift_ppm);
+        }
+
+        fn awake(self: State, true_ns: u64) i128 {
+            return @divFloor(self.scaled(true_ns), ppm_scale);
         }
 
         fn extra(self: State, clock: Io.Clock) i128 {
@@ -167,19 +177,19 @@ pub const Model = struct {
         }
 
         /// The earliest true time, at least `now`, at which `clock` reads
-        /// at least `target`, saturated to the clock's range.
-        pub fn trueTimeAt(self: State, clock: Io.Clock, target: i128, now: u64) u64 {
+        /// at least `target`, or null if that time is beyond the timeline.
+        pub fn trueTimeAt(self: State, clock: Io.Clock, target: i128, now: u64) ?u64 {
             const awake_target = target - self.extra(clock);
             if (awake_target <= self.awake(now)) return now;
             const rate = ppm_scale + self.drift_ppm;
-            const needed = awake_target - self.anchor_awake;
-            const elapsed = @divFloor(needed * ppm_scale + rate - 1, rate);
+            const needed = awake_target * ppm_scale - self.anchor_scaled;
+            const elapsed = @divFloor(needed + rate - 1, rate);
             const at = @as(i128, self.anchor_true) + elapsed;
-            return std.math.cast(u64, at) orelse std.math.maxInt(u64);
+            return std.math.cast(u64, at);
         }
 
         pub fn setDrift(self: *State, ppm: i32, now: u64) void {
-            self.anchor_awake = self.awake(now);
+            self.anchor_scaled = self.scaled(now);
             self.anchor_true = now;
             self.drift_ppm = ppm;
         }

@@ -60,6 +60,9 @@ pub const FaultCoverage = struct {
     network_drops: u64 = 0,
     process_kills: u64 = 0,
     allocation_failures: u64 = 0,
+    clock_changes: u64 = 0,
+    /// Nonzero timer delays drawn. The wait may end early for another reason.
+    timer_delays_drawn: u64 = 0,
 
     /// Whether any injected fault had an observable effect. A crash with no
     /// pending writes or a partition that dropped nothing does not count, so
@@ -79,7 +82,8 @@ pub const FaultCoverage = struct {
     }
 
     fn isInjection(comptime name: []const u8) bool {
-        return std.mem.eql(u8, name, "disk_crashes") or std.mem.eql(u8, name, "network_partitions");
+        return std.mem.eql(u8, name, "disk_crashes") or std.mem.eql(u8, name, "network_partitions") or
+            std.mem.eql(u8, name, "timer_delays_drawn");
     }
 
     fn record(self: *FaultCoverage, event: ParsedEvent) TraceSummaryError!void {
@@ -90,6 +94,16 @@ pub const FaultCoverage = struct {
             self.crash_torn_writes += try requiredU64(event, "torn");
             self.crash_reordered_writes += try requiredU64(event, "reordered");
             self.crash_lost_metadata += try requiredU64(event, "metadata_lost");
+        } else if (std.mem.eql(u8, name, "clock.jump")) {
+            const delta = std.fmt.parseInt(i64, event.field("delta_ns") orelse return error.InvalidTraceEvent, 10) catch return error.InvalidTraceEvent;
+            if (delta != 0) self.clock_changes += 1;
+        } else if (std.mem.eql(u8, name, "clock.suspend")) {
+            if (try requiredU64(event, "duration_ns") != 0) self.clock_changes += 1;
+        } else if (std.mem.eql(u8, name, "clock.drift")) {
+            if (!std.mem.eql(u8, event.field("changed") orelse "true", "false")) self.clock_changes += 1;
+        } else if (std.mem.eql(u8, name, "world.random_int_less_than") or std.mem.eql(u8, name, "world.random_u64")) {
+            if (std.mem.eql(u8, event.field("site") orelse return, "clock.timer_delay") and
+                try requiredU64(event, "value") != 0) self.timer_delays_drawn += 1;
         } else if (std.mem.eql(u8, name, "disk.fault")) {
             // Crash-time rolls are totalled by the `disk.crash` event.
             if (!std.mem.eql(u8, event.field("fired") orelse return, "true")) return;
@@ -583,7 +597,7 @@ test "trace summary: summarizes run context and network events" {
         \\trace.network.drop_reason name=link_disabled count=1
         \\trace.network.link from=3 to=0 sends=1 deliveries=1 drops=0
         \\trace.network.link from=3 to=1 sends=0 deliveries=0 drops=1
-        \\trace.faults fired=true disk_crashes=0 crash_lost_writes=0 crash_torn_writes=0 crash_reordered_writes=0 crash_lost_metadata=0 disk_read_errors=0 disk_write_errors=0 disk_corrupt_reads=0 disk_no_space_errors=0 network_partitions=0 network_drops=1 process_kills=0 allocation_failures=0
+        \\trace.faults fired=true disk_crashes=0 crash_lost_writes=0 crash_torn_writes=0 crash_reordered_writes=0 crash_lost_metadata=0 disk_read_errors=0 disk_write_errors=0 disk_corrupt_reads=0 disk_no_space_errors=0 network_partitions=0 network_drops=1 process_kills=0 allocation_failures=0 clock_changes=0 timer_delays_drawn=0
         \\
     , output);
 }

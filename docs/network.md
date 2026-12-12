@@ -264,8 +264,8 @@ under the same delivery contract once a pinned workload needs UDP.
 
 The model does not provide UDP, real DNS, congestion control,
 Nagle's algorithm, keepalive, urgent data, or socket options beyond those
-listed in [`std.Io.net` Conformance](std-io-net-conformance.md). Every host
-shares one clock; each host has its own storage domain unless sharing is
+listed in [`std.Io.net` Conformance](std-io-net-conformance.md). All hosts share a timeline with optional
+[per-host clocks](clocks.md). Each host has its own storage domain unless sharing is
 requested. Unix stream sockets connect only within a host and never cross the
 fabric; see [Unix-Domain
 Streams](std-io-net-conformance.md#unix-domain-streams). See [the

@@ -529,8 +529,8 @@ pub const SimControl = struct {
     /// absolute real-clock deadline passes. Recorded as `clock.jump`.
     pub fn jumpClock(self: SimControl, host: usize, delta_ns: i64) !void {
         const model = try self.clockModel(host);
-        model.hosts[host].jumped += delta_ns;
         try self.world.record("clock.jump host={} delta_ns={}", .{ host, delta_ns });
+        model.hosts[host].jumped += delta_ns;
         self.tasks.retargetDeadlines();
     }
 
@@ -539,8 +539,8 @@ pub const SimControl = struct {
     /// Recorded as `clock.suspend`.
     pub fn suspendClock(self: SimControl, host: usize, duration_ns: u64) !void {
         const model = try self.clockModel(host);
-        model.hosts[host].suspended += duration_ns;
         try self.world.record("clock.suspend host={} duration_ns={}", .{ host, duration_ns });
+        model.hosts[host].suspended += duration_ns;
         self.tasks.retargetDeadlines();
     }
 
@@ -548,8 +548,8 @@ pub const SimControl = struct {
     pub fn setClockDrift(self: SimControl, host: usize, drift_ppm: i32) !void {
         try clocks_module.validateDrift(drift_ppm);
         const model = try self.clockModel(host);
+        try self.world.record("clock.drift host={} drift_ppm={} changed={}", .{ host, drift_ppm, model.hosts[host].drift_ppm != drift_ppm });
         model.hosts[host].setDrift(drift_ppm, self.world.now());
-        try self.world.record("clock.drift host={} drift_ppm={}", .{ host, drift_ppm });
         self.tasks.retargetDeadlines();
     }
 

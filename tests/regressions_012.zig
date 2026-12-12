@@ -169,3 +169,56 @@ test "17 invalid control must complete even on full Unix buffer" {
     try batch.awaitConcurrent(io, .{ .duration = .{ .raw = .fromNanoseconds(10), .clock = .awake } });
     try t.expectError(error.Unexpected, batch.next().?.result.net_write);
 }
+
+test "04 implicit file mtime agrees with explicit now" {
+    var w = try mar.World.init(t.allocator, .{ .seed = 0 });
+    defer w.deinit();
+    const sim = try w.simulate(.{ .clocks = .{ .hosts = &.{.{ .offset_ns = 500 }} } });
+    const io = sim.env.io();
+    const file = try cwd.createFile(io, "x", .{});
+    defer file.close(io);
+    try file.writeStreamingAll(io, "test");
+    const written = (try file.stat(io)).mtime.nanoseconds;
+    try file.setTimestamps(io, .{ .modify_timestamp = .now, .access_timestamp = .unchanged });
+    try t.expectEqual((try file.stat(io)).mtime.nanoseconds, written);
+}
+test "05 slow host cannot reach deadline on final tick" {
+    const end = std.math.maxInt(u64);
+    var w = try mar.World.init(t.allocator, .{ .seed = 0, .start_ns = end - 10 });
+    defer w.deinit();
+    const sim = try w.simulate(.{ .clocks = .{ .hosts = &.{.{ .drift_ppm = -500000 }} } });
+    const io = sim.env.io();
+    // With no other work, an unrepresentable timeout deadlocks, surfaced as Canceled.
+    try t.expectError(error.Canceled, io.sleep(.fromNanoseconds(8), .awake));
+}
+test "06 fast host reaches deadline despite overflow of single clock sum" {
+    const end = std.math.maxInt(u64);
+    var w = try mar.World.init(t.allocator, .{ .seed = 0, .start_ns = end - 10 });
+    defer w.deinit();
+    const sim = try w.simulate(.{ .clocks = .{ .hosts = &.{.{ .drift_ppm = 500000 }} } });
+    try sim.env.io().sleep(.fromNanoseconds(12), .awake);
+    try t.expectEqual(@as(u64, end - 2), w.now());
+}
+test "07 repeated equal drift preserves fractional time" {
+    var w = try mar.World.init(t.allocator, .{ .seed = 0 });
+    defer w.deinit();
+    const sim = try w.simulate(.{ .clocks = .{ .hosts = &.{.{ .drift_ppm = -500000 }} } });
+    for (0..40) |_| {
+        try sim.control.runFor(1);
+        try sim.control.setClockDrift(0, -500000);
+    }
+    try t.expectEqual(@as(i128, 20), try sim.control.hostClock(0, .awake));
+}
+
+test "21 rejected clock mutation leaves clock unchanged on trace OOM" {
+    var w = try mar.World.init(t.allocator, .{ .seed = 0 });
+    defer w.deinit();
+    const sim = try w.simulate(.{ .clocks = .{ .hosts = &.{.{}} } });
+    const old = try sim.control.hostClock(0, .real);
+    try w.trace_log.appendNTimes(w.allocator, 0, w.trace_log.capacity - w.trace_log.items.len);
+    var failing = std.testing.FailingAllocator.init(t.allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
+    w.allocator = failing.allocator();
+    defer w.allocator = t.allocator;
+    try t.expectError(error.OutOfMemory, sim.control.jumpClock(0, 123));
+    try t.expectEqual(old, try sim.control.hostClock(0, .real));
+}

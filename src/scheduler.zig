@@ -607,7 +607,8 @@ pub const TaskScheduler = struct {
     /// it has passed.
     /// The first tick at or after `deadline`, or null when no tick in the
     /// clock's range reaches it, so the wait never times out.
-    fn roundDeadline(self: *Self, deadline: u64) ?u64 {
+    fn roundDeadline(self: *Self, projected: ?u64) ?u64 {
+        const deadline = projected orelse return null;
         const now = self.world.now();
         if (deadline <= now) return now;
         const tick = self.world.clock().tick_ns;

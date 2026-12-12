@@ -376,7 +376,11 @@ counts the effects an application could observe:
   disk;
 - network drops;
 - process kills;
-- injected allocation failures.
+- injected allocation failures,
+- wall-clock jumps, suspends and drift changes that alter a host clock.
+
+`timer_delays_drawn` counts nonzero delays at arm time. It is an injection
+count only, since cancellation or an earlier wake can end the wait.
 
 `fired()` is true when any effect was counted. A disk crash restarts every
 process, so its kills are not counted separately: a crash with nothing pending

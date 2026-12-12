@@ -2362,7 +2362,7 @@ pub const Backend = struct {
     }
 
     pub fn nowTimestamp(self: *const Backend) Io.Timestamp {
-        return Io.Timestamp.fromNanoseconds(@intCast(self.world.hostClockNow(self.clockHost(), .real)));
+        return Io.Timestamp.fromNanoseconds(self.world.storageTimestamp(self.storage_domain_id));
     }
 
     /// The host whose clocks this process reads.
@@ -2370,31 +2370,9 @@ pub const Backend = struct {
         return self.process_node orelse 0;
     }
 
-    /// The true-time deadline of `timeout` while every clock reads true
-    /// time, for a supported clock. Null for `.none`, and for a timeout past
-    /// the clock's range, which never fires: the wait has no deadline, so a
-    /// wait nothing ends is a deadlock rather than a jump to the end of
-    /// time. A timeout already passed is at most `now`.
-    pub fn singleClockDeadline(self: *const Backend, timeout: Io.Timeout) ?u64 {
-        const now = self.world.now();
-        return switch (timeout) {
-            .none => null,
-            .duration => |duration| {
-                if (duration.raw.nanoseconds <= 0) return now;
-                const delta = std.math.cast(u64, duration.raw.nanoseconds) orelse return null;
-                return std.math.add(u64, now, delta) catch null;
-            },
-            .deadline => |deadline| {
-                if (deadline.raw.nanoseconds <= 0) return 0;
-                return std.math.cast(u64, deadline.raw.nanoseconds);
-            },
-        };
-    }
-
-    /// Arm `timeout` on this host's clocks; see `World.armDeadline`. The
-    /// caller disarms it with `disarmDeadline` before `deadline` goes away.
-    pub fn armDeadline(self: *Backend, deadline: *clocks_module.Deadline, timeout: Io.Timeout, single_clock_ns: u64) void {
-        self.world.armDeadline(deadline, self.currentTaskId(), self.clockHost(), timeout, single_clock_ns);
+    /// Project only after computing the target on the host's own clock.
+    pub fn armDeadline(self: *Backend, deadline: *clocks_module.Deadline, timeout: Io.Timeout) void {
+        self.world.armDeadline(deadline, self.currentTaskId(), self.clockHost(), timeout);
     }
 
     pub fn disarmDeadline(self: *Backend, deadline: *clocks_module.Deadline) void {
@@ -4028,7 +4006,7 @@ fn simBatchAwait(backend: *Backend, batch: *Io.Batch, deadline: ?*const clocks_m
             index = next_index;
         }
         if (batch.completed.head != .none or batch.submitted.head == .none) return;
-        if (deadline) |at| if (at.trueNs() <= backend.world.now()) return error.Timeout;
+        if (deadline) |at| if (at.expired(backend.world.now())) return error.Timeout;
         const wait_set = backend.futex_wait_set orelse return error.ConcurrencyUnavailable;
         // In-memory IP streams (no network configured) never wake a batch;
         // Unix streams and pipe ends do.
@@ -4076,7 +4054,7 @@ fn simBatchAwait(backend: *Backend, batch: *Io.Batch, deadline: ?*const clocks_m
         // Honor the raw deadline before consuming readiness from a rounded
         // wakeup. Keep the initial ready-operation pass above, so a zero-time
         // poll can still complete without blocking.
-        if (deadline) |at| if (at.trueNs() <= backend.world.now()) return error.Timeout;
+        if (deadline) |at| if (at.expired(backend.world.now())) return error.Timeout;
     }
 }
 
@@ -4091,9 +4069,9 @@ fn simBatchAwaitAsync(userdata: ?*anyopaque, batch: *Io.Batch) Io.Cancelable!voi
 fn simBatchAwaitConcurrent(userdata: ?*anyopaque, batch: *Io.Batch, timeout: Io.Timeout) Io.Batch.AwaitConcurrentError!void {
     const backend = backendFromUserdata(userdata);
     if (timeout != .none and !supportsClock(clocks_module.baseClock(timeout))) return error.ConcurrencyUnavailable;
-    const single_clock_ns = backend.singleClockDeadline(timeout) orelse return simBatchAwait(backend, batch, null, true);
+    if (timeout == .none) return simBatchAwait(backend, batch, null, true);
     var deadline: clocks_module.Deadline = undefined;
-    backend.armDeadline(&deadline, timeout, single_clock_ns);
+    backend.armDeadline(&deadline, timeout);
     defer backend.disarmDeadline(&deadline);
     try simBatchAwait(backend, batch, &deadline, true);
 }
@@ -4170,24 +4148,16 @@ fn simSleep(userdata: ?*anyopaque, timeout: Io.Timeout) Io.Cancelable!void {
     }
     const world = backend.world;
     if (timeout == .none or !supportsClock(clocks_module.baseClock(timeout))) return;
-    const single_clock_ns = backend.singleClockDeadline(timeout) orelse {
-        // Past the clock's range: a sleep that never ends until canceled.
-        const wait_set = backend.futex_wait_set orelse @panic("simulated sleep never ends without a scheduler");
-        while (true) switch (wait_set.blockUntilCancelable(backend.sleepWaitKey(), null)) {
-            .woken, .timed_out => {},
-            .canceled, .failed => return error.Canceled,
-        };
-    };
     var deadline: clocks_module.Deadline = undefined;
-    backend.armDeadline(&deadline, timeout, single_clock_ns);
+    backend.armDeadline(&deadline, timeout);
     defer backend.disarmDeadline(&deadline);
-    if (deadline.trueNs() <= world.now()) return;
+    if (deadline.expired(world.now())) return;
 
     if (backend.futex_wait_set) |wait_set| {
         // All sleepers share one wait key, so a wake on that key (nothing
         // issues one today) must not end a sleep early. Re-park until the
         // deadline, which a clock fault may move, has actually passed.
-        while (world.now() < deadline.trueNs()) {
+        while (!deadline.expired(world.now())) {
             switch (wait_set.blockUntilDeadline(backend.sleepWaitKey(), &deadline, true)) {
                 .woken, .timed_out => {},
                 .canceled, .failed => return error.Canceled,
@@ -4196,6 +4166,7 @@ fn simSleep(userdata: ?*anyopaque, timeout: Io.Timeout) Io.Cancelable!void {
         return;
     }
 
-    const duration_ns = world.clock().ceilDuration(deadline.trueNs() - world.now());
+    const at = deadline.trueNs() orelse return error.Canceled;
+    const duration_ns = world.clock().ceilDuration(at - world.now());
     world.runFor(duration_ns) catch @panic("failed to record simulated sleep");
 }

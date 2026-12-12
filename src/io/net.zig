@@ -32,14 +32,6 @@ pub fn Ops(comptime Backend: type) type {
             if (runtime.takeCancelRequest()) return error.Canceled;
         }
 
-        fn connectTimeoutDeadlineNs(
-            backend: *Backend,
-            timeout: Io.Timeout,
-        ) error{OptionUnsupported}!?u64 {
-            if (timeout != .none and !simulatedClockSupported(clocks_module.baseClock(timeout))) return error.OptionUnsupported;
-            return backend.singleClockDeadline(timeout);
-        }
-
         fn simulatedClockSupported(clock: Io.Clock) bool {
             return switch (clock) {
                 .real, .awake, .boot => true,
@@ -300,11 +292,12 @@ pub fn Ops(comptime Backend: type) type {
             if (backend.tcpEngine()) |engine| return tcp_ops.connect(backend, engine, address, options);
             try takeCancel(backend);
             if (!backend.processIsAlive()) return error.NetworkDown;
-            if (try connectTimeoutDeadlineNs(backend, options.timeout)) |single_clock_ns| {
+            if (options.timeout != .none) {
+                if (!simulatedClockSupported(clocks_module.baseClock(options.timeout))) return error.OptionUnsupported;
                 var deadline: clocks_module.Deadline = undefined;
-                backend.armDeadline(&deadline, options.timeout, single_clock_ns);
+                backend.armDeadline(&deadline, options.timeout);
                 defer backend.disarmDeadline(&deadline);
-                if (deadline.trueNs() <= backend.world.now()) return error.Timeout;
+                if (deadline.expired(backend.world.now())) return error.Timeout;
             }
 
             const listener_ref = backend.findOpenListenerRef(address) orelse return error.ConnectionRefused;

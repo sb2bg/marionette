@@ -20,8 +20,8 @@
   wall-clock jumps, suspends, and drift changes, and move every armed
   timeout to the true time its host's clock now reaches it. `hostClock`
   reads a host's clock. Every draw is on the decision tape and the options travel in
-  capsules. Without them no clock model exists, so 0.11 traces, tapes, and
-  capsules replay unchanged. See [Host Clocks](docs/clocks.md).
+  capsules. Default clocks add no events or choices. Older capsules
+  require their pinned build. See [Host Clocks](docs/clocks.md).
 
 - **Required states.** `Env.reach` and `Control.reach` mark a state a run
   reached, and a harness's `must_reach` lists the ones a seed loop, crash
