@@ -229,8 +229,8 @@ group belong to it, as threads belong to a process: they share its working
 directory and process group. When the program returns, the tasks it started
 are canceled, and the files, sockets, and directories it opened or was passed
 close and their locks release. The program keeps its context until its workers
-have unwound. `Child.wait` waits for that cleanup. Children it spawned are processes of their own
-and run on.
+have unwound. `Child.wait` waits for that cleanup. Children it spawned
+are processes of their own and run on.
 
 A child shares its node's handle numbers, as a process does after `fork`.
 A file the parent passes to it keeps its handle and its open file
@@ -251,11 +251,12 @@ Stdio are simulated pipes or the parent's files:
 - `.ignore` and `.close` give the child an empty stdin and discard its output.
 - `.inherit` gives the child an empty stdin. Its stdout and stderr go to
   `sim.inheritedOutput(node)`.
-- `.file` passes the parent's file, pipe end, or socket. The child reads
-  or writes it under the parent's handle, and the parent may close its own
-  reference at once. A pipe end passed from one child to the next carries a
-  pipeline: the reader sees end of stream once every holder of the write end
-  has closed it.
+- `.file` passes the parent's file, pipe end, or connected stream socket.
+  The child reads or writes it under the parent's handle, and the parent
+  may close its own reference at once. Socket stdio supports streaming reads,
+  writes and batch readiness. A pipe end passed from one child to the
+  next carries a pipeline. The reader sees end of stream once every holder
+  of the write end has closed it.
 
 `inherit_files` and `inherit_dirs` pass more handles. The program finds them
 in `Context.inherited_files` and `Context.inherited_dirs`, in the order spawn

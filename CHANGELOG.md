@@ -2,6 +2,29 @@
 
 ## v0.12.0 - Unreleased
 
+- **Replay and diagnostics.** Passing and failing reports own their clock
+  settings, including after the source capsule is freed. A divergent
+  scheduler wake returns a replay diagnostic. Capsules must include format,
+  version, build provenance and the configured network's model revision.
+  Encoding, replay and reduction check the running disk revision. Invalid
+  decision requests leave the fuzzer input untouched.
+- **Network delivery.** Typed endpoint loss and ordering follow effective
+  arrival time, including holds and clogs. Polling after a partition heals
+  cannot recover a lost message. TCP closes with unread data reset the peer
+  even after a send shutdown. Unix batch writes report empty writes and
+  unsupported control data immediately, including on a full buffer. Strict
+  mode records unsupported socket operations.
+- **Process lifetime.** Concurrent spawns with a working directory receive
+  distinct PIDs. Signal cleanup and a later deferred close preserve other
+  holders' descriptors. Process reap waits for cooperative helper cleanup.
+  Connections awaiting accept survive the connecting child's exit. A socket
+  passed as file stdio supports streaming I/O.
+- **Clock and campaign boundaries.** Changes to drift preserve fractional
+  time. A clock fault that fails to record leaves the reading unchanged.
+  The coverage summary counts clock changes and nonzero timer delay draws.
+  Campaign setup releases partially allocated reachability state, and
+  malformed reach events propagate an error.
+
 - **Disk model revision 7.** Syncing a rename preserves the earlier moves
   needed for that destination to survive a crash. Writes spanning sectors
   or buffers report an accepted prefix if a later part runs out of space,
@@ -36,7 +59,8 @@
   `H.sweepCrashPoints` fail with `RequiredStateUnreached` when none of their
   cases reached one; campaigns count the cases per state in
   `Summary.reached`, keep the counts in the journal, and name the first
-  unreached state with `Summary.unreached()`.
+  unreached state with `Summary.unreached()`. Call
+  `try summary.requireReached()` to enforce the requirement on a summary.
 
 - **Fuzzer input drives simulator decisions.** `H.runFuzzInput`,
   `H.runFuzzInputWithArtifacts`, and `H.expectFuzzInputPass` run a case

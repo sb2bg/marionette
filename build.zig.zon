@@ -1,6 +1,6 @@
 .{
     .name = .marionette,
-    .version = "0.11.0",
+    .version = "0.12.0",
     .fingerprint = 0x8afb77b114c43a8d, // Changing this has security and trust implications.
     .minimum_zig_version = "0.17.0",
     .dependencies = .{

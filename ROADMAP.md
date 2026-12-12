@@ -12,11 +12,11 @@ application-owned capabilities.
 
 ## 0.12 release qualification
 
-Track concrete regressions in [Simulator findings](SIMULATOR_FINDINGS.md).
+Track concrete regressions in `SIMULATOR_FINDINGS.md`.
 Require regression tests for the review's ownership, replay, recovery,
 deadline and transport cases. Keep the real-workload validations, campaign
 interruption and resume checks, evidence budgets and build matrix green.
-Keep experimental surfaces separate from the [candidate API](docs/stability.md).
+Keep experimental surfaces separate from the candidate API in `docs/stability.md`.
 
 ## 0.13
 
@@ -206,7 +206,8 @@ bus. Harness fault powers stay out of application handles.
 glue. `Endpoint(Message)` explores protocol/state-machine behavior above the
 wire. It does not promise production transport parity. It stays experimental
 under a declared delivery and ownership contract, with a documented migration
-path to `std.Io.net`, and will be rebuilt on datagrams in 0.13.
+path to `std.Io.net`. Reuse datagram machinery only if it preserves the
+typed delivery contract.
 
 ### Breadth Is SUT-Driven
 

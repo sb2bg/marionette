@@ -33,7 +33,9 @@ wakes all pending batch reads and writes when their local socket closes.
 Model version 5 (0.11) drops a handshake's final `ACK` while the accept
 queue is full and resets a connection when data arrives after `close`.
 Model version 6 (0.12) bounds Unix-domain stream buffers, so a write to a
-full buffer waits for the reader.
+full buffer waits for the reader. It resolves typed messages at their
+effective arrival time and resets TCP connections closed with unread
+data after a send shutdown.
 Capsules recorded under earlier versions, including 0.11.0's version 5,
 require their pinned build.
 

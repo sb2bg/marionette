@@ -71,8 +71,10 @@ both faults. Revisions 5 and 6 ship in 0.11. Revision 5 checks room for a
 whole write before zero-filling a gap past end of file, and directory handles
 stat the directory they opened rather than whatever their path now names.
 Revision 6 damages every byte of a corrupt sector and tears a torn write at a
-seeded sector boundary. Earlier capsules replay on their original pinned
-builds.
+seeded sector boundary. Revision 7 preserves the earlier moves needed
+by a synced rename, reports accepted prefixes on partial writes, and
+timestamps files on the storage domain's real clock. Earlier capsules
+replay on their original pinned builds.
 
 ### Crash outcomes
 

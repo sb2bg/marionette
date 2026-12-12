@@ -159,10 +159,10 @@ Ochi supports Zig 0.17.
 
 ## Install
 
-Marionette v0.11.0 requires Zig 0.17 and is tested with Zig 0.17.1:
+Marionette v0.12.0 requires Zig 0.17 and is tested with Zig 0.17.1:
 
 ```sh
-zig fetch --save https://github.com/sb2bg/marionette/archive/refs/tags/v0.11.0.tar.gz
+zig fetch --save https://github.com/sb2bg/marionette/archive/refs/tags/v0.12.0.tar.gz
 ```
 
 For Zig 0.16.x, use v0.7.2 instead.
@@ -226,8 +226,9 @@ ordinary unit tests still belong in `std.testing`.
 The simulator covers deliberate subsets of `std.Io`. It is not syscall
 interception and cannot make arbitrary nondeterministic code deterministic. It
 does not model preemptive OS-thread scheduling, the CPU memory model, or real
-DNS. Scheduler-backed fibers are tested on Linux and macOS, and the x86_64 Windows
-fiber path is currently disabled.
+DNS. Scheduler-backed fibers are tested on Linux and macOS. Windows is
+unsupported in 0.12. CI checks that the disabled Win64 fiber path compiles.
+The full package still assumes Unix handle types.
 
 For exact contracts and unsupported behavior, see the
 [`std.Io.net` conformance matrix](docs/std-io-net-conformance.md),

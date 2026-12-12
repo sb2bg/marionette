@@ -21,12 +21,13 @@ validations.
 
 **The full command** runs:
 
-- debug, safe, and fast tests;
-- all six pinned external validations and the campaign-to-regression
-  validation;
-- a compile of the disabled Win64 fiber path;
-- an SVE AArch64 Linux build (`zig build check-sve`);
-- release symbol checks.
+- Debug, safe, and fast tests
+- All six pinned external validations and the campaign-to-regression
+  validation
+- A compile of the disabled Win64 fiber path (Windows package builds are
+  unsupported in 0.12)
+- An SVE AArch64 Linux build (`zig build check-sve`)
+- Release symbol checks and deterministic baseline budgets
 
 Notes:
 
