@@ -28,9 +28,18 @@ pub const Identity = struct {
 
 pub const Capsule = struct {
     const Envelope = struct {
-        format: []const u8 = "marionette.replay",
-        version: u32 = 1,
-        identity: Identity,
+        format: []const u8,
+        version: u32,
+        // Wire identity has no host-derived defaults. Omitted provenance
+        // must never silently become the decoder's build or disk model.
+        identity: struct {
+            build: []const u8,
+            sut: []const u8,
+            zig: []const u8,
+            target: []const u8,
+            optimize: []const u8,
+            disk_version: u32,
+        },
         options: types.RunOptions,
         simulate: world_module.World.SimulateOptions,
         result: codec.Wire,
@@ -69,7 +78,16 @@ pub const Capsule = struct {
         if (!wire.tape_complete) return error.IncompleteDecisionTape;
         try wire.validate();
         return std.json.Stringify.valueAlloc(allocator, Envelope{
-            .identity = identity,
+            .format = "marionette.replay",
+            .version = 1,
+            .identity = .{
+                .build = identity.build,
+                .sut = identity.sut,
+                .zig = identity.zig,
+                .target = identity.target,
+                .optimize = identity.optimize,
+                .disk_version = identity.disk_version,
+            },
             .options = run_options,
             .simulate = simulate,
             .result = wire,
@@ -111,7 +129,7 @@ pub const Capsule = struct {
     /// A disk-model mismatch is reported on its own: the capsule was recorded
     /// under different storage semantics and must replay on its pinned build.
     pub fn validateIdentity(self: *const Capsule, identity: Identity) !void {
-        const recorded = self.parsed.value.identity;
+        const recorded: Identity = std.mem.zeroInit(Identity, self.parsed.value.identity);
         if (recorded.disk_version != identity.disk_version) return error.IncompatibleDiskModel;
         if (!recorded.compatible(identity)) return error.IncompatibleReplay;
     }

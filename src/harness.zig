@@ -11,8 +11,8 @@
 //! a capsule can never be replayed against different checks. Simulation
 //! options default to the harness's `simulate`, or to `.{}`.
 //!
-//! `must_reach` lists states (`Env.reach`) that a seed loop, crash sweep, or
-//! campaign must reach at least once.
+//! `must_reach` is enforced by seed loops and crash sweeps. Campaigns
+//! report counts and let the caller enforce them with `Summary.requireReached`.
 
 const std = @import("std");
 
@@ -377,7 +377,7 @@ pub fn Harness(comptime spec: anytype) type {
                 var report = try run(allocator, iteration_options);
                 defer report.deinit();
                 switch (report) {
-                    .passed => |passed| trace_summary.markReached(passed.trace, must_reach, &seen) catch {},
+                    .passed => |passed| try trace_summary.markReached(passed.trace, must_reach, &seen),
                     .failed => |failure| {
                         std.debug.print(
                             "marionette harness fuzz failure: seed={} iteration={}; rerun with -Dmarionette-seed={}\n",

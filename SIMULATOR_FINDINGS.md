@@ -15,9 +15,6 @@ the original regression probes. Several probes exercise the same defect.
 
 | Probes | Reproduction and required invariant | Location |
 | --- | --- | --- |
-| 08, 09 | Mutating caller clocks or freeing a capsule must leave saved reports intact. | `run.zig` |
-| 18, 23 | A mismatched wake aborts replay. A missing model version inherits today's version. Reject incomplete evidence and report divergence. | `scheduler.zig`, `replay.zig` |
-| 13, 22 | Name allocation failure leaks campaign storage. A rejected request consumes fuzz input. | `campaign.zig`, `world.zig` |
 | 01, 14, 25 | Deferred close after a signal drops the parent's file. Concurrent cwd checks reuse a PID. Helpers unwind after context disposal. | `io/child.zig`, `io/backend.zig` |
 | 02, 03 | Client exit discards a pending Unix connection. Socket stdio cannot stream. | `io/net.zig`, `io/file.zig` |
 | 12, 15, 17 | A full buffer hides immediate batch results. Strict mode misses ancillary writes. | `io/backend.zig` |

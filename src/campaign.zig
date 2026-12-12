@@ -172,6 +172,13 @@ pub const Summary = struct {
         return computeMetrics(self.executed_cases, self.elapsed_ns, self.failures);
     }
 
+    /// Enforce required states on this summary. Call once the requested
+    /// campaign is complete. For sharded campaigns that need global coverage,
+    /// combine `reached` counts before checking them instead.
+    pub fn requireReached(self: *const Summary) error{RequiredStateUnreached}!void {
+        if (self.unreached() != null) return error.RequiredStateUnreached;
+    }
+
     /// The first required state no case reached, if any. A shard counts only
     /// its own cases.
     pub fn unreached(self: *const Summary) ?[]const u8 {
@@ -188,7 +195,10 @@ fn freeReached(allocator: std.mem.Allocator, reached: []ReachCount) void {
 fn initReached(allocator: std.mem.Allocator, names: []const []const u8) std.mem.Allocator.Error![]ReachCount {
     const reached = try allocator.alloc(ReachCount, names.len);
     var filled: usize = 0;
-    errdefer freeReached(allocator, reached[0..filled]);
+    errdefer {
+        for (reached[0..filled]) |count| allocator.free(count.name);
+        allocator.free(reached);
+    }
     for (names) |name| {
         reached[filled] = .{ .name = try allocator.dupe(u8, name) };
         filled += 1;
@@ -413,7 +423,7 @@ const Campaign = struct {
         defer self.allocator.free(seen);
         for (self.summary.reached, names) |count, *name| name.* = count.name;
         @memset(seen, false);
-        trace_summary.markReached(trace, names, seen) catch {};
+        try trace_summary.markReached(trace, names, seen);
         for (self.summary.reached, seen) |*count, reached| {
             if (reached) count.cases += 1;
         }

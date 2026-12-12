@@ -418,7 +418,7 @@ nothing.
 | --- | --- |
 | `H.fuzz` | After every seed passes. `RequiredStateUnreached` names the first state no seed reached. A shard checks only its seeds; `rerun` does not check. |
 | `H.sweepCrashPoints` | After every point passes. `CrashSweepOptions.must_reach` replaces the harness's list. |
-| `H.campaign` | Never fails the campaign. `Summary.reached` counts the cases that reached each state, and `Summary.unreached()` names the first with none. The counts are kept in the journal; a resumed campaign must require the same states. |
+| `H.campaign` | Counts hits without stopping the campaign. Call `try summary.requireReached()` to enforce on this summary. `Summary.reached` counts the cases that reached each state, and `Summary.unreached()` names the first with none. The counts are kept in the journal; a resumed campaign must require the same states. |
 
 Single runs (`run`, `runFuzzInput`) do not check: one case need not reach
 every state. `mar.trace.markReached(trace, names, seen)` reads a trace for

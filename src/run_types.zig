@@ -274,7 +274,7 @@ fn deinitRunAttributeValue(allocator: std.mem.Allocator, value: RunAttributeValu
 pub const RunResult = struct {
     allocator: std.mem.Allocator,
     options: RunOptions,
-    /// Simulation configuration retained by value for replay artifacts.
+    /// Simulation configuration with owned clock settings in runner reports.
     simulate_options: World.SimulateOptions = .{},
     owns_options: bool = false,
     trace: []u8,
@@ -291,7 +291,10 @@ pub const RunResult = struct {
     pub fn deinit(self: *RunResult) void {
         self.allocator.free(self.trace);
         self.decision_tape.deinit();
-        if (self.owns_options) deinitRunOptions(self.allocator, &self.options);
+        if (self.owns_options) {
+            deinitRunOptions(self.allocator, &self.options);
+            self.allocator.free(self.simulate_options.clocks.hosts);
+        }
         self.* = undefined;
     }
 
@@ -395,7 +398,7 @@ pub const FailureExpectation = struct {
 pub const RunFailure = struct {
     allocator: std.mem.Allocator,
     options: RunOptions,
-    /// Simulation configuration retained by value for replay artifacts.
+    /// Simulation configuration with owned clock settings in runner reports.
     simulate_options: World.SimulateOptions = .{},
     owns_options: bool = false,
     kind: RunFailureKind,
@@ -425,7 +428,10 @@ pub const RunFailure = struct {
         self.allocator.free(self.second_trace);
         self.decision_tape.deinit();
         if (self.replay_divergence) |*divergence| divergence.deinit(self.allocator);
-        if (self.owns_options) deinitRunOptions(self.allocator, &self.options);
+        if (self.owns_options) {
+            deinitRunOptions(self.allocator, &self.options);
+            self.allocator.free(self.simulate_options.clocks.hosts);
+        }
         if (self.owns_check_name) {
             if (self.check_name) |name| self.allocator.free(name);
         }

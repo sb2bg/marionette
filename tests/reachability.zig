@@ -1,5 +1,5 @@
 //! Required states: seed loops, crash sweeps, and campaigns that never reach
-//! a state in `must_reach` fail.
+//! a state in `must_reach` can enforce it. Campaigns opt in on the summary.
 const std = @import("std");
 const mar = @import("marionette");
 
@@ -137,6 +137,7 @@ test "reach: a campaign counts the cases that reached each state" {
     try std.testing.expectEqual(@as(u64, 24), resumed.reached[0].cases + resumed.reached[1].cases);
     try std.testing.expect(resumed.reached[0].cases > 0 and resumed.reached[1].cases > 0);
     try std.testing.expectEqualStrings("coin.edge", resumed.unreached().?);
+    try std.testing.expectError(error.RequiredStateUnreached, resumed.requireReached());
 
     // An uninterrupted campaign counts the same.
     var whole = try H.campaign(std.testing.allocator, .{ .seed = 9 }, .{ .io = std.testing.io, .cases = 24 });

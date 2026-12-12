@@ -237,6 +237,8 @@ pub const World = struct {
 
     /// Supplies simulator choices: scheduling, faults, and application
     /// random draws. Values outside a choice's alternatives wrap into them.
+    /// Invalid requests do not consume input. A source need not be rewindable,
+    /// so abandon the case if recording fails after the callback runs.
     pub const DecisionSource = struct {
         ptr: *anyopaque,
         vtable: *const VTable,
@@ -887,11 +889,11 @@ pub const World = struct {
         const checkpoint = self.transactionCheckpoint();
         errdefer self.rollbackTransaction(checkpoint);
         try self.prepareRandomDraw();
+        const request = try self.decisions.request("io.random", self.now(), self.precedingEventIndex(), .{ .bytes = buffer.len });
         if (self.recordingSource()) |source|
             source.vtable.bytes(source.ptr, "io.random", buffer)
         else
             self.random.random().bytes(buffer);
-        const request = try self.decisions.request("io.random", self.now(), self.precedingEventIndex(), .{ .bytes = buffer.len });
         try self.decisions.chooseBytes(request, buffer);
         const digest = std.hash.Wyhash.hash(0, buffer);
         try self.recordFields("io.random", &.{
@@ -942,13 +944,13 @@ pub const World = struct {
         const checkpoint = self.transactionCheckpoint();
         errdefer self.rollbackTransaction(checkpoint);
         try self.prepareRandomDraw();
+        const request = try self.decisions.request(site_id, self.now(), self.precedingEventIndex(), alternatives);
         const generated: u64 = if (self.recordingSource()) |source| source.scalar(site_id, alternatives) else switch (alternatives) {
             .any_u64 => self.random.random().int(u64),
             .boolean => @intFromBool(self.random.random().boolean()),
             .unsigned_less_than => |bounded| @intCast(self.random.random().intRangeLessThan(T, 0, @intCast(bounded.less_than))),
             .bytes => unreachable,
         };
-        const request = try self.decisions.request(site_id, self.now(), self.precedingEventIndex(), alternatives);
         const selected = try self.decisions.choose(request, generated);
         switch (alternatives) {
             .any_u64 => try self.record("world.random_u64 site=" ++ site_id ++ " value={}", .{selected}),

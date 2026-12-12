@@ -60,6 +60,7 @@ test {
     _ = @import("diagnostics_010.zig");
     _ = @import("release_review_010.zig");
     _ = @import("regressions_011.zig");
+    _ = @import("regressions_012.zig");
 }
 
 test {

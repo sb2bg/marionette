@@ -732,7 +732,7 @@ pub const TaskScheduler = struct {
     // optimized callers must treat the switch as a control-flow discontinuity.
     noinline fn stepOnce(self: *Self) TaskSchedulerError!StepOutcome {
         var scheduler = self;
-        if (scheduler.failure) |failure| if (failure == .task_failed) return error.RunFailedFromTask;
+        if (scheduler.failure) |failure| if (failure == .task_failed or failure == .scheduler_error) return error.RunFailedFromTask;
         if (scheduler.ready.items.len == 0) return .idle;
         try scheduler.consumeStep();
 
@@ -1346,7 +1346,12 @@ fn waitSetBlockUntilDeadline(ptr: *anyopaque, key: usize, deadline: *const clock
 
 fn waitSetWake(ptr: *anyopaque, key: usize, max_count: usize) usize {
     const scheduler: *TaskScheduler = @ptrCast(@alignCast(ptr));
-    return scheduler.wake(key, max_count) catch @panic("scheduler wake failed");
+    // The Io wake callback is infallible. Keep the original divergence in
+    // the world and fail the scheduler at its next boundary.
+    return scheduler.wake(key, max_count) catch |err| {
+        scheduler.latchSchedulerError(err);
+        return 0;
+    };
 }
 
 const futex_wait_set_vtable: io_internal.FutexWaitSet.VTable = .{
@@ -1537,8 +1542,7 @@ fn taskRuntimeBlockCancelable(ptr: *anyopaque, key: usize) io_internal.TaskRunti
 }
 
 fn taskRuntimeWake(ptr: *anyopaque, key: usize, max_count: usize) usize {
-    const scheduler: *TaskScheduler = @ptrCast(@alignCast(ptr));
-    return scheduler.wake(key, max_count) catch @panic("scheduler wake failed");
+    return waitSetWake(ptr, key, max_count);
 }
 
 fn taskRuntimeRunUntilDone(ptr: *anyopaque, done: *const bool) io_internal.TaskRuntime.DriveError!void {

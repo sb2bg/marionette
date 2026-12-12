@@ -52,7 +52,7 @@ pub const Options = struct {
     must_reach: []const []const u8 = &.{},
 };
 
-pub const Error = run.RunError || error{
+pub const Error = run.RunError || trace_summary.TraceSummaryError || error{
     /// The scenario never called `SimCase.armCrashPoint`.
     CrashPointNotArmed,
     /// The armed crash still fired at `max_points`.
@@ -127,7 +127,7 @@ pub fn sweepCrashPoints(config: anytype, options: Options) Error!Result {
         defer report.deinit();
         const fired = report.passed.crash_point_fired orelse return error.CrashPointNotArmed;
         result.record(report.passed.trace);
-        trace_summary.markReached(report.passed.trace, options.must_reach, seen) catch {};
+        try trace_summary.markReached(report.passed.trace, options.must_reach, seen);
         if (!fired) {
             if (!options.require.metBy(result.effects)) return error.CrashEffectRequirementUnmet;
             try run.requireReached("crash sweep", options.must_reach, seen);

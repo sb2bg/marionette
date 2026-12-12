@@ -728,7 +728,13 @@ fn compareRunOnceResults(
             (equal_trace or (isWatchdogFailure(a.kind) and watchdogTracePrefixesCompatible(first.trace, second.trace)))
     else
         false else second_failure == null and equal_trace and first.crash_point_fired == second.crash_point_fired;
-    const owned_options = try cloneRunOptions(allocator, options);
+    var owned_options = try cloneRunOptions(allocator, options);
+    errdefer deinitRunOptions(allocator, &owned_options);
+    // Both the caller's options and a decoded capsule may go away before
+    // the resulting report is encoded or reduced.
+    var owned_simulate = simulate_options;
+    const hosts = simulate_options.clocks.hosts;
+    owned_simulate.clocks.hosts = try allocator.dupe(std.meta.Elem(@TypeOf(hosts)), hosts);
     const trace = first.trace;
     first.trace = &.{};
     const tape = first.decision_tape;
@@ -736,7 +742,7 @@ fn compareRunOnceResults(
     if (reproduced and first_failure == null) return .{ .passed = .{
         .allocator = allocator,
         .options = owned_options,
-        .simulate_options = simulate_options,
+        .simulate_options = owned_simulate,
         .owns_options = true,
         .trace = trace,
         .event_count = first.event_count,
@@ -748,7 +754,7 @@ fn compareRunOnceResults(
     var report: RunFailure = .{
         .allocator = allocator,
         .options = owned_options,
-        .simulate_options = simulate_options,
+        .simulate_options = owned_simulate,
         .owns_options = true,
         .kind = kind,
         .first_trace = trace,

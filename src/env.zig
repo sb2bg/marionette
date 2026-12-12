@@ -213,7 +213,7 @@ pub const Env = struct {
 
     /// Mark a state the run reached, such as a crash between a write and
     /// its sync. A harness that lists `name` in `must_reach` fails a fuzz
-    /// loop, crash sweep, or campaign that never reaches it. `name` uses
+    /// loop or crash sweep that misses it. Campaigns count hits. `name` uses
     /// letters, digits, and `._-:`. Production envs record nothing.
     pub fn reach(self: Env, comptime name: []const u8) void {
         comptime validateReachName(name);

@@ -125,7 +125,9 @@ workload. Both are stored in the journal and restored on resume.
 
 `Summary.reached` counts, for each state in `Options.must_reach` (or the
 harness's `must_reach`), the cases whose trace reached it, and
-`Summary.unreached()` names the first that no case reached. See
+`Summary.unreached()` names the first that no case reached. Call
+`try summary.requireReached()` to fail if this summary misses a required
+state. For a global check, sum counts by name across completed shards. See
 [Required States](run.md#required-states). The counts are stored in the
 journal, and a resumed campaign that requires different states returns
 `IncompatibleCampaign`.

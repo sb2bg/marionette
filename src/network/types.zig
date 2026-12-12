@@ -248,7 +248,9 @@ pub const SimNetworkOptions = struct {
         address_model: ?AddressModel = null,
         timing: TimingProfile = .linux,
         tcp: TcpOptions = .{},
-        model_version: u32 = network_semantic_version,
+        // Legacy standalone options may omit the version. Zero is never a
+        // valid replay version, even when decoded by the current build.
+        model_version: u32 = 0,
         storage: StorageLayout = .shared,
         shared_storage_hosts: u64 = 0,
     };

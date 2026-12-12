@@ -1,0 +1,101 @@
+//! Regression cases from the 0.12 release review.
+const std = @import("std");
+const mar = @import("marionette");
+const Io = std.Io;
+const t = std.testing;
+const cwd = Io.Dir.cwd();
+
+const Case = struct {
+    fn init(_: mar.Sim) @This() {
+        return .{};
+    }
+    fn scenario(_: *mar.SimCase(@This())) !void {}
+};
+const H = mar.Harness(.{ .init = Case.init, .scenario = Case.scenario });
+const identity = mar.ReplayIdentity{ .build = "probe", .sut = "probe" };
+test "08 changing caller clock settings cannot change saved report" {
+    const Host = std.meta.Elem(@TypeOf((mar.ClockOptions{}).hosts));
+    var clocks = [_]Host{.{ .offset_ns = 33 }};
+    var r = try H.run(t.allocator, .{ .simulate = .{ .clocks = .{ .hosts = &clocks } } });
+    defer r.deinit();
+    clocks[0].offset_ns = 99;
+    const encoded = try mar.ReplayCapsule.encode(t.allocator, &r, identity);
+    defer t.allocator.free(encoded);
+    var capsule = try mar.ReplayCapsule.decode(t.allocator, encoded);
+    defer capsule.deinit();
+    var replayed = try H.replay(t.allocator, &capsule, identity);
+    defer replayed.deinit();
+    try t.expect(replayed == .passed);
+}
+test "09 replay report owns clocks separately from decoded capsule" {
+    var r = try H.run(t.allocator, .{ .simulate = .{ .clocks = .{ .hosts = &.{.{ .offset_ns = 33 }} } } });
+    defer r.deinit();
+    const encoded = try mar.ReplayCapsule.encode(t.allocator, &r, identity);
+    defer t.allocator.free(encoded);
+    var capsule = try mar.ReplayCapsule.decode(t.allocator, encoded);
+    defer capsule.deinit();
+    var replayed = try H.replay(t.allocator, &capsule, identity);
+    defer replayed.deinit();
+    // Compare while both are live to avoid accessing freed storage.
+    try t.expect(replayed.passed.simulate_options.clocks.hosts.ptr != capsule.simulateOptions().clocks.hosts.ptr);
+}
+
+test "13 campaign releases the full reached array on name allocation failure" {
+    for (0..3) |index| {
+        var failing = std.testing.FailingAllocator.init(t.allocator, .{ .fail_index = index });
+        try t.expectError(error.OutOfMemory, H.campaign(failing.allocator(), .{}, .{ .io = t.io, .cases = 1, .must_reach = &.{ "one", "two" } }));
+        try t.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    }
+}
+
+test "22 invalid decision request preserves the fuzz input" {
+    var bytes = [_]u8{ 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0 };
+    var smith: std.testing.Smith = .{ .in = &bytes };
+    var w = try mar.World.init(t.allocator, .{ .seed = 0, .decision_source = mar.testing.fuzzDecisions(&smith) });
+    defer w.deinit();
+    try t.expectError(error.InvalidDecisionRequest, w.chooseU64("bad-name"));
+    try t.expectEqual(@as(u64, 1), try w.chooseU64("valid"));
+}
+test "23 missing network model version must not attest to today's model" {
+    var r = try H.run(t.allocator, .{ .simulate = .{ .network = .{ .nodes = 2 } } });
+    defer r.deinit();
+    const good = try mar.ReplayCapsule.encode(t.allocator, &r, identity);
+    defer t.allocator.free(good);
+    const bad = try std.mem.replaceOwned(u8, t.allocator, good, ",\"model_version\":6", "");
+    defer t.allocator.free(bad);
+    try t.expect(!std.mem.eql(u8, good, bad));
+    try t.expectError(error.IncompatibleNetworkModel, mar.ReplayCapsule.decode(t.allocator, bad));
+}
+
+const Wake = struct {
+    fn init(_: mar.Sim) @This() {
+        return .{};
+    }
+    fn park(io: Io, word: *u32) void {
+        io.futexWait(u32, word, 0) catch return;
+    }
+    fn scenario(case: *mar.SimCase(@This())) !void {
+        const io = case.env().io();
+        var word: u32 = 0;
+        var f = try io.concurrent(park, .{ io, &word });
+        try io.sleep(.fromNanoseconds(10), .awake);
+        io.futexWake(u32, &word, 1);
+        f.await(io);
+    }
+};
+test "18 divergent scheduler wake returns a replay diagnostic" {
+    const A = mar.Harness(.{ .init = Wake.init, .scenario = Wake.scenario });
+    var r = try A.run(t.allocator, .{});
+    defer r.deinit();
+    const good = try mar.ReplayCapsule.encode(t.allocator, &r, identity);
+    defer t.allocator.free(good);
+    const bad = try std.mem.replaceOwned(u8, t.allocator, good, "\"site_id\":\"scheduler.wake\"", "\"site_id\":\"scheduler.other\"");
+    defer t.allocator.free(bad);
+    try t.expect(!std.mem.eql(u8, good, bad));
+    var capsule = try mar.ReplayCapsule.decode(t.allocator, bad);
+    defer capsule.deinit();
+    var replayed = try A.replay(t.allocator, &capsule, identity);
+    defer replayed.deinit();
+    try t.expect(replayed == .failed and replayed.failed.kind == .replay_diverged);
+    try t.expectEqualStrings("scheduler.wake", replayed.failed.replay_divergence.?.actual.?.site_id);
+}
