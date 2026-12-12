@@ -10,14 +10,20 @@ findings and the additional self-review fixes are described in `CHANGELOG.md`.
 
 ## Open
 
-No open findings target the default network model. The 0.9 network findings
-(probes A to G: invented errors, close and kill crossing partitions, loss
-killing a stream, one world-global stream buffer pool, and one port namespace)
-are fixed under `semantics = .tcp_v1`, with regressions in
-`tests/network_tcp.zig`. The model that had them, `legacy_v0`, was removed in
-0.11. The 0.8.3 storage findings (rename committing
-unsynced data and empty creation lost after a directory sync) are fixed by
-`portable_v2`, with regressions in `tests/storage_083.zig`.
+The 0.12 review at `e57f1ff` found these release risks. Numbers identify
+the original regression probes. Several probes exercise the same defect.
+
+| Probes | Reproduction and required invariant | Location |
+| --- | --- | --- |
+| 08, 09 | Mutating caller clocks or freeing a capsule must leave saved reports intact. | `run.zig` |
+| 18, 23 | A mismatched wake aborts replay. A missing model version inherits today's version. Reject incomplete evidence and report divergence. | `scheduler.zig`, `replay.zig` |
+| 13, 22 | Name allocation failure leaks campaign storage. A rejected request consumes fuzz input. | `campaign.zig`, `world.zig` |
+| 01, 14, 25 | Deferred close after a signal drops the parent's file. Concurrent cwd checks reuse a PID. Helpers unwind after context disposal. | `io/child.zig`, `io/backend.zig` |
+| 02, 03 | Client exit discards a pending Unix connection. Socket stdio cannot stream. | `io/net.zig`, `io/file.zig` |
+| 12, 15, 17 | A full buffer hides immediate batch results. Strict mode misses ancillary writes. | `io/backend.zig` |
+| 10, 11 | Recovery rolls back a later synced rename. ENOSPC can hide an accepted prefix and leave the cursor behind. | `disk/sim.zig`, `io/file.zig` |
+| 04–07, 21 | Automatic and explicit timestamps disagree. Drift changes lose fractional time. Timer range checks precede projection. Clock faults partially commit on recording failure. | `clocks.zig`, `env.zig`, `world.zig` |
+| 16, 19, 20, 24 | Close after half-close skips unread reset. Delayed polling changes typed message loss and ordering. | `network/tcp.zig`, `network/sim.zig` |
 
 ## Later Or Scope-Dependent
 

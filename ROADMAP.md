@@ -10,50 +10,36 @@ Marionette should make failures in Zig systems code reproducible, explainable,
 and reducible while keeping application code shaped around `std.Io` and narrow
 application-owned capabilities.
 
-## 0.12
+## 0.12 release qualification
 
-Local IPC and processes closer to a real kernel, simulator decisions driven
-by a fuzzer, and hosts that disagree about time.
-
-- **Bounded Unix socket buffers and write backpressure.** A Unix stream
-  write waits while the peer's receive buffer is full, as on a real host,
-  instead of never blocking. Land it before Unix sockets become a
-  stabilization candidate.
-- **Subprocess `.file` stdio and descriptor inheritance.** `.file` stdio, and
-  `inherit_files` and `inherit_dirs`, which spawn now rejects as unmodeled.
-- **Stronger subprocess termination semantics.** Closer to what a real
-  kernel does when a program ends or is signaled.
-- **`std.testing.fuzz` input drives simulator decisions.** Coverage-guided
-  fuzzing steers faults, schedules, and application choices through the
-  decision tape, and the existing reducer shrinks what it finds. raftz, which
-  runs its nightly WAL fuzzing with Marionette only seeded from the fuzzer
-  today, is the first consumer.
-- **Required-reachability checks.** A test declares states it must reach at
-  least once, such as a crash between a write and its sync, and a sweep,
-  fuzz run, or campaign that never reaches one fails. Crash sweeps that
-  require effects and campaigns that count fault-free cases already do this
-  for faults.
-- **Independent clocks.** Last in this release, so it can move to 0.13 without
-  holding the rest back. Defaults keep every host on one clock, so 0.11
-  workloads replay unchanged.
-  - A per-host initial clock offset.
-  - Per-host clock drift in parts per million.
-  - Wall-clock jumps forward and backward.
-  - Distinct monotonic, boot, and real clock semantics.
-  - Timer firing delays.
-  - Seeded, replayable temporal fault injection.
+Track concrete regressions in [Simulator findings](SIMULATOR_FINDINGS.md).
+Require regression tests for the review's ownership, replay, recovery,
+deadline and transport cases. Keep the real-workload validations, campaign
+interruption and resume checks, evidence budgets and build matrix green.
+Keep experimental surfaces separate from the [candidate API](docs/stability.md).
 
 ## 0.13
 
-- **UDP and datagram networking.** Datagrams under a declared delivery
-  contract, with `Endpoint(Message)` rebuilt on them. It lands with a pinned
-  datagram workload as its validation, as Unix sockets landed with Jig.
-- **Coverage-guided decision exploration and search efficiency.** Building on
-  0.12's fuzzer-driven decisions: steer exploration toward states a test
-  reports it is close to, and measure how many cases a known bug takes to
-  find.
-- **Windows build.** Close the open Windows compile finding in
-  `SIMULATOR_FINDINGS.md`, or narrow the supported targets explicitly.
+1. **Explore short histories.** Enumerate sequences of two or three mutations
+   plus sync, crash, close or cancellation at each boundary. Start with rename
+   chains, descriptor handoff, connection teardown and clock changes during
+   waits. Use small independent state models and native comparisons. Vary
+   receiver polling without changing the simulated network schedule.
+2. **Measure discovery.** Compare seeded, fuzzer-directed and bounded
+   schedules on known defects and corrected counterparts at equal time
+   budgets. Track detection probability, time and cases to detection,
+   misses, effective fault coverage, distinct failures, reduction cost and
+   replay success. Keep the pinned workloads and add downstream raftz and
+   Jig examples when available.
+3. **UDP with a pinned application.** Start with one unicast workload that
+   uses the production codec, such as a DNS client or retrying datagram service.
+   Require bind, source addresses, connected peer filtering, empty datagrams,
+   truncation, queue limits, batch, cancellation and timeouts. Model loss,
+   duplication and reordering explicitly. Preserve typed endpoints' at-most-once
+   per-path FIFO and queue contract when sharing delivery machinery. A broken
+   request matcher or duplicate handler should produce a reduced replay.
+4. **Windows build.** Resolve the open full-root compile finding or scope the
+   supported matrix explicitly. A fiber-only build does not qualify the package.
 
 ## Later: Fidelity
 
@@ -78,29 +64,25 @@ replay and reduction keep working.
 
    Races between unmarked memory accesses stay a documented boundary;
    ThreadSanitizer and real threads cover them.
-2. **`tcp_v2`: behavior an application can see.** Add each piece when a
-   pinned workload depends on it. Throughput realism, including congestion
-   control, stays a delay distribution, since it changes timing rather than
-   outcomes.
-   - Send-buffer limits and backpressure: writes that block or return
-     partial counts.
-   - Close as a process: data in flight after a close, `RST` on close with
-     unread data, and lingering.
-   - Keepalive and dead-peer detection timing.
-   - Connect retries and timeouts, and port reuse: SYN retransmission and
-     `TIME_WAIT` producing `AddressInUse`.
-   - Nagle's algorithm and delayed ACKs, for the latency stalls they cause.
-3. **Real filesystem profiles, after 1.0.** `portable_v2` stays the default
-   lower bound. Named profiles, starting with ext4 in `data=ordered` mode,
-   swap in a filesystem's durability rules: which writes are atomic, which
-   operations commit unsynced data, and which metadata operations are
-   ordered. The profile is part of the disk model identity in capsules.
-   - First use is triage: whether a crash state that failed under
-     `portable_v2` is one the named filesystem could produce.
-   - Then teams that ship on one filesystem can test against it.
-   - Each profile needs host-differential crash tests against the real
-     filesystem, since real semantics vary with mount options and kernel
-     versions. APFS needs its `fsync` and `F_FULLFSYNC` distinction modeled.
+2. **TCP behavior visible to applications.** Extend `tcp_v1` against pinned
+   workloads and Linux comparisons. Cover half-close and reset transitions,
+   port reuse, dead-peer detection, and Nagle interactions with delayed ACKs.
+   Require a workload before expanding throughput or packet timing fidelity.
+3. **Filesystem profiles after 1.0.** Continue improving live file behavior
+   independently, especially open handles after unlink, shared offsets and
+   partial progress. Keep `portable_v2` as the default. Start collecting
+   differential recovery evidence now.
+   - Begin with one pinned Linux ext4 `data=ordered` configuration. Record
+     kernel, formatting features, mount options, fast commits, `auto_da_alloc`,
+     and the policy revision in the artifact identity. Specify block atomicity,
+     caches, barriers and power loss separately from filesystem policy.
+   - Replay short operations on disposable filesystems, recovering copies at
+     controlled persistence boundaries. Compare sets of possible namespace,
+     identity, length and content outcomes. Distinguish observed states, states
+     excluded by a documented guarantee, and unresolved states.
+   - Preserve the portable counterexample when checking it against a named
+     profile. Require a known-broken workload and a corrected one before
+     promotion. APFS needs its `fsync` and `F_FULLFSYNC` distinction modeled.
 
 ## Stabilization Candidates
 
