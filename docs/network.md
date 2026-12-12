@@ -241,7 +241,8 @@ loss records `network.drop` with its reason. A timed fault excludes its
 expiry tick. Manual changes first resolve packets already due on that tick.
 A later poll cannot reverse an arrival or a loss. Holds and clogs move the
 effective delivery time to the release time unless a dropping fault wins.
-Ready messages are delivered by effective time, then send order. Latency
+At the same timestamp, messages ready before a manual change precede
+those released by it. Simultaneous arrivals use send order. Latency
 can reorder messages on different paths but never on one path. A lost
 message frees its slot without a poll. Unread arrivals still count toward
 the path limit. A full path returns `error.EventQueueFull`.

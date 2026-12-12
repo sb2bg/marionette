@@ -61,6 +61,7 @@ test {
     _ = @import("release_review_010.zig");
     _ = @import("regressions_011.zig");
     _ = @import("regressions_012.zig");
+    _ = @import("endpoint_histories_012.zig");
 }
 
 test {

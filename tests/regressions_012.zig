@@ -506,3 +506,24 @@ test "bounded Unix file and socket writes accept only a prefix of a large repeat
     try batch.awaitConcurrent(io, poll);
     try t.expectEqual(@as(usize, 5), try batch.next().?.result.file_write_streaming);
 }
+
+test "an arrival already visible on this tick precedes a message released by healing" {
+    for ([_]bool{ false, true }) |prompt| {
+        var w = try mar.World.init(t.allocator, .{ .seed = 0 });
+        defer w.deinit();
+        const sim = try w.simulate(.{ .network = .{ .nodes = 3 } });
+        const a = try sim.endpoint(u8, 0);
+        const b = try sim.endpoint(u8, 1);
+        const c = try sim.endpoint(u8, 2);
+        try sim.control.network.setLatency(.{ .min_latency_ns = 1 });
+        const hold = try sim.control.network.cut(0, 2, .{ .mode = .hold });
+        try a.send(2, 1);
+        try b.send(2, 2);
+        try sim.control.runFor(1);
+        if (prompt) try t.expectEqual(@as(u8, 2), (try c.poll()).?.message);
+        try sim.control.network.healFault(hold);
+        if (!prompt) try t.expectEqual(@as(u8, 2), (try c.poll()).?.message);
+        try t.expectEqual(@as(u8, 1), (try c.poll()).?.message);
+        try t.expect((try c.poll()) == null);
+    }
+}

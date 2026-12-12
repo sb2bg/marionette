@@ -38,9 +38,11 @@ pub fn requireValuePayload(comptime Message: type) void {
 /// lost at send (configured loss, a down source) or when it becomes due (a
 /// down destination, a disabled link, a dropping or rejecting fault); every
 /// loss records `network.drop` with its reason. Ready messages are delivered
-/// in order of delivery time, then send order, so latency can reorder
-/// messages on different paths but never on one path. Clogs and holding
-/// faults delay without dropping. A full directed path returns
+/// in order of delivery time. At one timestamp, arrivals before a manual
+/// change precede messages it releases. Simultaneous arrivals use send
+/// order. Latency can reorder messages on different paths but never on
+/// one path. Clogs and holding faults delay without dropping. A full
+/// directed path returns
 /// `error.EventQueueFull` from `send`; there is no other backpressure.
 ///
 /// Ownership contract: `send` copies `Message` by value into the queue, and

@@ -1239,7 +1239,9 @@ fn TypedRuntime(comptime Payload: type) type {
         /// Nominal delivery time while in flight, advanced by elapsed
         /// holds. Once arrived, this is the immutable effective time.
         deliver_at: clock_module.Timestamp,
-        arrived: bool = false,
+        /// Zero while in flight. At equal timestamps an arrival already
+        /// observable before a manual change precedes one it releases.
+        arrival_batch: u64 = 0,
         payload: Payload,
     };
 
@@ -1249,6 +1251,7 @@ fn TypedRuntime(comptime Payload: type) type {
         shared: *SharedRuntime,
         queues: []std.ArrayList(Packet),
         next_packet_id: u64 = 0,
+        arrival_batch: u64 = 0,
 
         fn endpoint(shared: *SharedRuntime, node: NodeId) !Handle {
             const runtime = try getOrInit(shared);
@@ -1340,7 +1343,7 @@ fn TypedRuntime(comptime Payload: type) type {
 
             const queue = &self.queues[path];
             // A lost packet frees its slot even if the receiver never polls.
-            if (queue.items.len >= shared.path_capacity) try self.settlePath(path);
+            if (queue.items.len >= shared.path_capacity) try settle(self);
             var deliver_at = shared.world.now() + latency_ns;
             if (queue.items.len > 0) {
                 deliver_at = @max(deliver_at, queue.items[queue.items.len - 1].deliver_at);
@@ -1361,11 +1364,8 @@ fn TypedRuntime(comptime Payload: type) type {
                 .{ packet.id, packet.from, packet.to, packet.deliver_at, latency_ns },
             );
 
+            // deliver_at was clamped to the tail above. Each path is FIFO.
             queue.appendAssumeCapacity(packet);
-            var index = queue.items.len - 1;
-            while (index > 0 and packetLessThan(queue.items[index], queue.items[index - 1])) : (index -= 1) {
-                std.mem.swap(Packet, &queue.items[index], &queue.items[index - 1]);
-            }
         }
 
         fn poll(self: *Self, node: NodeId) !?Envelope {
@@ -1416,7 +1416,7 @@ fn TypedRuntime(comptime Payload: type) type {
         }
 
         fn packetReadyAt(self: *const Self, path: usize, packet: Packet) ?clock_module.Timestamp {
-            if (packet.arrived or self.blockedAt(path, packet.deliver_at)) return packet.deliver_at;
+            if (packet.arrival_batch != 0 or self.blockedAt(path, packet.deliver_at)) return packet.deliver_at;
             var at = @max(packet.deliver_at, self.shared.links[path].clogged_until);
             switch (self.shared.registry.holdUntil(path)) {
                 .none => {},
@@ -1428,8 +1428,12 @@ fn TypedRuntime(comptime Payload: type) type {
 
         fn settle(ptr: *anyopaque) ControlError!void {
             const self = fromOpaque(ptr);
+            // Settle all paths as one batch, including when a sender needs
+            // room. A manual heal can release more packets at this same
+            // timestamp, after the receiver could already see this batch.
+            self.arrival_batch += 1;
             for (self.queues, 0..) |queue, path| {
-                if (queue.items.len != 0 and !queue.items[queue.items.len - 1].arrived)
+                if (queue.items.len != 0 and queue.items[queue.items.len - 1].arrival_batch == 0)
                     try self.settlePath(path);
             }
         }
@@ -1441,7 +1445,7 @@ fn TypedRuntime(comptime Payload: type) type {
             while (index < queue.items.len) {
                 const packet = &queue.items[index];
                 if (packet.deliver_at > now) break;
-                if (packet.arrived) {
+                if (packet.arrival_batch != 0) {
                     index += 1;
                     continue;
                 }
@@ -1460,7 +1464,7 @@ fn TypedRuntime(comptime Payload: type) type {
                     _ = queue.orderedRemove(index);
                     continue;
                 }
-                packet.arrived = true;
+                packet.arrival_batch = self.arrival_batch;
                 packet.deliver_at = ready.?;
                 index += 1;
             }
@@ -1480,7 +1484,7 @@ fn TypedRuntime(comptime Payload: type) type {
                 if (queue.items.len == 0) continue;
                 const packet = queue.items[0];
                 if (packet.to != node) continue;
-                if (!packet.arrived) continue;
+                if (packet.arrival_batch == 0) continue;
                 if (best_index == null or packetLessThan(packet, best_packet)) {
                     best_index = index;
                     best_packet = packet;
@@ -1504,8 +1508,9 @@ fn TypedRuntime(comptime Payload: type) type {
         }
 
         fn packetLessThan(a: Packet, b: Packet) bool {
-            return a.deliver_at < b.deliver_at or
-                (a.deliver_at == b.deliver_at and a.id < b.id);
+            if (a.deliver_at != b.deliver_at) return a.deliver_at < b.deliver_at;
+            if (a.arrival_batch != b.arrival_batch) return a.arrival_batch < b.arrival_batch;
+            return a.id < b.id;
         }
 
         fn deinit(ptr: *anyopaque, allocator: std.mem.Allocator) void {

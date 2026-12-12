@@ -9,7 +9,8 @@
   Encoding, replay and reduction check the running disk revision. Invalid
   decision requests leave the fuzzer input untouched.
 - **Network delivery.** Typed endpoint loss and ordering follow effective
-  arrival time, including holds and clogs. Polling after a partition heals
+  arrival time, including holds and clogs. A manual heal preserves the
+  order of messages already visible on its tick. Polling after a partition heals
   cannot recover a lost message. TCP closes with unread data reset the peer
   even after a send shutdown. Unix batch writes report empty writes and
   unsupported control data immediately, including on a full buffer. Strict
