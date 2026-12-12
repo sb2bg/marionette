@@ -370,7 +370,10 @@ pub const TaskScheduler = struct {
         try self.tasks.append(self.allocator, task);
         errdefer _ = self.tasks.pop();
 
-        try self.ready.append(self.allocator, task_id);
+        // A blocked task can be canceled from an infallible Io callback.
+        // Reserve its ready slot while spawning is still fallible.
+        try self.ready.ensureTotalCapacity(self.allocator, self.tasks.items.len);
+        self.ready.appendAssumeCapacity(task_id);
         errdefer _ = self.ready.pop();
 
         try self.recordSpawn(task_id, options.process_id);
@@ -443,7 +446,7 @@ pub const TaskScheduler = struct {
         if (self.current) |task| {
             if (task.cancelDeliverable()) {
                 task.consumeCancel();
-                self.recordCancelDeliver(task.id) catch @panic("failed to record cancel delivery");
+                self.recordCancelDeliver(task.id) catch |err| self.world.latchRecordingFailure(err);
                 return .canceled;
             }
         }
@@ -492,7 +495,7 @@ pub const TaskScheduler = struct {
         if (task.cancel_requested) return;
 
         task.cancel_requested = true;
-        self.recordCancelRequest(task.id) catch @panic("failed to record cancel request");
+        self.recordCancelRequest(task.id) catch |err| self.world.latchRecordingFailure(err);
 
         if (task.state != .blocked) return;
         if (!task.blocked_cancelable) return;
@@ -500,8 +503,8 @@ pub const TaskScheduler = struct {
 
         task.consumeCancel();
         task.clearBlock(.ready, .canceled);
-        self.ready.append(self.allocator, task.id) catch @panic("failed to ready canceled task");
-        self.recordCancelDeliver(task.id) catch @panic("failed to record cancel delivery");
+        self.ready.appendAssumeCapacity(task.id);
+        self.recordCancelDeliver(task.id) catch |err| self.world.latchRecordingFailure(err);
     }
 
     /// Consume a deliverable cancellation request on the current task.
@@ -512,7 +515,7 @@ pub const TaskScheduler = struct {
         const task = self.current orelse return false;
         if (!task.cancelDeliverable()) return false;
         task.consumeCancel();
-        self.recordCancelDeliver(task.id) catch @panic("failed to record cancel delivery");
+        self.recordCancelDeliver(task.id) catch |err| self.world.latchRecordingFailure(err);
         return true;
     }
 
@@ -668,6 +671,23 @@ pub const TaskScheduler = struct {
     }
 
     pub fn wake(self: *Self, key: WaitKey, max_count: usize) TaskSchedulerError!usize {
+        return self.wakeImpl(key, max_count, .propagate);
+    }
+
+    const TraceFailure = enum { propagate, latch };
+
+    /// A failed trace append cannot change an already selected wakeup.
+    /// Direct callers can handle that error. Infallible Io callbacks must
+    /// finish the wake and let the runner report the recording failure.
+    /// Failure to *choose* the wakeup still stops the scheduler.
+    fn wakeEvent(self: *Self, comptime policy: TraceFailure, result: TaskSchedulerError!void) TaskSchedulerError!void {
+        result catch |err| switch (policy) {
+            .propagate => return err,
+            .latch => self.world.latchRecordingFailure(err),
+        };
+    }
+
+    fn wakeImpl(self: *Self, key: WaitKey, max_count: usize, comptime policy: TraceFailure) TaskSchedulerError!usize {
         if (max_count == 0) return 0;
         var remaining = max_count;
 
@@ -678,7 +698,7 @@ pub const TaskScheduler = struct {
         if (self.main_wait) |*waiting| {
             if (!waiting.woken and waiting.key == key) {
                 waiting.woken = true;
-                try self.recordWakeMain(key);
+                try self.wakeEvent(policy, self.recordWakeMain(key));
                 main_woken = 1;
                 remaining -= 1;
                 if (remaining == 0) return main_woken;
@@ -706,7 +726,7 @@ pub const TaskScheduler = struct {
                     candidates.items.len,
                 );
                 const selected = candidates.items[draw];
-                try self.recordWake(key, formatted, candidates.items.len, draw, selected);
+                try self.wakeEvent(policy, self.recordWake(key, formatted, candidates.items.len, draw, selected));
                 _ = candidates.orderedRemove(draw);
                 break :selected selected;
             };
@@ -717,7 +737,7 @@ pub const TaskScheduler = struct {
             try self.ready.append(self.allocator, selected);
         }
 
-        if (woken == 0 and main_woken == 0) try self.recordWakeEmpty(key, max_count);
+        if (woken == 0 and main_woken == 0) try self.wakeEvent(policy, self.recordWakeEmpty(key, max_count));
         return woken + main_woken;
     }
 
@@ -830,7 +850,7 @@ pub const TaskScheduler = struct {
                 index += 1;
                 continue;
             }
-            self.completeKilledTask(task) catch @panic("failed to kill process task");
+            self.completeKilledTask(task) catch |err| self.world.latchRecordingFailure(err);
         }
     }
 
@@ -840,8 +860,10 @@ pub const TaskScheduler = struct {
         self.removeReadyTask(task.id);
         task.clearBlock(.completed, .woken);
         task.kill_requested = true;
+        // Even if recording fails the process has already stopped. Always
+        // unlink its deadlines and retire its stack before continuing.
+        defer self.retireCompletedTask(task);
         try self.recordComplete(task.id, "killed");
-        self.retireCompletedTask(task);
     }
 
     fn retireCompletedTask(self: *Self, task: *Task) void {
@@ -1349,7 +1371,7 @@ fn waitSetWake(ptr: *anyopaque, key: usize, max_count: usize) usize {
     const scheduler: *TaskScheduler = @ptrCast(@alignCast(ptr));
     // The Io wake callback is infallible. Keep the original divergence in
     // the world and fail the scheduler at its next boundary.
-    return scheduler.wake(key, max_count) catch |err| {
+    return scheduler.wakeImpl(key, max_count, .latch) catch |err| {
         scheduler.latchSchedulerError(err);
         return 0;
     };
@@ -2688,4 +2710,60 @@ fn netWrite(io: std.Io, handle: std.Io.net.Socket.Handle, header: []const u8, da
         .data = data,
         .splat = splat,
     } })).net_write;
+}
+
+test "TaskScheduler: group cancellation visits the live members without allocating scratch" {
+    if (!fiber.supported) return error.SkipZigTest;
+    const Worker = struct {
+        fn run(io: Io, count: *usize, wait: bool) void {
+            defer count.* += 1;
+            if (wait) io.sleep(.fromSeconds(10), .awake) catch return;
+        }
+    };
+    var world = try World.init(std.testing.allocator, .{ .seed = 5 });
+    defer world.deinit();
+    const sim = try world.simulate(.{});
+    const io = sim.env.io();
+    const backend = try world_module.internal.ioRuntime(sim).backendForNode(0);
+    var group: Io.Group = .init;
+    var count: usize = 0;
+    for ([_]bool{ true, false, true, true }) |wait| try group.concurrent(io, Worker.run, .{ io, &count, wait });
+    try io.sleep(.fromMilliseconds(1), .awake);
+    try std.testing.expectEqual(@as(usize, 1), count);
+    // Only deny allocations to the backend. Scheduler dispatch and the
+    // decision tape still require memory to run the cancellation defers.
+    const allocator = backend.allocator;
+    var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    backend.allocator = failing.allocator();
+    defer backend.allocator = allocator;
+    group.cancel(io);
+    try std.testing.expect(!failing.has_induced_failure);
+    try std.testing.expectEqual(@as(usize, 4), count);
+    try std.testing.expect(world.now() < std.time.ns_per_s);
+}
+
+test "TaskScheduler: cancel and kill survive a failed trace append and retire killed tasks" {
+    if (!fiber.supported) return error.SkipZigTest;
+    const Worker = struct {
+        fn run(_: *anyopaque) void {
+            unreachable;
+        }
+    };
+    var world = try World.init(std.testing.allocator, .{ .seed = 12 });
+    defer world.deinit();
+    var scheduler = TaskScheduler.init(std.testing.allocator, &world);
+    defer scheduler.deinit();
+    var context: u8 = 0;
+    const id = try scheduler.spawnOpaqueForProcess(3, Worker.run, &context);
+    _ = try scheduler.spawnOpaqueForProcess(3, Worker.run, &context);
+    try world.trace_log.appendNTimes(world.allocator, 0, world.trace_log.capacity - world.trace_log.items.len);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
+    world.allocator = failing.allocator();
+    defer world.allocator = std.testing.allocator;
+    scheduler.requestCancel(id);
+    try std.testing.expectEqual(error.OutOfMemory, world.recordingFailure().?);
+    scheduler.killProcess(3);
+    try std.testing.expectEqual(@as(usize, 0), scheduler.tasks.items.len);
+    try std.testing.expectEqual(@as(usize, 0), scheduler.ready.items.len);
+    try std.testing.expectEqual(@as(usize, 0), scheduler.opaque_entries.items.len);
 }

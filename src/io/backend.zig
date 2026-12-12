@@ -3313,22 +3313,23 @@ const GroupState = struct {
     backend: *Backend,
     group: *Io.Group,
     id: usize,
-    pending: usize = 0,
+    // Members are linked in monotonic task-ID order only after spawn
+    // succeeds. Cancellation neither allocates nor sorts during teardown.
+    members: std.DoublyLinkedList = .{},
     done: bool = false,
 
     fn completionKey(self: *const GroupState) usize {
         return futex_module.waitKey(.group, self.id);
     }
 
-    fn addTask(self: *GroupState) void {
-        self.pending += 1;
+    fn addTask(self: *GroupState, closure: *GroupClosure) void {
+        self.members.append(&closure.member);
         self.done = false;
     }
 
-    fn completeTask(self: *GroupState) void {
-        std.debug.assert(self.pending > 0);
-        self.pending -= 1;
-        if (self.pending != 0) return;
+    fn completeTask(self: *GroupState, closure: *GroupClosure) void {
+        self.members.remove(&closure.member);
+        if (self.members.first != null) return;
         self.done = true;
         if (self.backend.task_runtime) |runtime| {
             _ = runtime.wake(self.completionKey(), std.math.maxInt(usize));
@@ -3341,6 +3342,7 @@ const GroupClosure = struct {
     owner: ResourceOwner,
     backend: *Backend,
     state: ?*GroupState,
+    member: std.DoublyLinkedList.Node = .{},
     task_id: u64 = std.math.maxInt(u64),
     /// The simulated program whose task started this one, which it
     /// belongs to as a thread belongs to its process.
@@ -3375,6 +3377,12 @@ const GroupClosure = struct {
         return closure;
     }
 
+    fn fromMember(node: *std.DoublyLinkedList.Node) *GroupClosure {
+        // On 32-bit targets a list node may have weaker alignment than
+        // its enclosing closure. Every member is embedded in a closure.
+        return @alignCast(@fieldParentPtr("member", node));
+    }
+
     fn destroy(self: *GroupClosure, allocator: std.mem.Allocator) void {
         self.context.destroy(allocator);
         allocator.destroy(self);
@@ -3383,13 +3391,13 @@ const GroupClosure = struct {
     fn cancelForKill(self: *GroupClosure) void {
         const state = self.state orelse return;
         self.state = null;
-        state.completeTask();
+        state.completeTask(self);
     }
 
     fn run(raw: *anyopaque) void {
         const closure: *GroupClosure = @ptrCast(@alignCast(raw));
         closure.start(closure.context.bytes.ptr);
-        if (closure.state) |state| state.completeTask();
+        if (closure.state) |state| state.completeTask(closure);
         closure.state = null;
         if (closure.joining_program) {
             const runtime = closure.backend.task_runtime.?;
@@ -3581,16 +3589,11 @@ fn releaseGroupState(state: *GroupState) void {
 /// the public group token during backend teardown, so sever their pointers
 /// before releasing the shared state.
 fn abandonGroupState(state: *GroupState) void {
-    const backend = state.backend;
-    for (backend.resources.group_closures.items) |closure| {
-        if (closure.state == state) closure.state = null;
+    while (state.members.popFirst()) |node| {
+        const closure = GroupClosure.fromMember(node);
+        closure.state = null;
     }
     releaseGroupState(state);
-}
-
-fn rollbackGroupSpawn(acquired: AcquiredGroupState) void {
-    acquired.state.completeTask();
-    if (acquired.created) releaseGroupState(acquired.state);
 }
 
 fn spawnGroupTask(
@@ -3603,8 +3606,7 @@ fn spawnGroupTask(
     if (!backend.processIsAlive() or child_ops.callerExiting(backend)) return error.ConcurrencyUnavailable;
     const runtime = backend.task_runtime orelse return error.ConcurrencyUnavailable;
     const acquired = acquireGroupState(backend, group) catch return error.ConcurrencyUnavailable;
-    acquired.state.addTask();
-    errdefer rollbackGroupSpawn(acquired);
+    errdefer if (acquired.created) releaseGroupState(acquired.state);
 
     const closure = GroupClosure.create(
         backend,
@@ -3622,6 +3624,7 @@ fn spawnGroupTask(
     closure.program = backend.callerPid();
     closure.task_id = try runtime.spawn(GroupClosure.run, closure);
     closure.owner.task = closure.task_id;
+    acquired.state.addTask(closure);
 }
 
 fn simGroupAsync(
@@ -3720,16 +3723,11 @@ fn simGroupCancel(userdata: ?*anyopaque, group: *Io.Group, token: *anyopaque) vo
 fn requestGroupCancel(backend: *Backend, state: *GroupState) void {
     const runtime = backend.task_runtime orelse return;
 
-    var member_ids: std.ArrayList(u64) = .empty;
-    defer member_ids.deinit(backend.allocator);
-    for (backend.resources.group_closures.items) |closure| {
-        if (closure.state == state) {
-            member_ids.append(backend.allocator, closure.task_id) catch
-                @panic("failed to collect group members for cancellation");
-        }
+    var cursor = state.members.first;
+    while (cursor) |node| : (cursor = node.next) {
+        const closure = GroupClosure.fromMember(node);
+        runtime.requestCancel(closure.task_id);
     }
-    std.mem.sort(u64, member_ids.items, {}, std.sort.asc(u64));
-    for (member_ids.items) |task_id| runtime.requestCancel(task_id);
 }
 
 fn simConcurrent(

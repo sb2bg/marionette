@@ -20,7 +20,9 @@
   distinct PIDs. Signal cleanup and a later deferred close preserve other
   holders' descriptors. Process reap waits for cooperative helper cleanup.
   Connections awaiting accept survive the connecting child's exit. A socket
-  passed as file stdio supports streaming I/O.
+  passed as file stdio supports streaming I/O. Group cancellation no longer
+  allocates a list of members. A failed cancellation or kill trace is
+  reported without interrupting resource cleanup.
 - **Clock and campaign boundaries.** Changes to drift preserve fractional
   time. A clock fault that fails to record leaves the reading unchanged.
   The coverage summary counts clock changes and nonzero timer delay draws.

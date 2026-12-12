@@ -169,3 +169,29 @@ test "a header-only write to a child pipe needs no data vector" {
     const result = try io.operate(.{ .file_write_streaming = .{ .file = child.stdin.?, .header = "abc", .data = &.{} } });
     try t.expectEqual(@as(usize, 3), try result.file_write_streaming);
 }
+
+test "a failed cancellation trace cannot prevent child termination or lose the parent handle" {
+    var w = try mar.World.init(t.allocator, .{ .seed = 0 });
+    defer w.deinit();
+    const sim = try w.simulate(.{});
+    sim.installPrograms(&.{.{ .name = "holder", .main = holder }});
+    const io = sim.env.io();
+    const file = try cwd.createFile(io, "x", .{});
+    defer file.close(io);
+    var child = try std.process.spawn(io, .{ .argv = &.{"holder"}, .inherit_files = &.{file} });
+    try io.sleep(.fromMilliseconds(1), .awake);
+    {
+        const length = w.trace_log.items.len;
+        try w.trace_log.appendNTimes(w.allocator, 0, w.trace_log.capacity - length);
+        defer w.trace_log.shrinkRetainingCapacity(length);
+        var failing = t.FailingAllocator.init(t.allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
+        w.allocator = failing.allocator();
+        defer w.allocator = t.allocator;
+        try sim.signal(0, .{ .process = child.id.? }, .kill);
+        try t.expectEqual(error.OutOfMemory, w.recordingFailure().?);
+    }
+    try t.expectEqual(null, sim.control.tasks.failure());
+    try t.expect((try child.wait(io)) == .signal);
+    try t.expect(w.now() < std.time.ns_per_s);
+    try file.writeStreamingAll(io, "parent");
+}
