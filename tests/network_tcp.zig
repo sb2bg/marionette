@@ -834,3 +834,23 @@ test "tcp_v1 close: all untimed batches wake with closed read and write results"
         try std.testing.expectEqual(closed_at, world.now());
     }
 }
+
+test "tcp_v1: repeated output can exceed usize while the send buffer accepts a prefix" {
+    var world = try newWorld(93);
+    defer world.deinit();
+    var pair = try Pair.init(&world, .{ .nodes = 2, .tcp = .{ .mss = 5, .send_buffer_bytes = 5, .receive_buffer_bytes = 5 } });
+    defer pair.listener.deinit(pair.server_io);
+    defer pair.server.close(pair.server_io);
+    defer pair.client.close(pair.client_io);
+    const result = try pair.client_io.operate(.{ .net_write = .{
+        .socket_handle = pair.client.socket.handle,
+        .header = "a",
+        .data = &.{ "b", "cd" },
+        .splat = std.math.maxInt(usize),
+    } });
+    try std.testing.expectEqual(@as(usize, 5), try result.net_write);
+    try pair.sim.control.runFor(5 * ms);
+    var bytes: [5]u8 = undefined;
+    try std.testing.expectEqual(bytes.len, try read(pair.server_io, pair.server, &bytes));
+    try std.testing.expectEqualStrings("abcdc", &bytes);
+}

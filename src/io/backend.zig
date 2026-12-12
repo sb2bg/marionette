@@ -7,6 +7,7 @@
 //! process, and concurrency operations fail closed.
 
 const std = @import("std");
+const writev = @import("writev.zig");
 const clocks_module = @import("../clocks.zig");
 
 const disk_module = @import("../disk/root.zig");
@@ -3938,7 +3939,7 @@ fn streamReadReady(backend: *Backend, handle: SocketHandle) bool {
 
 fn streamWriteReady(backend: *Backend, handle: SocketHandle, write: anytype) bool {
     const connection = backend.connection(handle) orelse return true;
-    if (net_ops.writevPayloadLen(write.header, write.data, write.splat) == 0) return true;
+    if (writev.length(write.header, write.data, write.splat) == 0) return true;
     if (connection.unix) return net_ops.unixWriteReady(backend, connection);
     if (connection.closed or connection.tcp == null) return true;
     const engine = backend.tcpEngine() orelse return true;
@@ -3956,7 +3957,7 @@ fn simOperationReady(backend: *Backend, operation: Io.Operation) bool {
         else
             streamReadReady(backend, @intCast(read.file.handle)),
         .file_write_streaming => |write| if (backend.pipeEnd(write.file.handle)) |end|
-            pipe_module.writeReady(end)
+            writev.length(write.header, write.data, write.splat) == 0 or pipe_module.writeReady(end)
         else
             streamWriteReady(backend, @intCast(write.file.handle), write),
         else => true,

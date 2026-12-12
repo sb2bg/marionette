@@ -6,6 +6,7 @@
 //! with `BrokenPipe` once the read end closes.
 
 const std = @import("std");
+const writev = @import("writev.zig");
 const Io = std.Io;
 
 const futex_module = @import("futex.zig");
@@ -215,11 +216,7 @@ pub fn Ops(comptime Backend: type) type {
             data: []const []const u8,
             splat: usize,
         ) (Io.Operation.FileWriteStreaming.Error || Io.Cancelable)!usize {
-            const total = header.len + total: {
-                var sum: usize = 0;
-                for (data[0 .. data.len - 1]) |bytes| sum += bytes.len;
-                break :total sum + data[data.len - 1].len * splat;
-            };
+            const total = writev.length(header, data, splat);
             while (true) {
                 const end = backend.pipeEnd(handle) orelse return error.NotOpenForWriting;
                 if (end.closed or end.side != .write) return error.NotOpenForWriting;
@@ -227,7 +224,7 @@ pub fn Ops(comptime Backend: type) type {
                 switch (pipe.sink) {
                     .discard => return total,
                     .inherited => {
-                        appendAll(&backend.inherited_output, backend.allocator, header, data, splat, total) catch
+                        writev.appendPrefix(&backend.inherited_output, backend.allocator, header, data, splat, total) catch
                             return error.SystemResources;
                         return total;
                     },
@@ -238,7 +235,7 @@ pub fn Ops(comptime Backend: type) type {
                 const space = capacity - pipe.buffer.items.len;
                 if (space > 0) {
                     const size = @min(space, total);
-                    appendAll(&pipe.buffer, backend.allocator, header, data, splat, size) catch
+                    writev.appendPrefix(&pipe.buffer, backend.allocator, header, data, splat, size) catch
                         return error.SystemResources;
                     wakeSide(backend, pipe, .read);
                     return size;
@@ -246,31 +243,6 @@ pub fn Ops(comptime Backend: type) type {
                 if (backend.futex_wait_set == null) return error.WouldBlock;
                 try park(backend, handle, end);
             }
-        }
-
-        /// Appends the first `limit` bytes of `header`, `data` and the splatted
-        /// last slice of `data`.
-        fn appendAll(
-            list: *std.ArrayList(u8),
-            allocator: std.mem.Allocator,
-            header: []const u8,
-            data: []const []const u8,
-            splat: usize,
-            limit: usize,
-        ) std.mem.Allocator.Error!void {
-            try list.ensureUnusedCapacity(allocator, limit);
-            var left = limit;
-            const append = struct {
-                fn append(out: *std.ArrayList(u8), bytes: []const u8, remaining: *usize) void {
-                    const size = @min(bytes.len, remaining.*);
-                    out.appendSliceAssumeCapacity(bytes[0..size]);
-                    remaining.* -= size;
-                }
-            }.append;
-            append(list, header, &left);
-            for (data[0 .. data.len - 1]) |bytes| append(list, bytes, &left);
-            var repeat: usize = 0;
-            while (repeat < splat and left > 0) : (repeat += 1) append(list, data[data.len - 1], &left);
         }
     };
 }

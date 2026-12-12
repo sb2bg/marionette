@@ -13,7 +13,9 @@
   cannot recover a lost message. TCP closes with unread data reset the peer
   even after a send shutdown. Unix batch writes report empty writes and
   unsupported control data immediately, including on a full buffer. Strict
-  mode records unsupported socket operations.
+  mode records unsupported socket operations. Pipes accept header-only
+  writes and complete empty batch writes even when full. Repeated data
+  larger than the address space can still supply a bounded write prefix.
 - **Process lifetime.** Concurrent spawns with a working directory receive
   distinct PIDs. Signal cleanup and a later deferred close preserve other
   holders' descriptors. Process reap waits for cooperative helper cleanup.

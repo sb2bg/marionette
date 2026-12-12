@@ -15,6 +15,7 @@
 //! event is ever due at the current time once control leaves the engine.
 
 const std = @import("std");
+const writev = @import("../io/writev.zig");
 
 const clock_module = @import("../clock.zig");
 const faults_module = @import("faults.zig");
@@ -846,36 +847,15 @@ pub const Engine = struct {
         }
         if (conn.fin_queued) return .not_connected;
 
-        var total_len: usize = header.len;
-        if (data.len > 0) {
-            for (data[0 .. data.len - 1]) |bytes| total_len += bytes.len;
-            total_len += data[data.len - 1].len * splat;
-        }
+        const total_len = writev.length(header, data, splat);
         if (total_len == 0) return .{ .accepted = 0 };
         const space = conn.send_capacity -| conn.send_buf.items.len;
         if (space == 0) return .would_block;
 
-        var remaining = @min(space, total_len);
-        const accepted = remaining;
-        try conn.send_buf.ensureUnusedCapacity(self.allocator, remaining);
-        remaining -= appendLimited(&conn.send_buf, header, remaining);
-        if (data.len > 0) {
-            for (data[0 .. data.len - 1]) |bytes| remaining -= appendLimited(&conn.send_buf, bytes, remaining);
-            const pattern = data[data.len - 1];
-            var copies: usize = 0;
-            while (copies < splat and remaining > 0) : (copies += 1) {
-                remaining -= appendLimited(&conn.send_buf, pattern, remaining);
-            }
-        }
-        std.debug.assert(remaining == 0);
+        const accepted = @min(space, total_len);
+        try writev.appendPrefix(&conn.send_buf, self.allocator, header, data, splat, accepted);
         self.output(conn);
         return .{ .accepted = accepted };
-    }
-
-    fn appendLimited(list: *std.ArrayList(u8), bytes: []const u8, limit: usize) usize {
-        const count = @min(bytes.len, limit);
-        list.appendSliceAssumeCapacity(bytes[0..count]);
-        return count;
     }
 
     pub const ShutdownHow = enum { recv, send, both };

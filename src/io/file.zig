@@ -860,7 +860,9 @@ pub fn Ops(comptime Backend: type) type {
             try writePart(backend, meta, path, header, offset, total);
             if (data.len == 0) return;
             for (data[0 .. data.len - 1]) |bytes| try writePart(backend, meta, path, bytes, offset + total.*, total);
-            for (0..splat) |_| try writePart(backend, meta, path, data[data.len - 1], offset + total.*, total);
+            const pattern = data[data.len - 1];
+            if (pattern.len == 0) return;
+            for (0..splat) |_| try writePart(backend, meta, path, pattern, offset + total.*, total);
         }
 
         pub fn simFileReadStreaming(

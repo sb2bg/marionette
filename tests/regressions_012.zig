@@ -13,6 +13,7 @@ const Case = struct {
 };
 const H = mar.Harness(.{ .init = Case.init, .scenario = Case.scenario });
 const identity = mar.ReplayIdentity{ .build = "probe", .sut = "probe" };
+
 test "08 changing caller clock settings cannot change saved report" {
     const Host = std.meta.Elem(@TypeOf((mar.ClockOptions{}).hosts));
     var clocks = [_]Host{.{ .offset_ns = 33 }};
@@ -85,6 +86,7 @@ const Wake = struct {
         f.await(io);
     }
 };
+
 test "18 divergent scheduler wake returns a replay diagnostic" {
     const A = mar.Harness(.{ .init = Wake.init, .scenario = Wake.scenario });
     var r = try A.run(t.allocator, .{});
@@ -144,6 +146,7 @@ const Ancillary = struct {
         _ = (try io.operate(.{ .net_write = .{ .socket_handle = client.socket.handle, .control = "control", .data = &.{"x"} } })).net_write catch {};
     }
 };
+
 test "15 strict mode catches an unsupported ancillary write" {
     const A = mar.Harness(.{ .init = Ancillary.init, .scenario = Ancillary.scenario });
     var r = try A.run(t.allocator, .{ .simulate = .{ .strict_capabilities = true } });
@@ -466,4 +469,40 @@ test "overlapping endpoint holds preserve per-path FIFO and release at actual he
     try sim.control.runFor(15);
     for ([_]u8{ 3, 1, 2, 4 }) |expected| try t.expectEqual(expected, (try c.poll()).?.message);
     try t.expect((try c.poll()) == null);
+}
+
+test "bounded Unix file and socket writes accept only a prefix of a large repeated payload" {
+    var w = try mar.World.init(t.allocator, .{ .seed = 0 });
+    defer w.deinit();
+    const sim = try w.simulate(.{ .unix_stream_buffer_bytes = 5 });
+    const io = sim.env.io();
+    const addr = try Io.net.UnixAddress.init("s");
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    const client = try addr.connect(io);
+    defer client.close(io);
+    const accepted = try listener.accept(io);
+    defer accepted.close(io);
+    const file: Io.File = .{ .handle = client.socket.handle, .flags = .{ .nonblocking = false } };
+    const input: Io.File = .{ .handle = accepted.socket.handle, .flags = .{ .nonblocking = false } };
+    const write: Io.Operation = .{ .file_write_streaming = .{
+        .file = file,
+        .header = "a",
+        .data = &.{ "b", "cd" },
+        .splat = std.math.maxInt(usize),
+    } };
+    var storage: [1]Io.Operation.Storage = undefined;
+    var batch = Io.Batch.init(&storage);
+    defer batch.cancel(io);
+    const poll: Io.Timeout = .{ .duration = .{ .raw = .zero, .clock = .awake } };
+    _ = batch.add(write);
+    try batch.awaitConcurrent(io, poll);
+    try t.expectEqual(@as(usize, 5), try batch.next().?.result.file_write_streaming);
+    _ = batch.add(write);
+    try t.expectError(error.Timeout, batch.awaitConcurrent(io, poll));
+    var bytes: [5]u8 = undefined;
+    try t.expectEqual(bytes.len, try input.readStreaming(io, &.{&bytes}));
+    try t.expectEqualStrings("abcdc", &bytes);
+    try batch.awaitConcurrent(io, poll);
+    try t.expectEqual(@as(usize, 5), try batch.next().?.result.file_write_streaming);
 }

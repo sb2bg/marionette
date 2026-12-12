@@ -4,6 +4,7 @@
 //! streams are always in-memory pipes within one host.
 
 const std = @import("std");
+const writev = @import("writev.zig");
 const clocks_module = @import("../clocks.zig");
 
 const file_module = @import("file.zig");
@@ -37,65 +38,6 @@ pub fn Ops(comptime Backend: type) type {
                 .real, .awake, .boot => true,
                 .cpu_process, .cpu_thread => false,
             };
-        }
-
-        /// Bytes in a writev-style payload: the header, each data slice, and
-        /// `splat` repetitions of the final slice.
-        pub fn writevPayloadLen(header: []const u8, data: []const []const u8, splat: usize) usize {
-            var total = header.len;
-            if (data.len > 0) {
-                for (data[0 .. data.len - 1]) |bytes| total += bytes.len;
-                total += data[data.len - 1].len * splat;
-            }
-            return total;
-        }
-
-        /// Append the first `limit` bytes of a writev-style payload to `list`.
-        fn appendWritevPrefix(
-            backend: *Backend,
-            list: *std.ArrayList(u8),
-            header: []const u8,
-            data: []const []const u8,
-            splat: usize,
-            limit: usize,
-        ) error{SystemResources}!void {
-            list.ensureUnusedCapacity(backend.allocator, limit) catch return error.SystemResources;
-            var left = limit;
-            const take = struct {
-                fn take(out: *std.ArrayList(u8), bytes: []const u8, remaining: *usize) void {
-                    const size = @min(bytes.len, remaining.*);
-                    out.appendSliceAssumeCapacity(bytes[0..size]);
-                    remaining.* -= size;
-                }
-            }.take;
-            take(list, header, &left);
-            if (data.len > 0) {
-                for (data[0 .. data.len - 1]) |bytes| take(list, bytes, &left);
-                var repeat: usize = 0;
-                while (repeat < splat and left > 0) : (repeat += 1) take(list, data[data.len - 1], &left);
-            }
-        }
-
-        /// Append a writev-style payload to `list`: the header, then each data
-        /// slice, then `splat` repetitions of the final slice. Mirrors std.Io's
-        /// scatter/splat write encoding.
-        fn appendWritevPayload(
-            backend: *Backend,
-            list: *std.ArrayList(u8),
-            header: []const u8,
-            data: []const []const u8,
-            splat: usize,
-        ) error{SystemResources}!void {
-            list.appendSlice(backend.allocator, header) catch return error.SystemResources;
-            if (data.len > 0) {
-                for (data[0 .. data.len - 1]) |bytes| {
-                    list.appendSlice(backend.allocator, bytes) catch return error.SystemResources;
-                }
-                const pattern = data[data.len - 1];
-                for (0..splat) |_| {
-                    list.appendSlice(backend.allocator, pattern) catch return error.SystemResources;
-                }
-            }
         }
 
         pub fn simNetListenIp(
@@ -484,12 +426,10 @@ pub fn Ops(comptime Backend: type) type {
             const peer = peer_ref.backend.connection(peer_ref.handle) orelse return error.ConnectionResetByPeer;
             if (peer.closed) return error.ConnectionResetByPeer;
 
-            const start_len = peer.inbox.items.len;
-            errdefer peer.inbox.shrinkRetainingCapacity(start_len);
-
-            try appendWritevPayload(peer_ref.backend, &peer.inbox, header, data, splat);
+            const total = writev.length(header, data, splat);
+            writev.appendPrefix(&peer.inbox, peer_ref.backend.allocator, header, data, splat, total) catch return error.SystemResources;
             peer_ref.backend.wakeConnection(peer_ref.handle, 1);
-            return peer.inbox.items.len - start_len;
+            return total;
         }
 
         /// Whether a Unix write on `connection` completes without waiting:
@@ -514,7 +454,7 @@ pub fn Ops(comptime Backend: type) type {
             data: []const []const u8,
             splat: usize,
         ) Io.net.Stream.Writer.Error!usize {
-            const total = writevPayloadLen(header, data, splat);
+            const total = writev.length(header, data, splat);
             while (true) {
                 const connection = backend.connection(dest) orelse return error.SocketUnconnected;
                 if (connection.closed) {
@@ -529,7 +469,7 @@ pub fn Ops(comptime Backend: type) type {
                 const space = backend.world.unix_stream_buffer_bytes -| peer.inbox.items.len;
                 if (space > 0) {
                     const size = @min(space, total);
-                    try appendWritevPrefix(peer_ref.backend, &peer.inbox, header, data, splat, size);
+                    writev.appendPrefix(&peer.inbox, peer_ref.backend.allocator, header, data, splat, size) catch return error.SystemResources;
                     // The peer's own writers share its wait key; wake all.
                     peer_ref.backend.wakeConnection(peer_ref.handle, std.math.maxInt(usize));
                     peer_ref.backend.wakeBatchWaiters(@intCast(peer_ref.handle));
