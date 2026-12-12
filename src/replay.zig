@@ -55,6 +55,7 @@ pub const Capsule = struct {
         identity: Identity,
     ) ![]u8 {
         if (identity.build.len == 0 or identity.sut.len == 0) return error.InvalidReplayIdentity;
+        if (identity.disk_version != disk.disk_semantic_version) return error.IncompatibleDiskModel;
         const run_options, const simulate, const wire: codec.Wire = switch (report.*) {
             .passed => |value| .{ value.options, value.simulate_options, .{
                 .trace = value.trace,
@@ -130,7 +131,8 @@ pub const Capsule = struct {
     /// under different storage semantics and must replay on its pinned build.
     pub fn validateIdentity(self: *const Capsule, identity: Identity) !void {
         const recorded: Identity = std.mem.zeroInit(Identity, self.parsed.value.identity);
-        if (recorded.disk_version != identity.disk_version) return error.IncompatibleDiskModel;
+        if (recorded.disk_version != disk.disk_semantic_version or recorded.disk_version != identity.disk_version)
+            return error.IncompatibleDiskModel;
         if (!recorded.compatible(identity)) return error.IncompatibleReplay;
     }
 

@@ -27,7 +27,7 @@ test "replay capsule: owned byte decisions survive JSON roundtrip and execute ag
         var report = try mar.runSimCase(.{
             .allocator = std.testing.allocator,
             .seed = 1234,
-            .simulate = mar.World.SimulateOptions{ .disk = .{ .sector_size = 16 } },
+            .simulate = mar.World.SimulateOptions{ .disk = .{ .sector_size = 16 }, .clocks = .{ .hosts = &.{.{ .offset_ns = 33 }} } },
             .init = App.init,
             .scenario = scenario,
             .seed_schedule = &.{.{ .at = .{ .sim_time_ns = 0, .microstep = 1 }, .seed = @as(u64, 99) }},
@@ -45,11 +45,18 @@ test "replay capsule: owned byte decisions survive JSON roundtrip and execute ag
         const bytes = try mar.ReplayCapsule.encode(std.testing.allocator, &report, identity);
         defer std.testing.allocator.free(bytes);
         report.deinit();
-        var capsule = try mar.ReplayCapsule.decode(std.testing.allocator, bytes);
-        defer capsule.deinit();
-        try std.testing.expectEqual(@as(u64, 16), capsule.simulateOptions().disk.sector_size);
-        var replay = try mar.replaySimCase(.{ .allocator = std.testing.allocator, .init = App.init, .scenario = scenario }, &capsule, identity);
+        var replay = result: {
+            var capsule = try mar.ReplayCapsule.decode(std.testing.allocator, bytes);
+            defer capsule.deinit();
+            try std.testing.expectEqual(@as(u64, 16), capsule.simulateOptions().disk.sector_size);
+            break :result try mar.replaySimCase(.{ .allocator = std.testing.allocator, .init = App.init, .scenario = scenario }, &capsule, identity);
+        };
         defer replay.deinit();
+        // Clock slices and other options must outlive the parsed capsule
+        // on both the passing and failing paths.
+        const reencoded = try mar.ReplayCapsule.encode(std.testing.allocator, &replay, identity);
+        defer std.testing.allocator.free(reencoded);
+        try std.testing.expectEqualStrings(bytes, reencoded);
         if (scenario == App.scenario) {
             try std.testing.expect(replay == .passed);
             try mar.expectTraceContains(replay.passed.trace, "key=count value=uint:7");
@@ -378,15 +385,39 @@ test "replay capsule: earlier disk model revisions are rejected" {
     var report = try mar.runSimCase(.{ .allocator = std.testing.allocator, .simulate = mar.World.SimulateOptions{}, .init = App.init, .scenario = App.scenario });
     defer report.deinit();
     const config = .{ .allocator = std.testing.allocator, .init = App.init, .scenario = App.scenario };
-    inline for (.{ 1, 2, 3, 4, 5, 6 }) |revision| {
-        const previous: mar.ReplayIdentity = .{ .build = "build", .sut = "sut", .disk_version = revision };
-        const bytes = try mar.ReplayCapsule.encode(std.testing.allocator, &report, previous);
+    const current: mar.ReplayIdentity = .{ .build = "build", .sut = "sut" };
+    const original = try mar.ReplayCapsule.encode(std.testing.allocator, &report, current);
+    defer std.testing.allocator.free(original);
+    const field = "\"disk_version\":";
+    inline for (1..mar.disk_semantic_version) |revision| {
+        var previous = current;
+        previous.disk_version = revision;
+        try std.testing.expectError(error.IncompatibleDiskModel, mar.ReplayCapsule.encode(std.testing.allocator, &report, previous));
+        const bytes = try std.mem.replaceOwned(u8, std.testing.allocator, original, field ++ std.fmt.comptimePrint("{}", .{mar.disk_semantic_version}), field ++ std.fmt.comptimePrint("{}", .{revision}));
         defer std.testing.allocator.free(bytes);
         var capsule = try mar.ReplayCapsule.decode(std.testing.allocator, bytes);
         defer capsule.deinit();
-        var current = previous;
-        current.disk_version = mar.disk_semantic_version;
+        // Two equal old labels cannot qualify the actual running simulator.
+        try std.testing.expectError(error.IncompatibleDiskModel, mar.replaySimCase(config, &capsule, previous));
+        try std.testing.expectError(error.IncompatibleDiskModel, mar.reduceCapsule(config, &capsule, previous, .{}));
         try std.testing.expectError(error.IncompatibleDiskModel, mar.replaySimCase(config, &capsule, current));
         try std.testing.expectError(error.IncompatibleDiskModel, mar.reduceCapsule(config, &capsule, current, .{}));
+    }
+}
+
+test "replay capsule: missing format, version and provenance never acquire local defaults" {
+    const allocator = std.testing.allocator;
+    var report = try mar.runSimCase(.{ .allocator = allocator, .simulate = mar.World.SimulateOptions{}, .init = App.init, .scenario = App.scenario });
+    defer report.deinit();
+    const bytes = try mar.ReplayCapsule.encode(allocator, &report, identity);
+    defer allocator.free(bytes);
+    for ([_][]const u8{ "format", "version", "zig", "target", "optimize", "disk_version" }) |field| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, bytes, .{});
+        defer parsed.deinit();
+        const object = if (parsed.value.object.contains(field)) &parsed.value else parsed.value.object.getPtr("identity").?;
+        try std.testing.expect(object.object.orderedRemove(field));
+        const incomplete = try std.json.Stringify.valueAlloc(allocator, parsed.value, .{});
+        defer allocator.free(incomplete);
+        try std.testing.expectError(error.MissingField, mar.ReplayCapsule.decode(allocator, incomplete));
     }
 }
