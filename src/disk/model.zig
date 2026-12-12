@@ -29,7 +29,9 @@ pub const disk_semantic_contract: DiskSemanticContract = .portable_v2;
 /// end of file, and directory handles stat the directory they opened.
 /// Revision 6 damages every byte of a corrupt sector and tears torn writes at
 /// a seeded sector boundary.
-pub const disk_semantic_version: u32 = 6;
+/// Revision 7 commits namespace prerequisites with a synced rename and
+/// timestamps files using the storage domain's real clock.
+pub const disk_semantic_version: u32 = 7;
 
 /// Errors shared by every disk implementation and control operation.
 pub const DiskError = error{

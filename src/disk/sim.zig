@@ -1943,10 +1943,9 @@ pub const SimDisk = struct {
                 continue;
             }
 
-            self.markMetadataDurable(pending);
             var removed = self.pending_metadata.orderedRemove(index);
             defer removed.deinit(self.world.allocator);
-            committed += 1;
+            committed += self.commitMetadataRecord(&removed, &index);
             if (removed.kind == .delete_dir) {
                 if (removed.kind.delete_dir) |*directory| {
                     committed += self.commitMetadataUnder(directory.path, removed.op_id);
@@ -1956,6 +1955,37 @@ pub const SimDisk = struct {
             }
         }
         return committed;
+    }
+
+    /// A durable destination depends on the earlier moves that brought this
+    /// identity to its source. Retire those undo records with it, including
+    /// any overwritten target. Leave later operations and file data pending.
+    /// `next` is the slot just vacated by `record` in the ordered log.
+    fn commitMetadataRecord(self: *Self, record: *const PendingMetadata, next: *usize) u64 {
+        self.markMetadataDurable(record);
+        const id = switch (record.kind) {
+            .rename => |move| move.file_id,
+            else => return 1,
+        };
+        const limit = next.*;
+        var i: usize = 0;
+        while (i < next.*) {
+            const earlier = &self.pending_metadata.items[i];
+            const required = switch (earlier.kind) {
+                .create => |created| created == id,
+                .rename => |move| move.file_id == id,
+                else => false,
+            };
+            if (!required) {
+                i += 1;
+                continue;
+            }
+            self.markMetadataDurable(earlier);
+            var removed = self.pending_metadata.orderedRemove(i);
+            removed.deinit(self.world.allocator);
+            next.* -= 1;
+        }
+        return 1 + limit - next.*;
     }
 
     /// A directory is removed only once empty, so making its removal durable
@@ -1973,10 +2003,9 @@ pub const SimDisk = struct {
                 index += 1;
                 continue;
             }
-            self.markMetadataDurable(pending);
             var removed = self.pending_metadata.orderedRemove(index);
+            committed += self.commitMetadataRecord(&removed, &index);
             removed.deinit(self.world.allocator);
-            committed += 1;
         }
         return committed;
     }

@@ -15,7 +15,6 @@ the original regression probes. Several probes exercise the same defect.
 
 | Probes | Reproduction and required invariant | Location |
 | --- | --- | --- |
-| 10, 11 | Recovery rolls back a later synced rename. ENOSPC can hide an accepted prefix and leave the cursor behind. | `disk/sim.zig`, `io/file.zig` |
 | 16, 19, 20, 24 | Close after half-close skips unread reset. Delayed polling changes typed message loss and ordering. | `network/tcp.zig`, `network/sim.zig` |
 
 ## Later Or Scope-Dependent

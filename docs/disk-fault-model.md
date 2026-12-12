@@ -7,7 +7,7 @@ capability underneath that backend.
 
 ## Portable v2
 
-The current contract is `portable_v2`, model revision `6`. Its constants are
+The current contract is `portable_v2`, model revision `7`. Its constants are
 `mar.disk_semantic_contract` and `mar.disk_semantic_version`. Each simulated
 disk records a `disk.model` event containing the contract, version, sector
 size, tear model, reorder model, and lifecycle policy
@@ -189,7 +189,11 @@ File `sync` commits the identity's pending data, whatever name it now has.
 `syncDir` commits creates, deletes, and renames for that logical directory. A
 newly created file becomes durable by syncing the file and then its parent
 directory; an empty one needs only the parent sync. A cross-directory rename
-requires syncing both parents.
+requires syncing both parents. In revision 7 a durable rename also commits
+the earlier namespace changes that brought that identity to its source.
+For example, after `old → d/tmp → d/final`, syncing `d` protects `d/final`
+even if the original source parent has not been synced. Later moves and
+unsynced file contents are independent.
 
 Code that uses `std.Io` syncs a directory the way it would on POSIX: open the
 directory as a file and sync it.
@@ -221,7 +225,8 @@ as on a `noatime` mount. `File.setTimestamps`, `Dir.setTimestamps`, and
 `Disk.setTimes` set either time without making pending writes durable: a set
 time overrides earlier writes, and later writes move the modification time
 again. Timestamps survive a crash, as they do on a real machine, even when the
-data that set them is lost. Times before the Unix epoch return `Unexpected`.
+data that set them is lost. Current times come from the storage domain’s [clock](clocks.md).
+Explicit times before the Unix epoch return `Unexpected`.
 Permissions follow the same rules: `File.setPermissions`,
 `Dir.setFilePermissions`, the `permissions` given when creating a file or
 directory, and `Disk.setMode` set the mode `stat` reports. Modes are recorded,
@@ -232,7 +237,11 @@ data operation, not a series of independently fallible sector writes.
 Extension allocates like a write, so under `capacity_bytes` it fails with
 `NoSpaceLeft`; `File.setLength` reports that as `FileTooBig`. A write that
 starts past end of file zero-fills the gap only after checking room for the
-gap and the payload together, so a write that does not fit changes nothing.
+gap and the payload together, so a gap and payload that cannot fit leave no gap behind.
+An application write can span several disk operations. If a later sector or
+vector runs out of space after earlier bytes were accepted, `std.Io` reports
+that prefix and advances the streaming cursor. A subsequent write with no
+room for progress returns `NoSpaceLeft`.
 
 A directory handle stats the directory it opened. If that directory is
 removed and its path reused, the handle reports `AccessDenied`, as a deleted

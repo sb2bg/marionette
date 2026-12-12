@@ -222,3 +222,96 @@ test "21 rejected clock mutation leaves clock unchanged on trace OOM" {
     try t.expectError(error.OutOfMemory, sim.control.jumpClock(0, 123));
     try t.expectEqual(old, try sim.control.hostClock(0, .real));
 }
+
+test "10 a synced final rename survives older unsynced move" {
+    var w = try mar.World.init(t.allocator, .{ .seed = 0 });
+    defer w.deinit();
+    const sim = try w.simulate(.{ .disk = .{ .sector_size = 4 } });
+    const disk = sim.env.disk;
+    try disk.createDir(.{ .path = "d" });
+    try disk.write(.{ .path = "old", .offset = 0, .bytes = "DATA" });
+    try disk.sync(.{ .path = "old" });
+    try disk.syncDir(.{ .path = "." });
+    try disk.rename(.{ .old_path = "old", .new_path = "d/tmp" });
+    try disk.rename(.{ .old_path = "d/tmp", .new_path = "d/final" });
+    try disk.syncDir(.{ .path = "d" });
+    try sim.control.disk.crashWith(.lost_write);
+    try sim.control.disk.restart();
+    var bytes: [4]u8 = undefined;
+    try disk.read(.{ .path = "d/final", .offset = 0, .buffer = &bytes });
+    try t.expectEqualStrings("DATA", &bytes);
+    try t.expectError(error.FileNotFound, disk.stat(.{ .path = "old" }));
+    try t.expectError(error.FileNotFound, disk.stat(.{ .path = "d/tmp" }));
+}
+
+test "11 short writes report accepted sectors and advance the stream position" {
+    for (0..3) |mode| {
+        var w = try mar.World.init(t.allocator, .{ .seed = 0 });
+        defer w.deinit();
+        const sim = try w.simulate(.{ .disk = .{ .sector_size = 4 } });
+        const io = sim.env.io();
+        try sim.control.disk.setFaults(.{ .capacity_bytes = 4 });
+        const f = try cwd.createFile(io, "x", .{ .read = true });
+        defer f.close(io);
+        const count = switch (mode) {
+            0 => try f.writeStreaming(io, "", &.{"12345"}, 1),
+            1 => try f.writeStreaming(io, "12", &.{ "34", "5" }, 1),
+            else => try f.writeStreaming(io, "123", &.{"4"}, 2),
+        };
+        try t.expectEqual(@as(usize, 4), count);
+        try t.expectError(error.NoSpaceLeft, f.writeStreaming(io, "", &.{"5"}, 1));
+        try sim.control.disk.setFaults(.{});
+        try f.writeStreamingAll(io, "X");
+        var bytes: [5]u8 = undefined;
+        try t.expectEqual(bytes.len, try f.readPositionalAll(io, &bytes, 0));
+        try t.expectEqualStrings("1234X", &bytes);
+    }
+}
+
+test "durable rename protects its prerequisites but leaves later moves and bytes pending" {
+    var w = try mar.World.init(t.allocator, .{ .seed = 17 });
+    defer w.deinit();
+    const sim = try w.simulate(.{ .disk = .{ .sector_size = 4 } });
+    const disk = sim.env.disk;
+    try disk.createDir(.{ .path = "d" });
+    try disk.createDir(.{ .path = "e" });
+    try disk.write(.{ .path = "old", .offset = 0, .bytes = "DATA" });
+    try disk.write(.{ .path = "d/tmp", .offset = 0, .bytes = "DEAD" });
+    try disk.sync(.{ .path = "old" });
+    try disk.sync(.{ .path = "d/tmp" });
+    try disk.syncDir(.{ .path = "." });
+    try disk.syncDir(.{ .path = "d" });
+    try disk.rename(.{ .old_path = "old", .new_path = "d/tmp" });
+    try disk.write(.{ .path = "d/tmp", .offset = 0, .bytes = "LATE" });
+    try disk.rename(.{ .old_path = "d/tmp", .new_path = "e/final" });
+    try disk.syncDir(.{ .path = "e" });
+    try disk.syncDir(.{ .path = "d" });
+    try disk.rename(.{ .old_path = "e/final", .new_path = "e/pending" });
+    try sim.control.disk.crashWith(.lost_write);
+    try sim.control.disk.restart();
+    var bytes: [4]u8 = undefined;
+    try disk.read(.{ .path = "e/final", .offset = 0, .buffer = &bytes });
+    try t.expectEqualStrings("DATA", &bytes);
+    inline for (.{ "old", "d/tmp", "e/pending" }) |missing|
+        try t.expectError(error.FileNotFound, disk.stat(.{ .path = missing }));
+}
+
+test "control: synced final rename survives when both moves were fully synced" {
+    var w = try mar.World.init(t.allocator, .{ .seed = 0 });
+    defer w.deinit();
+    const sim = try w.simulate(.{ .disk = .{ .sector_size = 4 } });
+    const disk = sim.env.disk;
+    try disk.createDir(.{ .path = "d" });
+    try disk.write(.{ .path = "old", .offset = 0, .bytes = "DATA" });
+    try disk.sync(.{ .path = "old" });
+    try disk.syncDir(.{ .path = "." });
+    try disk.rename(.{ .old_path = "old", .new_path = "d/tmp" });
+    try disk.rename(.{ .old_path = "d/tmp", .new_path = "d/final" });
+    try disk.syncDir(.{ .path = "d" });
+    try disk.syncDir(.{ .path = "." });
+    try sim.control.disk.crashWith(.lost_write);
+    try sim.control.disk.restart();
+    var recovered: [4]u8 = undefined;
+    try disk.read(.{ .path = "d/final", .offset = 0, .buffer = &recovered });
+    try t.expectEqualStrings("DATA", &recovered);
+}

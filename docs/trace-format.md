@@ -180,7 +180,7 @@ Rules:
   runner's teardown of managed processes after the scenario). Fault coverage
   does not count `disk_crash` or `run_end`.
 - Simulated disks begin with
-  `disk.model contract=portable_v2 version=6 sector_size=<u64> torn_write=sector_prefix reorder=crash_global_reverse lifecycle=identity_pending`.
+  `disk.model contract=portable_v2 version=7 sector_size=<u64> torn_write=sector_prefix reorder=crash_global_reverse lifecycle=identity_pending`.
   A disk crash publishes all fault choices, per-metadata then per-data
   classifications (`disk.crash_metadata`, then `disk.crash_write` and
   `disk.crash_set_length`), its summary, and process-kill records

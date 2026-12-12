@@ -1,10 +1,11 @@
 # 0.12.0 compatibility evidence
 
 The scenarios in `tests/compatibility_072.zig` use trace format version 5,
-disk model revision 6, and network model version 6. Version 6 bounds
-Unix-domain stream buffers. Neither scenario opens a Unix socket, so the only
-change from `../0.11.0` is the network options' `model_version`, which the
-test restores before comparing the result byte-for-byte.
+disk revision 7 and network version 6. The revision protects synced rename
+chains and corrects timestamp and streaming-write behavior. Neither scenario
+exercises a changed outcome. The compatibility test restores only the disk
+and network version fields and disk model trace header before comparing
+against `../0.11.0` byte-for-byte.
 
 Identity fields hold synthetic labels, so these are wire-format fixtures, not
 executable cross-build replay capsules. Do not regenerate them to make a

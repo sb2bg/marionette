@@ -2,6 +2,13 @@
 
 ## v0.12.0 - Unreleased
 
+- **Disk model revision 7.** Syncing a rename preserves the earlier moves
+  needed for that destination to survive a crash. Writes spanning sectors
+  or buffers report an accepted prefix if a later part runs out of space,
+  so retries advance the shared cursor. Automatic and `.now` file timestamps
+  follow the storage domain's real clock. Revision 6 capsules require their
+  pinned build.
+
 - **Breaking: bounded Unix-domain stream buffers, network model version 6.**
   Each direction of a Unix stream holds
   `SimulateOptions.unix_stream_buffer_bytes` (default 212992, Linux's socket

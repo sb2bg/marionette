@@ -352,11 +352,17 @@ test "0.11 compatibility: fixtures change only the disk revision and the removed
     }
 }
 
-test "0.12 compatibility: fixtures change only the network model version" {
+test "0.12 compatibility: fixtures change only the disk and network model versions" {
     inline for (.{ "process", "reduced" }) |name| {
         inline for (.{ "-trace.txt", "-replay.json", "-manifest.json" }) |suffix| {
             const previous = @embedFile("fixtures/0.11.0/" ++ name ++ suffix);
-            const current = @embedFile("fixtures/0.12.0/" ++ name ++ suffix);
+            const latest = @embedFile("fixtures/0.12.0/" ++ name ++ suffix);
+            const trace = try std.mem.replaceOwned(u8, std.testing.allocator, latest, "contract=portable_v2 version=7", "contract=portable_v2 version=6");
+            defer std.testing.allocator.free(trace);
+            const disk = try std.mem.replaceOwned(u8, std.testing.allocator, trace, "\"disk_version\":7", "\"disk_version\":6");
+            defer std.testing.allocator.free(disk);
+            const current = try std.mem.replaceOwned(u8, std.testing.allocator, disk, "\"disk_version\": 7", "\"disk_version\": 6");
+            defer std.testing.allocator.free(current);
             const compact = try std.mem.replaceOwned(u8, std.testing.allocator, current, "\"model_version\":6}", "\"model_version\":5}");
             defer std.testing.allocator.free(compact);
             const pretty = try std.mem.replaceOwned(u8, std.testing.allocator, compact, "\"model_version\": 6\n", "\"model_version\": 5\n");

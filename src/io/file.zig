@@ -836,21 +836,31 @@ pub fn Ops(comptime Backend: type) type {
             };
             defer backend.unlockFileWriter(lease.path);
             if (meta.deleted) return error.NotOpenForWriting;
-            var cursor = offset;
             var total: usize = 0;
-
-            writePart(backend, meta, lease.path, header, &cursor, &total) catch |err| return backend.faultEffect("write", err, errors.mapDiskWriteError(err));
-            if (data.len > 0) {
-                for (data[0 .. data.len - 1]) |bytes| {
-                    writePart(backend, meta, lease.path, bytes, &cursor, &total) catch |err| return backend.faultEffect("write", err, errors.mapDiskWriteError(err));
+            writeParts(backend, meta, lease.path, offset, header, data, splat, &total) catch |err| {
+                // A later sector or vector can fail after a prefix became
+                // visible. Report those bytes so streaming retries advance.
+                if (total == 0) return backend.faultEffect("write", err, errors.mapDiskWriteError(err));
+                switch (err) {
+                    error.Canceled => backend.io().recancel(),
+                    error.NoSpaceLeft, error.WriteError, error.ReadError, error.InvalidRange => {},
+                    // Never turn a simulator, recording or crash failure into
+                    // an ordinary short write.
+                    else => return backend.faultEffect("write", err, errors.mapDiskWriteError(err)),
                 }
-                const pattern = data[data.len - 1];
-                for (0..splat) |_| {
-                    writePart(backend, meta, lease.path, pattern, &cursor, &total) catch |err| return backend.faultEffect("write", err, errors.mapDiskWriteError(err));
-                }
+            };
+            if (total != 0) {
+                meta.len = @max(meta.len, offset + total);
+                meta.mtime = backend.nowTimestamp();
             }
-            if (total != 0) meta.mtime = backend.nowTimestamp();
             return total;
+        }
+
+        fn writeParts(backend: *Backend, meta: *Backend.FileMeta, path: []const u8, offset: u64, header: []const u8, data: []const []const u8, splat: usize, total: *usize) disk_module.DiskError!void {
+            try writePart(backend, meta, path, header, offset, total);
+            if (data.len == 0) return;
+            for (data[0 .. data.len - 1]) |bytes| try writePart(backend, meta, path, bytes, offset + total.*, total);
+            for (0..splat) |_| try writePart(backend, meta, path, data[data.len - 1], offset + total.*, total);
         }
 
         pub fn simFileReadStreaming(
@@ -1500,22 +1510,20 @@ pub fn Ops(comptime Backend: type) type {
             meta: *Backend.FileMeta,
             path: []const u8,
             bytes: []const u8,
-            cursor: *u64,
+            cursor: u64,
             total: *usize,
         ) disk_module.DiskError!void {
             if (bytes.len == 0) return;
             const len_u64: u64 = @intCast(bytes.len);
-            if (std.math.maxInt(u64) - cursor.* < len_u64) return error.InvalidRange;
-            if (cursor.* > meta.len) {
+            if (std.math.maxInt(u64) - cursor < len_u64) return error.InvalidRange;
+            if (cursor > meta.len) {
                 // The gap fill checks room for the payload too, so a write
                 // that cannot fit leaves no zeros behind.
-                try zeroDiskBytes(backend, path, meta.len, cursor.* - meta.len, cursor.* + len_u64);
+                try zeroDiskBytes(backend, path, meta.len, cursor - meta.len, cursor + len_u64);
             }
-            const logical_len = @max(meta.len, cursor.* + len_u64);
-            try writeDiskBytes(backend, path, bytes, cursor.*, logical_len, null);
-            cursor.* += len_u64;
-            total.* += bytes.len;
-            meta.len = @max(meta.len, cursor.*);
+            const logical_len = @max(meta.len, cursor + len_u64);
+            try writeDiskBytes(backend, path, bytes, cursor, logical_len, null, total);
+            meta.len = logical_len;
         }
 
         fn snapshotFilePath(
@@ -1645,6 +1653,7 @@ pub fn Ops(comptime Backend: type) type {
             offset: u64,
             logical_len: u64,
             reserve_len: ?u64,
+            progress: ?*usize,
         ) disk_module.DiskError!void {
             if (src.len == 0) return;
             const sector_size = try sectorSizeUsize(backend);
@@ -1656,6 +1665,7 @@ pub fn Ops(comptime Backend: type) type {
                     .logical_len = logical_len,
                     .reserve_len = reserve_len,
                 });
+                if (progress) |n| n.* += src.len;
                 return;
             }
             const sector = try backend.allocOpScratch(sector_size);
@@ -1691,6 +1701,7 @@ pub fn Ops(comptime Backend: type) type {
                     .logical_len = sector_logical_len,
                     .reserve_len = reserve_len,
                 });
+                if (progress) |n| n.* += copy_len;
 
                 remaining = remaining[copy_len..];
                 cursor += copy_len;
@@ -1723,6 +1734,7 @@ pub fn Ops(comptime Backend: type) type {
                     cursor,
                     logical_len,
                     reserve_len,
+                    null,
                 );
                 cursor += write_len;
                 remaining -= write_len;
