@@ -27,6 +27,7 @@ test "08 changing caller clock settings cannot change saved report" {
     defer replayed.deinit();
     try t.expect(replayed == .passed);
 }
+
 test "09 replay report owns clocks separately from decoded capsule" {
     var r = try H.run(t.allocator, .{ .simulate = .{ .clocks = .{ .hosts = &.{.{ .offset_ns = 33 }} } } });
     defer r.deinit();
@@ -56,6 +57,7 @@ test "22 invalid decision request preserves the fuzz input" {
     try t.expectError(error.InvalidDecisionRequest, w.chooseU64("bad-name"));
     try t.expectEqual(@as(u64, 1), try w.chooseU64("valid"));
 }
+
 test "23 missing network model version must not attest to today's model" {
     var r = try H.run(t.allocator, .{ .simulate = .{ .network = .{ .nodes = 2 } } });
     defer r.deinit();
@@ -182,6 +184,7 @@ test "04 implicit file mtime agrees with explicit now" {
     try file.setTimestamps(io, .{ .modify_timestamp = .now, .access_timestamp = .unchanged });
     try t.expectEqual((try file.stat(io)).mtime.nanoseconds, written);
 }
+
 test "05 slow host cannot reach deadline on final tick" {
     const end = std.math.maxInt(u64);
     var w = try mar.World.init(t.allocator, .{ .seed = 0, .start_ns = end - 10 });
@@ -191,6 +194,7 @@ test "05 slow host cannot reach deadline on final tick" {
     // With no other work, an unrepresentable timeout deadlocks, surfaced as Canceled.
     try t.expectError(error.Canceled, io.sleep(.fromNanoseconds(8), .awake));
 }
+
 test "06 fast host reaches deadline despite overflow of single clock sum" {
     const end = std.math.maxInt(u64);
     var w = try mar.World.init(t.allocator, .{ .seed = 0, .start_ns = end - 10 });
@@ -199,6 +203,7 @@ test "06 fast host reaches deadline despite overflow of single clock sum" {
     try sim.env.io().sleep(.fromNanoseconds(12), .awake);
     try t.expectEqual(@as(u64, end - 2), w.now());
 }
+
 test "07 repeated equal drift preserves fractional time" {
     var w = try mar.World.init(t.allocator, .{ .seed = 0 });
     defer w.deinit();
@@ -314,4 +319,151 @@ test "control: synced final rename survives when both moves were fully synced" {
     var recovered: [4]u8 = undefined;
     try disk.read(.{ .path = "d/final", .offset = 0, .buffer = &recovered });
     try t.expectEqualStrings("DATA", &recovered);
+}
+
+test "16 TCP closing after send shutdown still resets unread data" {
+    var w = try mar.World.init(t.allocator, .{ .seed = 0 });
+    defer w.deinit();
+    const sim = try w.simulate(.{ .network = .{ .nodes = 2 } });
+    const s = (try sim.envForNode(0)).io();
+    const c = (try sim.envForNode(1)).io();
+    try sim.control.network.setLatency(.{ .min_latency_ns = 1 });
+    const addr = mar.AnyNetworkControl.hostIp4(0, 7000);
+    var listener = try addr.listen(s, .{});
+    defer listener.deinit(s);
+    const client = try addr.connect(c, .{ .mode = .stream });
+    defer client.close(c);
+    const accepted = try listener.accept(s);
+    try accepted.shutdown(s, .send);
+    try sim.control.runFor(5);
+    _ = try netWrite(c, client, "unread");
+    try sim.control.runFor(5);
+    accepted.close(s);
+    try sim.control.runFor(5);
+    try t.expectError(error.ConnectionResetByPeer, netWrite(c, client, "next"));
+}
+
+test "19 an endpoint packet due under a drop cut stays lost after healing" {
+    var w = try mar.World.init(t.allocator, .{ .seed = 0 });
+    defer w.deinit();
+    const sim = try w.simulate(.{ .network = .{ .nodes = 2 } });
+    const a = try sim.endpoint(u8, 0);
+    const b = try sim.endpoint(u8, 1);
+    try sim.control.network.setLatency(.{ .min_latency_ns = 1 });
+    _ = try sim.control.network.cut(0, 1, .{ .mode = .drop, .duration_ns = 5 });
+    try a.send(1, 42);
+    try sim.control.runFor(10);
+    try t.expect((try b.poll()) == null);
+}
+
+test "20 endpoint poll orders messages by effective delivery time including holds" {
+    var w = try mar.World.init(t.allocator, .{ .seed = 0 });
+    defer w.deinit();
+    const sim = try w.simulate(.{ .network = .{ .nodes = 3 } });
+    const a = try sim.endpoint(u8, 0);
+    const b = try sim.endpoint(u8, 1);
+    const c = try sim.endpoint(u8, 2);
+    try sim.control.network.setLatency(.{ .min_latency_ns = 1 });
+    _ = try sim.control.network.cut(0, 2, .{ .mode = .hold, .duration_ns = 10 });
+    try a.send(2, 41);
+    try sim.control.runFor(2);
+    try b.send(2, 42);
+    try sim.control.runFor(9);
+    try t.expectEqual(@as(u8, 42), (try c.poll()).?.message);
+    try t.expectEqual(@as(u8, 41), (try c.poll()).?.message);
+    try t.expect((try c.poll()) == null);
+}
+
+test "24 endpoint does not retroactively drop a message that arrived before the cut" {
+    var w = try mar.World.init(t.allocator, .{ .seed = 0 });
+    defer w.deinit();
+    const sim = try w.simulate(.{ .network = .{ .nodes = 2 } });
+    const a = try sim.endpoint(u8, 0);
+    const b = try sim.endpoint(u8, 1);
+    try sim.control.network.setLatency(.{ .min_latency_ns = 1 });
+    try a.send(1, 42);
+    try sim.control.runFor(2);
+    _ = try sim.control.network.cut(0, 1, .{ .mode = .drop, .duration_ns = 5 });
+    try t.expectEqual(@as(?u8, 42), if (try b.poll()) |e| e.message else null);
+}
+
+test "control: prompt poll loses a packet due under the cut" {
+    var w = try mar.World.init(t.allocator, .{ .seed = 0 });
+    defer w.deinit();
+    const sim = try w.simulate(.{ .network = .{ .nodes = 2 } });
+    const a = try sim.endpoint(u8, 0);
+    const b = try sim.endpoint(u8, 1);
+    try sim.control.network.setLatency(.{ .min_latency_ns = 1 });
+    _ = try sim.control.network.cut(0, 1, .{ .mode = .drop, .duration_ns = 5 });
+    try a.send(1, 42);
+    try sim.control.runFor(1);
+    try t.expect((try b.poll()) == null);
+    try sim.control.runFor(9);
+    try t.expect((try b.poll()) == null);
+}
+
+test "timed endpoint cuts exclude the expiry tick, manual healing preserves prior drops" {
+    for ([_]bool{ false, true }) |advance_in_one_jump| {
+        var w = try mar.World.init(t.allocator, .{ .seed = 0 });
+        defer w.deinit();
+        const sim = try w.simulate(.{ .network = .{ .nodes = 2 } });
+        const a = try sim.endpoint(u8, 0);
+        const b = try sim.endpoint(u8, 1);
+        const network = sim.control.network;
+        _ = try network.cut(0, 1, .{ .mode = .reject, .duration_ns = 5 });
+        for (4..7) |latency| {
+            try network.setLatency(.{ .min_latency_ns = latency });
+            try a.send(1, @intCast(latency));
+        }
+        // Raw World advancement leaves timed faults in the registry until poll.
+        if (advance_in_one_jump) try w.runFor(7) else try sim.control.runFor(7);
+        try t.expectEqual(@as(u8, 5), (try b.poll()).?.message);
+        try t.expectEqual(@as(u8, 6), (try b.poll()).?.message);
+        const cut = try network.cut(0, 1, .{ .mode = .drop });
+        try a.send(1, 7);
+        try w.runFor(6);
+        try network.healFault(cut);
+        try t.expect((try b.poll()) == null);
+    }
+}
+
+test "lost packets release capacity without a poll, arrivals keep it until consumed" {
+    var w = try mar.World.init(t.allocator, .{ .seed = 0 });
+    defer w.deinit();
+    const sim = try w.simulate(.{ .network = .{ .nodes = 2, .path_capacity = 1 } });
+    const a = try sim.endpoint(u8, 0);
+    const b = try sim.endpoint(u8, 1);
+    try sim.control.network.setLatency(.{ .min_latency_ns = 1 });
+    _ = try sim.control.network.cut(0, 1, .{ .mode = .drop, .duration_ns = 2 });
+    try a.send(1, 1);
+    try t.expectError(error.EventQueueFull, a.send(1, 2));
+    try w.runFor(2);
+    try a.send(1, 3);
+    try w.runFor(2);
+    try t.expectError(error.EventQueueFull, a.send(1, 4));
+    try t.expectEqual(@as(u8, 3), (try b.poll()).?.message);
+    try t.expect((try b.poll()) == null);
+}
+
+test "overlapping endpoint holds preserve per-path FIFO and release at actual heal time" {
+    var w = try mar.World.init(t.allocator, .{ .seed = 0 });
+    defer w.deinit();
+    const sim = try w.simulate(.{ .network = .{ .nodes = 3 } });
+    const a = try sim.endpoint(u8, 0);
+    const b = try sim.endpoint(u8, 1);
+    const c = try sim.endpoint(u8, 2);
+    const network = sim.control.network;
+    try network.setLatency(.{ .min_latency_ns = 1 });
+    _ = try network.cut(0, 2, .{ .mode = .hold, .duration_ns = 4 });
+    const long = try network.cut(0, 2, .{ .mode = .hold, .duration_ns = 20 });
+    try a.send(2, 1);
+    try sim.control.runFor(2);
+    try a.send(2, 2);
+    try b.send(2, 3);
+    try sim.control.runFor(4);
+    try network.healFault(long);
+    try b.send(2, 4);
+    try sim.control.runFor(15);
+    for ([_]u8{ 3, 1, 2, 4 }) |expected| try t.expectEqual(expected, (try c.poll()).?.message);
+    try t.expect((try c.poll()) == null);
 }

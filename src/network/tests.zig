@@ -122,7 +122,7 @@ test "composition network: path capacity returns EventQueueFull" {
     try sender.send(2, .{ .value = 3 });
 }
 
-test "composition network: ready packet uses node state when consumed" {
+test "composition network: a down destination loses the packet at arrival before a restart" {
     var world = try World.init(std.testing.allocator, .{ .seed = 1234, .tick_ns = 10 });
     defer world.deinit();
 
@@ -136,9 +136,10 @@ test "composition network: ready packet uses node state when consumed" {
     try sim.control.runFor(10);
     try sim.control.network.setNode(1, true);
 
-    const envelope = (try receiver.awaitDelivery()).?;
-    try std.testing.expectEqual(@as(u64, 42), envelope.message.value);
-    try std.testing.expect(std.mem.indexOf(u8, world.traceBytes(), "network.deliver") != null);
+    try std.testing.expect((try receiver.awaitDelivery()) == null);
+    try std.testing.expect(std.mem.indexOf(u8, world.traceBytes(), "reason=destination_down") != null);
+    try sender.send(1, .{ .value = 43 });
+    try std.testing.expectEqual(@as(u64, 43), (try receiver.awaitDelivery()).?.message.value);
 }
 
 fn runCompositionClogTrace(allocator: std.mem.Allocator, seed: u64) ![]u8 {

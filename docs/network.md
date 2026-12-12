@@ -235,9 +235,14 @@ it requires the contract below.
 Delivery: each send is delivered at most once and never duplicated. Loss can
 happen at send (configured loss, a down source) or when the message becomes due
 (a down destination, a disabled link, a dropping or rejecting fault), and every
-loss records `network.drop` with its reason. Ready messages are delivered by
-delivery time, then send order, so latency can reorder messages on different
-paths but never on one path. A full path returns `error.EventQueueFull`.
+loss records `network.drop` with its reason. A timed fault excludes its
+expiry tick. Manual changes first resolve packets already due on that tick.
+A later poll cannot reverse an arrival or a loss. Holds and clogs move the
+effective delivery time to the release time unless a dropping fault wins.
+Ready messages are delivered by effective time, then send order. Latency
+can reorder messages on different paths but never on one path. A lost
+message frees its slot without a poll. Unread arrivals still count toward
+the path limit. A full path returns `error.EventQueueFull`.
 
 Ownership: `send` copies the message by value and the receiver owns its copy.
 `sim.endpoint(Message, node)` rejects at compile time a `Message` containing

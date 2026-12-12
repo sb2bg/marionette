@@ -8,14 +8,14 @@ The September 4 audit's SIM-001 through SIM-004 are fixed on `feat/0.7.0`.
 Their permanent regressions are in `tests/regressions_070.zig`; completed
 findings and the additional self-review fixes are described in `CHANGELOG.md`.
 
+The 0.12 review found 25 failing cases at `e57f1ff`. The [release notes](CHANGELOG.md)
+summarize the fixes. The original list is in `3a780be` and the probes live in
+`tests/regressions_012.zig` and `tests/process_lifetime_012.zig`, with additional
+boundary cases in the clock, replay, reachability and network tests.
+
 ## Open
 
-The 0.12 review at `e57f1ff` found these release risks. Numbers identify
-the original regression probes. Several probes exercise the same defect.
-
-| Probes | Reproduction and required invariant | Location |
-| --- | --- | --- |
-| 16, 19, 20, 24 | Close after half-close skips unread reset. Delayed polling changes typed message loss and ordering. | `network/tcp.zig`, `network/sim.zig` |
+No outstanding defects from the 0.12 review.
 
 ## Later Or Scope-Dependent
 

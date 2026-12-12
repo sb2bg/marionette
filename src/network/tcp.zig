@@ -907,7 +907,13 @@ pub const Engine = struct {
     fn closeByKernel(self: *Engine, conn: *Connection, comptime reason: []const u8) void {
         switch (conn.state) {
             .syn_sent => self.setState(conn, .closed),
-            .closed, .time_wait, .fin_wait_2, .closing, .last_ack, .fin_wait_1 => {},
+            .closed, .time_wait, .last_ack => {},
+            // A send shutdown queued our FIN but left the receive half
+            // open. Closing over unread input still resets the peer.
+            .fin_wait_1, .fin_wait_2, .closing => {
+                if (conn.recv_buf.items.len > 0 and !conn.read_shutdown)
+                    self.resetConnection(conn, reason ++ "_unread");
+            },
             .syn_received, .established, .close_wait => {
                 if (conn.recv_buf.items.len > 0 and !conn.read_shutdown) {
                     self.resetConnection(conn, reason ++ "_unread");

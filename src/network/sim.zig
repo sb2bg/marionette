@@ -146,6 +146,7 @@ const SharedRuntime = struct {
     const TypedRuntimeEntry = struct {
         payload_name: []const u8,
         ptr: *anyopaque,
+        settle: *const fn (*anyopaque) ControlError!void,
     };
 
     fn deinit(self: *SharedRuntime, allocator: std.mem.Allocator) void {
@@ -177,6 +178,7 @@ const SharedRuntime = struct {
         try self.typed_runtimes.append(self.world.allocator, .{
             .payload_name = @typeName(Payload),
             .ptr = ptr,
+            .settle = TypedRuntime(Payload).settle,
         });
     }
 
@@ -295,14 +297,24 @@ const SharedRuntime = struct {
         );
     }
 
+    /// Freeze arrivals under the old conditions before changing any link,
+    /// hold, partition or destination. The registry still contains timed
+    /// faults here, so a long advance can resolve packets on either side
+    /// of an expiry without adding a scheduler tick for every packet.
+    fn settleTyped(self: *SharedRuntime) ControlError!void {
+        for (self.typed_runtimes.items) |runtime| try runtime.settle(runtime.ptr);
+    }
+
     fn setNode(self: *SharedRuntime, node: NodeId, up: bool) !void {
         try self.validateNode(node);
+        try self.settleTyped();
         self.down_nodes[@intCast(node)] = !up;
         try self.world.record("network.node node={} up={}", .{ node, up });
     }
 
     fn setLink(self: *SharedRuntime, from: NodeId, to: NodeId, enabled: bool) !void {
         const index = try self.pathIndex(from, to);
+        try self.settleTyped();
         const link = &self.links[index];
         link.manual_enabled = enabled;
         try self.world.record("network.link from={} to={} enabled={}", .{ from, to, enabled });
@@ -395,6 +407,7 @@ const SharedRuntime = struct {
         try self.validateNodes(left);
         try self.validateNodes(right);
         try self.validateFaultOptions(options);
+        try self.settleTyped();
         try self.world.record("network.partition left_count={} right_count={}", .{ left.len, right.len });
         var paths = try self.registry.emptyPaths();
         var paths_owned = true;
@@ -414,6 +427,7 @@ const SharedRuntime = struct {
     fn isolate(self: *SharedRuntime, node: NodeId, options: FaultOptions) !Fault {
         try self.validateNode(node);
         try self.validateFaultOptions(options);
+        try self.settleTyped();
         var paths = try self.registry.emptyPaths();
         var paths_owned = true;
         errdefer if (paths_owned) paths.deinit(self.world.allocator);
@@ -431,6 +445,7 @@ const SharedRuntime = struct {
     fn cut(self: *SharedRuntime, from: NodeId, to: NodeId, options: FaultOptions) !Fault {
         const index = try self.pathIndex(from, to);
         try self.validateFaultOptions(options);
+        try self.settleTyped();
         var paths = try self.registry.emptyPaths();
         var paths_owned = true;
         errdefer if (paths_owned) paths.deinit(self.world.allocator);
@@ -461,6 +476,7 @@ const SharedRuntime = struct {
 
     fn healFault(self: *SharedRuntime, fault: Fault) !void {
         if (self.registry.find(fault.id) == null) return error.FaultNotActive;
+        try self.settleTyped();
         for (self.links) |*link| {
             if (link.link_fault == fault.id) {
                 link.link_fault = null;
@@ -534,6 +550,7 @@ const SharedRuntime = struct {
 
         const until = self.world.now() + duration_ns;
         const link = &self.links[try self.pathIndex(from, to)];
+        try self.settleTyped();
         link.clogged_until = @max(link.clogged_until, until);
         link.auto_clog_schedule = .pending;
         try self.world.record(
@@ -546,6 +563,7 @@ const SharedRuntime = struct {
     fn unclog(self: *SharedRuntime, from: NodeId, to: NodeId) !void {
         const link = &self.links[try self.pathIndex(from, to)];
         const active = link.clogged_until > self.world.now();
+        try self.settleTyped();
         link.clogged_until = 0;
         link.auto_clog_schedule = .pending;
         try self.world.record("network.unclog from={} to={} active={}", .{ from, to, active });
@@ -554,6 +572,7 @@ const SharedRuntime = struct {
     }
 
     fn unclogAll(self: *SharedRuntime) !void {
+        try self.settleTyped();
         const clogged_count = self.cloggedLinkCount();
         for (self.links) |*link| {
             link.clogged_until = 0;
@@ -565,6 +584,7 @@ const SharedRuntime = struct {
     }
 
     fn heal(self: *SharedRuntime) !void {
+        try self.settleTyped();
         const disabled_count = self.disabledLinkCount();
         const down_count = self.downNodeCount();
         const clogged_count = self.cloggedLinkCount();
@@ -592,6 +612,7 @@ const SharedRuntime = struct {
     }
 
     fn healLinks(self: *SharedRuntime) !void {
+        try self.settleTyped();
         const disabled_count = self.disabledLinkCount();
         for (self.links) |*link| {
             link.manual_enabled = true;
@@ -614,6 +635,7 @@ const SharedRuntime = struct {
 
     fn restoreCoreLiveness(self: *SharedRuntime, core: []const NodeId) !void {
         try self.validateNodes(core);
+        try self.settleTyped();
         const now_ns = self.world.now();
         var restored_links: usize = 0;
         var cleared_clogs: usize = 0;
@@ -649,6 +671,7 @@ const SharedRuntime = struct {
     }
 
     fn expireDeterministicFaults(self: *SharedRuntime) !void {
+        try self.settleTyped();
         const now_ns = self.world.now();
         for (self.links, 0..) |*link, index| {
             if (link.clogged_until == 0 or link.clogged_until > now_ns) continue;
@@ -1213,7 +1236,10 @@ fn TypedRuntime(comptime Payload: type) type {
         id: u64,
         from: NodeId,
         to: NodeId,
+        /// Nominal delivery time while in flight, advanced by elapsed
+        /// holds. Once arrived, this is the immutable effective time.
         deliver_at: clock_module.Timestamp,
+        arrived: bool = false,
         payload: Payload,
     };
 
@@ -1289,6 +1315,7 @@ fn TypedRuntime(comptime Payload: type) type {
             const path = try shared.pathIndex(from, to);
             for (shared.registry.faults.items) |*fault| {
                 if (fault.mode != .slow or !fault.covers(path)) continue;
+                if (fault.until_ns) |until| if (until <= shared.world.now()) continue;
                 latency_ns = std.math.add(clock_module.Duration, latency_ns, fault.delay_ns) catch return error.InvalidDuration;
                 if (fault.jitter_ns > 0) {
                     const tick = shared.world.clock().tick_ns;
@@ -1312,6 +1339,8 @@ fn TypedRuntime(comptime Payload: type) type {
             }
 
             const queue = &self.queues[path];
+            // A lost packet frees its slot even if the receiver never polls.
+            if (queue.items.len >= shared.path_capacity) try self.settlePath(path);
             var deliver_at = shared.world.now() + latency_ns;
             if (queue.items.len > 0) {
                 deliver_at = @max(deliver_at, queue.items[queue.items.len - 1].deliver_at);
@@ -1355,7 +1384,7 @@ fn TypedRuntime(comptime Payload: type) type {
                 }
                 const deliver_at = self.nextDeliveryAtFor(node) orelse return null;
                 const now_ns = self.shared.world.now();
-                // Due but undeliverable now (dropped on pop) leaves nothing.
+                // Only future arrivals remain after settling due packets.
                 if (deliver_at <= now_ns) return null;
                 try self.runForDeterministicFaults(deliver_at - now_ns);
             }
@@ -1372,10 +1401,23 @@ fn TypedRuntime(comptime Payload: type) type {
             return best;
         }
 
+        /// Timed faults cover a half-open interval. A packet exactly on
+        /// the expiry is outside the fault, even before the registry sweep.
+        fn blockedAt(self: *const Self, path: usize, at: u64) bool {
+            const link = self.shared.links[path];
+            if (!link.manual_enabled or !link.auto_enabled) return true;
+            if (!link.fault_blocked) return false;
+            for (self.shared.registry.faults.items) |*fault| {
+                if (fault.mode != .drop and fault.mode != .reject) continue;
+                if (fault.until_ns) |until| if (until <= at) continue;
+                if (fault.covers(path)) return true;
+            }
+            return false;
+        }
+
         fn packetReadyAt(self: *const Self, path: usize, packet: Packet) ?clock_module.Timestamp {
+            if (packet.arrived or self.blockedAt(path, packet.deliver_at)) return packet.deliver_at;
             var at = @max(packet.deliver_at, self.shared.links[path].clogged_until);
-            // Dropping faults outrank holds.
-            if (self.shared.registry.blocks(path)) return packet.deliver_at;
             switch (self.shared.registry.holdUntil(path)) {
                 .none => {},
                 .until => |until| at = @max(at, until),
@@ -1384,27 +1426,51 @@ fn TypedRuntime(comptime Payload: type) type {
             return at;
         }
 
-        fn popReadyFor(self: *Self, node: NodeId) !?Packet {
-            while (true) {
-                const link_index = self.nextReadyLinkIndexFor(node) orelse return null;
-                const ready = self.queues[link_index].items[0];
-
-                if (self.shared.down_nodes[@intCast(ready.to)]) {
-                    try self.shared.world.record("network.drop id={} from={} to={} reason=destination_down", .{ ready.id, ready.from, ready.to });
-                    _ = self.queues[link_index].orderedRemove(0);
-                    continue;
-                }
-
-                const link = self.shared.links[try self.shared.pathIndex(ready.from, ready.to)];
-                if (!link.enabled()) {
-                    try self.shared.world.record("network.drop id={} from={} to={} reason=link_disabled", .{ ready.id, ready.from, ready.to });
-                    _ = self.queues[link_index].orderedRemove(0);
-                    continue;
-                }
-
-                try self.shared.world.record("network.deliver id={} from={} to={} now_ns={}", .{ ready.id, ready.from, ready.to, self.shared.world.now() });
-                return self.queues[link_index].orderedRemove(0);
+        fn settle(ptr: *anyopaque) ControlError!void {
+            const self = fromOpaque(ptr);
+            for (self.queues, 0..) |queue, path| {
+                if (queue.items.len != 0 and !queue.items[queue.items.len - 1].arrived)
+                    try self.settlePath(path);
             }
+        }
+
+        fn settlePath(self: *Self, path: usize) ControlError!void {
+            const now = self.shared.world.now();
+            const queue = &self.queues[path];
+            var index: usize = 0;
+            while (index < queue.items.len) {
+                const packet = &queue.items[index];
+                if (packet.deliver_at > now) break;
+                if (packet.arrived) {
+                    index += 1;
+                    continue;
+                }
+
+                const ready = self.packetReadyAt(path, packet.*);
+                if (ready == null or ready.? > now) {
+                    // Charge only elapsed hold time. Manual healing may
+                    // release this packet before a planned expiration.
+                    packet.deliver_at = now;
+                    index += 1;
+                    continue;
+                }
+                if (self.shared.down_nodes[packet.to] or self.blockedAt(path, packet.deliver_at)) {
+                    const reason: []const u8 = if (self.shared.down_nodes[packet.to]) "destination_down" else "link_disabled";
+                    try self.shared.world.record("network.drop id={} from={} to={} reason={s}", .{ packet.id, packet.from, packet.to, reason });
+                    _ = queue.orderedRemove(index);
+                    continue;
+                }
+                packet.arrived = true;
+                packet.deliver_at = ready.?;
+                index += 1;
+            }
+        }
+
+        fn popReadyFor(self: *Self, node: NodeId) !?Packet {
+            const path = self.nextReadyLinkIndexFor(node) orelse return null;
+            const packet = self.queues[path].items[0];
+            try self.shared.world.record("network.deliver id={} from={} to={} now_ns={}", .{ packet.id, packet.from, packet.to, self.shared.world.now() });
+            return self.queues[path].orderedRemove(0);
         }
 
         fn nextReadyLinkIndexFor(self: *const Self, node: NodeId) ?usize {
@@ -1414,8 +1480,7 @@ fn TypedRuntime(comptime Payload: type) type {
                 if (queue.items.len == 0) continue;
                 const packet = queue.items[0];
                 if (packet.to != node) continue;
-                const ready_at = self.packetReadyAt(index, packet) orelse continue;
-                if (ready_at > self.shared.world.now()) continue;
+                if (!packet.arrived) continue;
                 if (best_index == null or packetLessThan(packet, best_packet)) {
                     best_index = index;
                     best_packet = packet;
