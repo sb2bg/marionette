@@ -49,7 +49,7 @@ pub fn Ops(comptime Backend: type) type {
 
         /// Bytes in a writev-style payload: the header, each data slice, and
         /// `splat` repetitions of the final slice.
-        fn writevPayloadLen(header: []const u8, data: []const []const u8, splat: usize) usize {
+        pub fn writevPayloadLen(header: []const u8, data: []const []const u8, splat: usize) usize {
             var total = header.len;
             if (data.len > 0) {
                 for (data[0 .. data.len - 1]) |bytes| total += bytes.len;
@@ -329,7 +329,7 @@ pub fn Ops(comptime Backend: type) type {
 
             const client_handle = backend.createHandle(.{ .connection = client }) catch return error.SystemResources;
             errdefer _ = backend.resources.handles.pop();
-            const server_handle = listener_backend.createHandle(.{ .connection = server }) catch return error.SystemResources;
+            const server_handle = listener_backend.createHandleFor(.{ .connection = server }, null) catch return error.SystemResources;
             errdefer _ = listener_backend.resources.handles.pop();
 
             client.peer = .{ .backend = listener_backend, .handle = server_handle };
@@ -388,14 +388,16 @@ pub fn Ops(comptime Backend: type) type {
                 }
             }
 
+            // The listener queue holds the server half until this handoff.
             const handle = state.pending.orderedRemove(0);
+            backend.tagProgramHandle(@intCast(handle), backend.callerPid());
             return .{
                 .handle = handle,
                 .address = (backend.connection(handle) orelse return error.SocketNotListening).address,
             };
         }
 
-        pub fn simNetRead(userdata: ?*anyopaque, src: SocketHandle, data: [][]u8) Io.net.Stream.Reader.Error!usize {
+        pub fn simNetRead(userdata: ?*anyopaque, src: SocketHandle, data: []const []u8) Io.net.Stream.Reader.Error!usize {
             const backend = backendFromUserdata(userdata);
             try takeCancel(backend);
             const connection = backend.connection(src) orelse return error.SocketUnconnected;
@@ -678,7 +680,7 @@ pub fn Ops(comptime Backend: type) type {
 
             const client_handle = backend.createHandle(.{ .connection = client }) catch return error.SystemResources;
             errdefer _ = backend.resources.handles.pop();
-            const server_handle = backend.createHandle(.{ .connection = server }) catch return error.SystemResources;
+            const server_handle = backend.createHandleFor(.{ .connection = server }, null) catch return error.SystemResources;
             errdefer _ = backend.resources.handles.pop();
 
             client.peer = .{ .backend = backend, .handle = server_handle };

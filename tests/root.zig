@@ -73,7 +73,10 @@ test {
 }
 
 test {
-    if (@import("marionette").process.supported) _ = @import("processes.zig");
+    if (@import("marionette").process.supported) {
+        _ = @import("processes.zig");
+        _ = @import("process_lifetime_012.zig");
+    }
 }
 
 test {

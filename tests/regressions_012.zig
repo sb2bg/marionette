@@ -99,3 +99,73 @@ test "18 divergent scheduler wake returns a replay diagnostic" {
     try t.expect(replayed == .failed and replayed.failed.kind == .replay_diverged);
     try t.expectEqualStrings("scheduler.wake", replayed.failed.replay_divergence.?.actual.?.site_id);
 }
+
+fn netWrite(io: Io, s: Io.net.Stream, bytes: []const u8) !usize {
+    return try (try io.operate(.{ .net_write = .{ .socket_handle = s.socket.handle, .data = &.{bytes} } })).net_write;
+}
+
+test "12 a zero length Unix write is ready even with a full buffer" {
+    var w = try mar.World.init(t.allocator, .{ .seed = 0 });
+    defer w.deinit();
+    const sim = try w.simulate(.{ .unix_stream_buffer_bytes = 1 });
+    const io = sim.env.io();
+    const addr = try Io.net.UnixAddress.init("s");
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    const client = try addr.connect(io);
+    defer client.close(io);
+    const accepted = try listener.accept(io);
+    defer accepted.close(io);
+    _ = try netWrite(io, client, "a");
+    try t.expectEqual(@as(usize, 0), try netWrite(io, client, ""));
+    var storage: [1]Io.Operation.Storage = undefined;
+    var batch = Io.Batch.init(&storage);
+    defer batch.cancel(io);
+    _ = batch.add(.{ .net_write = .{ .socket_handle = client.socket.handle, .data = &.{""} } });
+    try batch.awaitConcurrent(io, .{ .duration = .{ .raw = .fromNanoseconds(10), .clock = .awake } });
+    try t.expectEqual(@as(usize, 0), try batch.next().?.result.net_write);
+}
+
+const Ancillary = struct {
+    fn init(_: mar.Sim) @This() {
+        return .{};
+    }
+    fn scenario(case: *mar.SimCase(@This())) !void {
+        const io = case.env().io();
+        const addr = try Io.net.UnixAddress.init("s");
+        var listener = try addr.listen(io, .{});
+        defer listener.deinit(io);
+        const client = try addr.connect(io);
+        defer client.close(io);
+        const server = try listener.accept(io);
+        defer server.close(io);
+        _ = (try io.operate(.{ .net_write = .{ .socket_handle = client.socket.handle, .control = "control", .data = &.{"x"} } })).net_write catch {};
+    }
+};
+test "15 strict mode catches an unsupported ancillary write" {
+    const A = mar.Harness(.{ .init = Ancillary.init, .scenario = Ancillary.scenario });
+    var r = try A.run(t.allocator, .{ .simulate = .{ .strict_capabilities = true } });
+    defer r.deinit();
+    try t.expect(r == .failed and r.failed.kind == .unsupported_operation);
+}
+
+test "17 invalid control must complete even on full Unix buffer" {
+    var w = try mar.World.init(t.allocator, .{ .seed = 0 });
+    defer w.deinit();
+    const sim = try w.simulate(.{ .unix_stream_buffer_bytes = 1 });
+    const io = sim.env.io();
+    const addr = try Io.net.UnixAddress.init("s");
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    const client = try addr.connect(io);
+    defer client.close(io);
+    const accepted = try listener.accept(io);
+    defer accepted.close(io);
+    _ = try netWrite(io, client, "a");
+    var storage: [1]Io.Operation.Storage = undefined;
+    var batch = Io.Batch.init(&storage);
+    defer batch.cancel(io);
+    _ = batch.add(.{ .net_write = .{ .socket_handle = client.socket.handle, .data = &.{"a"}, .control = "control" } });
+    try batch.awaitConcurrent(io, .{ .duration = .{ .raw = .fromNanoseconds(10), .clock = .awake } });
+    try t.expectError(error.Unexpected, batch.next().?.result.net_write);
+}

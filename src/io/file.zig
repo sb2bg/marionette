@@ -9,6 +9,7 @@ const posix_modes = @hasDecl(Io.File.Permissions, "fromMode");
 
 pub fn Ops(comptime Backend: type) type {
     return struct {
+        const net_ops = @import("net.zig").Ops(Backend);
         const pipe_ops = @import("pipe.zig").Ops(Backend);
 
         fn backendFromUserdata(userdata: ?*anyopaque) *Backend {
@@ -758,6 +759,8 @@ pub fn Ops(comptime Backend: type) type {
                 if (!backend.releaseHandleHold(@intCast(file.handle), false, backend.callerPid())) continue;
                 if (backend.pipeEnd(file.handle) != null) {
                     pipe_ops.closeHandle(backend, file.handle);
+                } else if (backend.connection(@intCast(file.handle)) != null or backend.listener(@intCast(file.handle)) != null) {
+                    backend.retireNetHandle(@intCast(file.handle));
                 } else {
                     backend.retireFileHandle(file.handle);
                 }
@@ -857,6 +860,14 @@ pub fn Ops(comptime Backend: type) type {
         ) (Io.Operation.FileReadStreaming.Error || Io.Cancelable)!usize {
             const backend = backendFromUserdata(userdata);
             if (backend.pipeEnd(file.handle) != null) return pipe_ops.read(backend, file.handle, data);
+            if (backend.connection(@intCast(file.handle)) != null) {
+                const count = net_ops.simNetRead(userdata, @intCast(file.handle), data) catch |err| switch (err) {
+                    error.Canceled, error.SystemResources, error.SocketUnconnected, error.ConnectionResetByPeer => |e| return e,
+                    else => return error.InputOutput,
+                };
+                if (count == 0) return error.EndOfStream;
+                return count;
+            }
             const state = backend.file(file.handle) orelse return error.NotOpenForReading;
             if (state.closed or !state.read) return error.NotOpenForReading;
             if (Backend.fileDirectoryPath(state) != null) return error.IsDir;
@@ -902,6 +913,13 @@ pub fn Ops(comptime Backend: type) type {
         ) (Io.Operation.FileWriteStreaming.Error || Io.Cancelable)!usize {
             const backend = backendFromUserdata(userdata);
             if (backend.pipeEnd(file.handle) != null) return pipe_ops.write(backend, file.handle, header, data, splat);
+            if (backend.connection(@intCast(file.handle)) != null) {
+                return net_ops.simNetWrite(userdata, @intCast(file.handle), header, data, splat) catch |err| switch (err) {
+                    error.Canceled, error.SystemResources => |e| return e,
+                    error.SocketUnconnected, error.ConnectionResetByPeer => return error.BrokenPipe,
+                    else => return error.InputOutput,
+                };
+            }
             const state = backend.file(file.handle) orelse return error.NotOpenForWriting;
             if (state.closed or !state.write) return error.NotOpenForWriting;
             if (Backend.fileDirectoryPath(state) != null) return error.NotOpenForWriting;

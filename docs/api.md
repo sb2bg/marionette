@@ -228,7 +228,8 @@ node's root. Tasks the program starts with `Io.async`, `Io.concurrent`, or a
 group belong to it, as threads belong to a process: they share its working
 directory and process group. When the program returns, the tasks it started
 are canceled, and the files, sockets, and directories it opened or was passed
-close and their locks release. Children it spawned are processes of their own
+close and their locks release. The program keeps its context until its workers
+have unwound. `Child.wait` waits for that cleanup. Children it spawned are processes of their own
 and run on.
 
 A child shares its node's handle numbers, as a process does after `fork`.

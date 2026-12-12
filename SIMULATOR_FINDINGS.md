@@ -15,9 +15,6 @@ the original regression probes. Several probes exercise the same defect.
 
 | Probes | Reproduction and required invariant | Location |
 | --- | --- | --- |
-| 01, 14, 25 | Deferred close after a signal drops the parent's file. Concurrent cwd checks reuse a PID. Helpers unwind after context disposal. | `io/child.zig`, `io/backend.zig` |
-| 02, 03 | Client exit discards a pending Unix connection. Socket stdio cannot stream. | `io/net.zig`, `io/file.zig` |
-| 12, 15, 17 | A full buffer hides immediate batch results. Strict mode misses ancillary writes. | `io/backend.zig` |
 | 10, 11 | Recovery rolls back a later synced rename. ENOSPC can hide an accepted prefix and leave the cursor behind. | `disk/sim.zig`, `io/file.zig` |
 | 04–07, 21 | Automatic and explicit timestamps disagree. Drift changes lose fractional time. Timer range checks precede projection. Clock faults partially commit on recording failure. | `clocks.zig`, `env.zig`, `world.zig` |
 | 16, 19, 20, 24 | Close after half-close skips unread reset. Delayed polling changes typed message loss and ordering. | `network/tcp.zig`, `network/sim.zig` |

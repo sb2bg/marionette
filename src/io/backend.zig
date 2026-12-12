@@ -1444,12 +1444,16 @@ pub const Backend = struct {
     }
 
     pub fn createHandle(self: *Backend, state: HandleEntry.State) std.mem.Allocator.Error!SocketHandle {
+        return self.createHandleFor(state, self.callerPid());
+    }
+
+    pub fn createHandleFor(self: *Backend, state: HandleEntry.State, program: ?i64) std.mem.Allocator.Error!SocketHandle {
         const handle = self.allocateHandle();
         try self.resources.handles.append(self.allocator, .{
             .owner = self.processOwner(),
             .handle = handle,
             .state = state,
-            .program = child_ops.callerPid(self),
+            .program = program,
         });
         return handle;
     }
@@ -1477,21 +1481,47 @@ pub const Backend = struct {
     /// processes of their own and run on.
     pub fn cancelProgramTasks(self: *Backend, pid: i64) void {
         const runtime = self.task_runtime orelse return;
-        futures: for (self.resources.async_futures.items) |future| {
-            if (future.program != pid or future.done) continue;
-            for (self.resources.children.items) |child| {
-                if (child.task_id == future.task_id) continue :futures;
-            }
-            runtime.requestCancel(future.task_id);
+        for (self.resources.async_futures.items) |future| {
+            if (future.program == pid and !future.done) runtime.requestCancel(future.task_id);
         }
         for (self.resources.group_closures.items) |closure| {
             if (closure.program == pid and closure.task_id != std.math.maxInt(u64)) runtime.requestCancel(closure.task_id);
         }
     }
 
+    /// A program is a process of its own, even when a child spawned it.
+    pub fn detachProgramMain(_: *Backend, any_future: *Io.AnyFuture) u64 {
+        const future: *AsyncFuture = @ptrCast(@alignCast(any_future));
+        future.program = null;
+        return future.task_id;
+    }
+
+    /// Wait on task IDs, never on a pointer that another worker can collect.
+    /// Rescan after each suspension as the task tables can move or shrink.
+    pub fn finishProgramTasks(self: *Backend, pid: i64) void {
+        const runtime = self.task_runtime orelse return;
+        self.cancelProgramTasks(pid);
+        while (self.processIsAlive()) {
+            const key = self.programCompletionKey(pid) orelse return;
+            runtime.block(key);
+        }
+    }
+
+    fn programCompletionKey(self: *Backend, pid: i64) ?usize {
+        for (self.resources.async_futures.items) |future| {
+            if (future.program == pid and !future.done) return future.completionKey();
+        }
+        for (self.resources.group_closures.items) |closure| {
+            if (closure.program != pid or closure.task_id == std.math.maxInt(u64)) continue;
+            closure.joining_program = true;
+            return futex_module.waitKey(.task, @intCast(closure.task_id));
+        }
+        return null;
+    }
+
     /// Makes the program with `pid` the primary holder of a handle, such
     /// as a child's end of its stdio, which the parent created.
-    pub fn tagProgramHandle(self: *Backend, handle: Io.File.Handle, pid: i64) void {
+    pub fn tagProgramHandle(self: *Backend, handle: Io.File.Handle, pid: ?i64) void {
         const entry = self.findEntry(@intCast(handle)) orelse return;
         entry.program = pid;
     }
@@ -1538,17 +1568,17 @@ pub const Backend = struct {
     }
 
     /// Drops `caller`'s hold on a handle. Returns whether the handle must
-    /// now close: the caller held it last, or nobody shares it. A caller
-    /// that does not hold a shared handle drops nothing, as closing a
+    /// now close: the caller held the last reference. A caller
+    /// that does not hold the handle drops nothing, as closing a
     /// descriptor a process never had fails with `EBADF`.
     pub fn releaseHandleHold(self: *Backend, handle: u64, directory: bool, caller: ?i64) bool {
         if (self.findHandleHold(handle, directory, caller, false)) |index| {
             _ = self.resources.handle_holds.swapRemove(index);
             return false;
         }
-        const shared = self.findHandleHold(handle, directory, null, true) orelse return true;
-        const primary = self.primaryHolder(handle, directory) orelse return true;
+        const primary = self.primaryHolder(handle, directory) orelse return false;
         if (primary.* != caller) return false;
+        const shared = self.findHandleHold(handle, directory, null, true) orelse return true;
         // The primary holder closed it; another holder becomes primary.
         primary.* = self.resources.handle_holds.items[shared].holder;
         _ = self.resources.handle_holds.swapRemove(shared);
@@ -1724,11 +1754,6 @@ pub const Backend = struct {
     /// many it selected.
     pub fn signalChildren(self: *Backend, target: child_module.SignalTarget, signal: child_module.Signal) usize {
         return child_ops.signal(self, target, signal);
-    }
-
-    pub fn futureTaskId(_: *Backend, any_future: *Io.AnyFuture) u64 {
-        const future: *AsyncFuture = @ptrCast(@alignCast(any_future));
-        return future.task_id;
     }
 
     /// Requests cancellation of the future's task without waiting for it.
@@ -3341,6 +3366,7 @@ const GroupClosure = struct {
     /// The simulated program whose task started this one, which it
     /// belongs to as a thread belongs to its process.
     program: ?i64 = null,
+    joining_program: bool = false,
     start: *const fn (context: *const anyopaque) void,
     context: AlignedStorage,
 
@@ -3386,6 +3412,10 @@ const GroupClosure = struct {
         closure.start(closure.context.bytes.ptr);
         if (closure.state) |state| state.completeTask();
         closure.state = null;
+        if (closure.joining_program) {
+            const runtime = closure.backend.task_runtime.?;
+            _ = runtime.wake(futex_module.waitKey(.task, @intCast(closure.task_id)), 1);
+        }
         releaseGroupClosure(closure);
     }
 };
@@ -3591,7 +3621,7 @@ fn spawnGroupTask(
     context_alignment: std.mem.Alignment,
     start: *const fn (context: *const anyopaque) void,
 ) Io.ConcurrentError!void {
-    if (!backend.processIsAlive()) return error.ConcurrencyUnavailable;
+    if (!backend.processIsAlive() or child_ops.callerExiting(backend)) return error.ConcurrencyUnavailable;
     const runtime = backend.task_runtime orelse return error.ConcurrencyUnavailable;
     const acquired = acquireGroupState(backend, group) catch return error.ConcurrencyUnavailable;
     acquired.state.addTask();
@@ -3732,7 +3762,7 @@ fn simConcurrent(
     start: *const fn (context: *const anyopaque, result: *anyopaque) void,
 ) Io.ConcurrentError!*Io.AnyFuture {
     const backend = backendFromUserdata(userdata);
-    if (!backend.processIsAlive()) return error.ConcurrencyUnavailable;
+    if (!backend.processIsAlive() or child_ops.callerExiting(backend)) return error.ConcurrencyUnavailable;
     const runtime = backend.task_runtime orelse return error.ConcurrencyUnavailable;
 
     const future = AsyncFuture.create(
@@ -3916,42 +3946,43 @@ fn simCheckCancel(userdata: ?*anyopaque) Io.Cancelable!void {
 
 const net_tcp_ops = net_tcp_module.Ops(Backend);
 
-/// Whether `operation` would complete without blocking. File operations and
-/// unsupported datagram operations always complete. Network streams report
-/// real readiness; in-memory streams are ready only when their outcome is
-/// already known.
-fn simOperationReady(backend: *Backend, operation: Io.Operation) bool {
-    switch (operation) {
-        .net_read => |read| {
-            const connection = backend.connection(read.socket_handle) orelse return true;
-            if (connection.closed) return true;
-            if (connection.tcp != null) {
-                const engine = backend.tcpEngine() orelse return true;
-                return net_tcp_ops.readReady(engine, connection);
-            }
-            if (connection.inbox.items.len > 0 or connection.read_error != null or
-                connection.read_failed or connection.read_shutdown) return true;
-            // A Unix read returns end of stream once the peer is gone.
-            return connection.unix and net_ops.peerFinished(connection);
-        },
-        .net_write => |write| {
-            const connection = backend.connection(write.socket_handle) orelse return true;
-            if (connection.unix) return net_ops.unixWriteReady(backend, connection);
-            if (connection.closed or connection.tcp == null) return true;
-            const engine = backend.tcpEngine() orelse return true;
-            return net_tcp_ops.writeReady(engine, connection);
-        },
-        // Files are always ready; pipe ends wait for bytes, room, or a close.
-        .file_read_streaming => |read| {
-            const end = backend.pipeEnd(read.file.handle) orelse return true;
-            return pipe_module.readReady(end);
-        },
-        .file_write_streaming => |write| {
-            const end = backend.pipeEnd(write.file.handle) orelse return true;
-            return pipe_module.writeReady(end);
-        },
-        else => return true,
+fn streamReadReady(backend: *Backend, handle: SocketHandle) bool {
+    const connection = backend.connection(handle) orelse return true;
+    if (connection.closed) return true;
+    if (connection.tcp != null) {
+        const engine = backend.tcpEngine() orelse return true;
+        return net_tcp_ops.readReady(engine, connection);
     }
+    if (connection.inbox.items.len > 0 or connection.read_error != null or
+        connection.read_failed or connection.read_shutdown) return true;
+    return connection.unix and net_ops.peerFinished(connection);
+}
+
+fn streamWriteReady(backend: *Backend, handle: SocketHandle, write: anytype) bool {
+    const connection = backend.connection(handle) orelse return true;
+    if (net_ops.writevPayloadLen(write.header, write.data, write.splat) == 0) return true;
+    if (connection.unix) return net_ops.unixWriteReady(backend, connection);
+    if (connection.closed or connection.tcp == null) return true;
+    const engine = backend.tcpEngine() orelse return true;
+    return net_tcp_ops.writeReady(engine, connection);
+}
+
+/// File stdio can name the same stream as a network operation. Both must
+/// agree about immediate errors, empty writes and socket backpressure.
+fn simOperationReady(backend: *Backend, operation: Io.Operation) bool {
+    return switch (operation) {
+        .net_read => |read| streamReadReady(backend, read.socket_handle),
+        .net_write => |write| write.control.len != 0 or streamWriteReady(backend, write.socket_handle, write),
+        .file_read_streaming => |read| if (backend.pipeEnd(read.file.handle)) |end|
+            pipe_module.readReady(end)
+        else
+            streamReadReady(backend, @intCast(read.file.handle)),
+        .file_write_streaming => |write| if (backend.pipeEnd(write.file.handle)) |end|
+            pipe_module.writeReady(end)
+        else
+            streamWriteReady(backend, @intCast(write.file.handle), write),
+        else => true,
+    };
 }
 
 fn batchHandle(operation: Io.Operation) ?u64 {
@@ -4086,8 +4117,14 @@ fn simOperate(userdata: ?*anyopaque, operation: Io.Operation) Io.Cancelable!Io.O
             },
         },
         .device_io_control => unreachable,
-        .net_receive => .{ .net_receive = .{ error.NetworkDown, 0 } },
-        .net_send => .{ .net_send = .{ error.NetworkDown, 0 } },
+        .net_receive => blk: {
+            backendFromUserdata(userdata).unmodeled("net_receive_datagram");
+            break :blk .{ .net_receive = .{ error.NetworkDown, 0 } };
+        },
+        .net_send => blk: {
+            backendFromUserdata(userdata).unmodeled("net_send_datagram");
+            break :blk .{ .net_send = .{ error.NetworkDown, 0 } };
+        },
         .net_read => |read| blk: {
             const data_len = net_ops.simNetRead(userdata, read.socket_handle, read.data) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
@@ -4098,7 +4135,10 @@ fn simOperate(userdata: ?*anyopaque, operation: Io.Operation) Io.Cancelable!Io.O
         },
         .net_write => |write| blk: {
             // Do not silently discard unsupported ancillary data or send its payload.
-            if (write.control.len != 0) break :blk .{ .net_write = error.Unexpected };
+            if (write.control.len != 0) {
+                backendFromUserdata(userdata).unmodeled("net_write_control");
+                break :blk .{ .net_write = error.Unexpected };
+            }
             const written = net_ops.simNetWrite(userdata, write.socket_handle, write.header, write.data, write.splat) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
                 else => break :blk .{ .net_write = @errorCast(err) },

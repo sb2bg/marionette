@@ -159,6 +159,11 @@ pub fn Ops(comptime Backend: type) type {
             return backend.resources.children.items[index];
         }
 
+        pub fn callerExiting(backend: *Backend) bool {
+            const child = callerChild(backend) orelse return false;
+            return child.exited or child.signal != null;
+        }
+
         /// The working directory of the calling task: its program's, or the
         /// root outside of a program.
         pub fn callerCwd(backend: *Backend) []const u8 {
@@ -307,12 +312,6 @@ pub fn Ops(comptime Backend: type) type {
                 .detect, .search, .path, .file => options.argv[0],
             };
             const program = findProgram(backend, name) orelse return error.FileNotFound;
-            const pid = backend.next_pid;
-            const pgid = if (options.pgid) |requested| if (requested == 0) pid else requested else callerGroup(backend);
-            // As setpgid(2) fails with EPERM, a child may join only a group
-            // that exists.
-            if (pgid != pid and !groupExists(backend, pgid)) return error.PermissionDenied;
-
             // Relative to the spawner's own working directory, as chdir in
             // the forked child resolves it. Checking that it exists can wait
             // on the disk, so the path lives in operation scratch, which the
@@ -322,6 +321,15 @@ pub fn Ops(comptime Backend: type) type {
                 .inherit, .dir => null,
             };
             defer if (cwd_scratch) |scratch| backend.freeOpScratch(scratch);
+
+            // checkedCwd can suspend. Resolve the group and allocate the PID
+            // only after it returns, with no more waits before publication.
+            if (!backend.processIsAlive()) return error.OperationUnsupported;
+            const pid = backend.next_pid;
+            const pgid = if (options.pgid) |requested| if (requested == 0) pid else requested else callerGroup(backend);
+            // As setpgid(2) fails with EPERM, a child may join only a group
+            // that exists.
+            if (pgid != pid and !groupExists(backend, pgid)) return error.PermissionDenied;
 
             const child = backend.allocator.create(Child) catch return error.SystemResources;
             child.* = .{
@@ -396,7 +404,7 @@ pub fn Ops(comptime Backend: type) type {
                 held.discarded_children.items.len + held.children.items.len + 1,
             ) catch return error.SystemResources;
             child.future = backend.io().concurrent(run, .{ backend, child }) catch return error.SystemResources;
-            child.task_id = backend.futureTaskId(child.future.any_future.?);
+            child.task_id = backend.detachProgramMain(child.future.any_future.?);
             backend.resources.children.appendAssumeCapacity(child);
             backend.next_pid += 1;
             backend.world.recordFields("io.process.spawn", &.{
@@ -421,8 +429,11 @@ pub fn Ops(comptime Backend: type) type {
             if (child.discarded) return code;
             // Its other tasks end, and its stdio, files, sockets, and locks
             // close, as its exit would.
-            backend.cancelProgramTasks(child.pid);
             backend.closeProgramHandles(child.pid);
+            // Hold the context and PID through workers' cancellation defers.
+            // The wait also covers helpers started by another worker.
+            backend.finishProgramTasks(child.pid);
+            if (!child.discarded) backend.closeProgramHandles(child.pid);
             return code;
         }
 

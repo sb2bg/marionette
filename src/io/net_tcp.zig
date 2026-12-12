@@ -231,7 +231,7 @@ pub fn Ops(comptime Backend: type) type {
             engine: *Engine,
             src: SocketHandle,
             connection: *Backend.ConnectionState,
-            data: [][]u8,
+            data: []const []u8,
             deadline: ?u64,
         ) (Io.net.Stream.Reader.Error || error{Timeout})!usize {
             while (true) {
