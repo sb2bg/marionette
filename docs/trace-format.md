@@ -211,6 +211,16 @@ print as `10.0.0.1:7000` or `[fd00::1]:7000`.
 - `network.model semantics=tcp_v1 address_model=per_host_v1
   timing=<linux|compressed> mss=<u64> send_buffer=<u64> receive_buffer=<u64>`
   once, when the network is composed.
+- With UDP enabled, `udp.model` records queue limits and the duplication
+  rate. `udp.bind` gives the local address. `udp.send` records the datagram
+  `id`, copy index, endpoints, payload length and nominal `deliver_at` for
+  each scheduled copy. `udp.deliver` sets `duplicate=true` on a second
+  delivery to the same socket. `udp.drop` records `loss`, `fault`,
+  `source_down`, `destination_down`, `in_flight_limit`, `queue_full`,
+  `unbound` or `peer`. Both delivery and drop carry `from` and `to`.
+  `udp.receive` records bytes copied, truncation and peeking. Deliveries
+  and receives include the handle and current packet and byte counts.
+  `udp.close` retires the handle from watchdog reconstruction.
 - `net.send pkt=<u64> from=<node> to=<node> src=<addr> dst=<addr>
   flags=<S|A|F|R...> seq=<u64> ack=<u64> len=<u64> wnd=<u64>
   deliver_at=<ns>`; a segment lost at send omits `deliver_at` and is followed by
@@ -237,7 +247,8 @@ print as `10.0.0.1:7000` or `[fd00::1]:7000`.
   and `network.fault_heal_all faults=<u64>` (with `scope=links` from
   `healLinks`).
 - `netstat.begin reason=<deadlock|check_failed|scenario_error|watchdog|...>`,
-  `netstat.listen`, `netstat.tcp`, `netstat.fault`, and `netstat.end`. A
+  `netstat.listen`, `netstat.tcp`, `netstat.fault`, optional `netstat.udp_summary`
+  and `netstat.udp` queue rows, and `netstat.end`. A
   watchdog failure's table carries `derived=trace`.
 - `io.net.lookup ... node=<node>` for a simulated host name, and
   `io.net.connect_timeout handle=<id> conn=<id>` when a `connect` deadline

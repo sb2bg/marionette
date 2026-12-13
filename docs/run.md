@@ -406,7 +406,8 @@ counts the effects an application could observe:
 - writes a crash lost, tore, or reordered, and lost metadata;
 - disk read and write errors, corrupt reads, and writes refused by a full
   disk;
-- network drops;
+- network drops and additional UDP copies delivered to the same socket.
+  Peer filtering and unbound UDP ports are excluded from fault coverage.
 - process kills;
 - injected allocation failures,
 - wall-clock jumps, suspends and drift changes that alter a host clock.

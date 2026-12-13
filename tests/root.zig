@@ -49,6 +49,7 @@ test {
 
 test {
     _ = @import("network_tcp.zig");
+    _ = @import("network_udp.zig");
 }
 
 test {

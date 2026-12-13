@@ -85,12 +85,27 @@ lives in the host's storage domain.
 | Process kill | Exact | The host's kernel closes each socket; the socket file stays. |
 | Disk crash | Abstracted | The domain's processes stop and their sockets vanish; the file survives only if the crash keeps it. |
 
+## Unicast UDP
+
+Experimental in 0.13. Set `.network.udp = .{}` on a configured network
+to enable the [datagram model](network.md#unicast-udp). By default a bind
+returns `ProtocolUnsupportedBySystem` and a datagram connect returns
+`SocketModeUnsupported`.
+
+| Surface | Classification | Simulated contract |
+| --- | --- | --- |
+| `bind` | Abstracted | IPv4 or IPv6 unicast, loopback, wildcard and port zero. Each family has a separate port table. TCP and UDP can bind the same port. |
+| `connect(.dgram)` | Abstracted | Immediate local bind with a fixed receive peer. The socket reports its local address. A `net_write` targets that peer. A `net_read` scatters one datagram and discards excess bytes. Use `Socket.receive` for empty messages and truncation flags. |
+| `send`, `sendManyTimeout` | Abstracted | An explicit destination selects the target for that send. Maximum payloads are 65,507 bytes for IPv4 and 65,527 for IPv6. Multi-send reports the accepted prefix and first error. |
+| `receive`, `receiveManyTimeout` | Abstracted | One or more complete packet boundaries, source addresses, zero-length packets, `flags.trunc` on a short buffer, and single-packet `peek`. Multiple replies share the caller's buffer in order. |
+| `Batch` and timeouts | Abstracted | Readiness follows arrivals, including empty packets. Timeout and cancellation leave queued data intact. Closing wakes direct and batch waiters. |
+| Queue and network loss | Abstracted | Silent drops, including unbound ports and rejected paths. No asynchronous ICMP errors, fragmentation or path MTU discovery. |
+| Other options | Unsupported | Broadcast, multicast, dual-stack binds, scoped IPv6 addresses, ancillary sends, send flags, receive flags except `peek`, connect timeouts and datagram `shutdown`. |
+
 ## Explicit Scope
 
-UDP, real DNS, keepalive, congestion control, Nagle's algorithm, urgent data,
-and broader socket-option parity are unsupported. They should be added only
-when a pinned system under test requires them. Binding a datagram socket
-returns `ProtocolUnsupportedBySystem`. Sending a file to a stream returns
+External DNS, keepalive, congestion control, Nagle's algorithm, urgent data
+and broader socket-option parity are unsupported. Sending a file to a stream returns
 `Unimplemented` to the standard writer, which then reads the file and writes
 its bytes.
 

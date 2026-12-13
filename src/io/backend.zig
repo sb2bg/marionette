@@ -1094,6 +1094,7 @@ pub const Backend = struct {
         /// Engine connection, when a network is configured. Without one the
         /// connection is an in-memory pipe to `peer`.
         tcp: ?u64 = null,
+        udp: bool = false,
         /// A Unix-domain stream: always an in-memory pipe, and it reports a
         /// closed peer as a host Unix socket does.
         unix: bool = false,
@@ -1301,6 +1302,10 @@ pub const Backend = struct {
             .userdata = self,
             .vtable = &sim_vtable,
         };
+    }
+
+    pub fn udpEngine(self: *const Backend) ?*network_module.internal.UdpEngine {
+        return network_module.internal.udpEngineFromControl(self.network_control);
     }
 
     /// The TCP-lite engine when the network runs `tcp_v1`.
@@ -1685,6 +1690,12 @@ pub const Backend = struct {
         reset_peer: bool,
     ) void {
         connection_state.closed = true;
+        if (connection_state.udp) {
+            self.udpEngine().?.close(@intCast(handle));
+            self.wakeConnection(handle, std.math.maxInt(usize));
+            self.wakeBatchWaiters(@intCast(handle));
+            return;
+        }
         if (connection_state.tcp) |id| {
             if (self.tcpEngine()) |engine| engine.close(id);
             self.wakeConnection(handle, std.math.maxInt(usize));
@@ -3113,11 +3124,8 @@ fn simFileMemoryMapCreate(userdata: ?*anyopaque, _: Io.File, _: Io.File.MemoryMa
     return error.AccessDenied;
 }
 
-/// Only stream sockets are modeled. Datagram sockets report an unsupported
-/// protocol instead of the fabricated `NetworkDown` of the standard stubs.
-fn simNetBindIp(userdata: ?*anyopaque, _: *const Io.net.IpAddress, _: Io.net.IpAddress.BindOptions) Io.net.IpAddress.BindError!Io.net.Socket {
-    backendFromUserdata(userdata).unmodeled("net_bind_datagram");
-    return error.ProtocolUnsupportedBySystem;
+fn simNetBindIp(userdata: ?*anyopaque, address: *const Io.net.IpAddress, options: Io.net.IpAddress.BindOptions) Io.net.IpAddress.BindError!Io.net.Socket {
+    return net_udp_ops.bind(backendFromUserdata(userdata), address.*, options);
 }
 
 /// Zero-copy file sends are not modeled. `Unimplemented` makes the standard
@@ -3922,10 +3930,15 @@ fn simCheckCancel(userdata: ?*anyopaque) Io.Cancelable!void {
 }
 
 const net_tcp_ops = net_tcp_module.Ops(Backend);
+const net_udp_ops = @import("net_udp.zig").Ops(Backend);
 
 fn streamReadReady(backend: *Backend, handle: SocketHandle) bool {
     const connection = backend.connection(handle) orelse return true;
     if (connection.closed) return true;
+    if (connection.udp) {
+        const engine = backend.udpEngine().?;
+        return engine.peer(@intCast(handle)) == null or engine.peek(@intCast(handle)) != null;
+    }
     if (connection.tcp != null) {
         const engine = backend.tcpEngine() orelse return true;
         return net_tcp_ops.readReady(engine, connection);
@@ -3948,6 +3961,7 @@ fn streamWriteReady(backend: *Backend, handle: SocketHandle, write: anytype) boo
 /// agree about immediate errors, empty writes and socket backpressure.
 fn simOperationReady(backend: *Backend, operation: Io.Operation) bool {
     return switch (operation) {
+        .net_receive => |op| net_udp_ops.receiveReady(backend, op),
         .net_read => |read| streamReadReady(backend, read.socket_handle),
         .net_write => |write| write.control.len != 0 or streamWriteReady(backend, write.socket_handle, write),
         .file_read_streaming => |read| if (backend.pipeEnd(read.file.handle)) |end|
@@ -3964,6 +3978,7 @@ fn simOperationReady(backend: *Backend, operation: Io.Operation) bool {
 
 fn batchHandle(operation: Io.Operation) ?u64 {
     return switch (operation) {
+        .net_receive => |op| @intCast(op.socket_handle),
         .net_read => |read| @intCast(read.socket_handle),
         .net_write => |write| @intCast(write.socket_handle),
         .file_read_streaming => |read| @intCast(read.file.handle),
@@ -4017,7 +4032,7 @@ fn simBatchAwait(backend: *Backend, batch: *Io.Batch, deadline: ?*const clocks_m
                 continue;
             };
             if (backend.connection(@intCast(handle))) |connection| {
-                if (connection.tcp == null and !connection.unix) return error.ConcurrencyUnavailable;
+                if (connection.tcp == null and !connection.udp and !connection.unix) return error.ConcurrencyUnavailable;
             } else if (backend.pipeEnd(@intCast(handle)) == null) return error.ConcurrencyUnavailable;
             watched = storage.submission.node.next;
         }
@@ -4094,14 +4109,8 @@ fn simOperate(userdata: ?*anyopaque, operation: Io.Operation) Io.Cancelable!Io.O
             },
         },
         .device_io_control => unreachable,
-        .net_receive => blk: {
-            backendFromUserdata(userdata).unmodeled("net_receive_datagram");
-            break :blk .{ .net_receive = .{ error.NetworkDown, 0 } };
-        },
-        .net_send => blk: {
-            backendFromUserdata(userdata).unmodeled("net_send_datagram");
-            break :blk .{ .net_send = .{ error.NetworkDown, 0 } };
-        },
+        .net_receive => |op| .{ .net_receive = try net_udp_ops.receive(backendFromUserdata(userdata), op) },
+        .net_send => |op| .{ .net_send = try net_udp_ops.send(backendFromUserdata(userdata), op) },
         .net_read => |read| blk: {
             const data_len = net_ops.simNetRead(userdata, read.socket_handle, read.data) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,

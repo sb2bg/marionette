@@ -17,6 +17,7 @@ const SocketHandle = Io.net.Socket.Handle;
 pub fn Ops(comptime Backend: type) type {
     return struct {
         const tcp_ops = net_tcp.Ops(Backend);
+        const udp_ops = @import("net_udp.zig").Ops(Backend);
         const file_ops = file_module.Ops(Backend);
 
         /// Accepted Unix sockets report the placeholder address that
@@ -221,9 +222,7 @@ pub fn Ops(comptime Backend: type) type {
             options: Io.net.IpAddress.ConnectOptions,
         ) Io.net.IpAddress.ConnectError!Io.net.Socket {
             if (options.mode == .dgram) {
-                // A host connects datagram sockets; the simulator does not.
-                backendFromUserdata(userdata).unmodeled("net_connect_datagram");
-                return error.SocketModeUnsupported;
+                return udp_ops.connect(backendFromUserdata(userdata), address.*, options);
             }
             if (options.mode != .stream) return error.SocketModeUnsupported;
             if (options.protocol) |protocol| {
@@ -340,6 +339,7 @@ pub fn Ops(comptime Backend: type) type {
                 backend.retireClosedNetHandleIfIdle(src);
                 return error.SocketUnconnected;
             }
+            if (connection.udp) return udp_ops.read(backend, src, connection, data);
             if (connection.tcp != null) {
                 return tcp_ops.read(backend, backend.tcpEngine().?, src, connection, data, null) catch |err| switch (err) {
                     error.Timeout => unreachable,
@@ -413,6 +413,7 @@ pub fn Ops(comptime Backend: type) type {
             const backend = backendFromUserdata(userdata);
             try takeCancel(backend);
             const connection = backend.connection(dest) orelse return error.SocketUnconnected;
+            if (connection.udp) return udp_ops.write(backend, dest, header, data, splat);
             if (connection.tcp != null) {
                 if (connection.closed) return error.SocketUnconnected;
                 return tcp_ops.write(backend, backend.tcpEngine().?, dest, connection, header, data, splat, null) catch |err| switch (err) {
@@ -505,6 +506,10 @@ pub fn Ops(comptime Backend: type) type {
             if (!backend.processIsAlive()) return error.NetworkDown;
             const connection = backend.connection(handle) orelse return error.SocketUnconnected;
             if (connection.closed) return error.SocketUnconnected;
+            if (connection.udp) {
+                backend.unmodeled("net_shutdown_datagram");
+                return error.Unexpected;
+            }
             if (connection.tcp != null) return tcp_ops.shutdown(backend, backend.tcpEngine().?, handle, connection, how);
             backend.world.record(
                 "io.net.shutdown handle={} how={s}",

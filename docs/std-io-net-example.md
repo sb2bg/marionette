@@ -150,8 +150,9 @@ with `addHostName`, so an unmodified `std.http.Client` can fetch
 `http://node0:<port>/`. Real DNS, `/etc/hosts`, and search domains are host
 state and fail with `error.UnknownHostName`.
 
-The boundary does not include datagrams, external host access, TLS,
-`sendmsg` / `recvmsg`, or preemptive OS-thread scheduling. Unix stream sockets
+[Unicast UDP](network.md#unicast-udp) is available separately by opt-in.
+External host access, TLS, ancillary data and preemptive OS-thread
+scheduling remain outside this example. Unix stream sockets
 are modeled within a host (see [Unix-Domain
 Streams](std-io-net-conformance.md#unix-domain-streams)). Unsupported vtable
 regions fail closed rather than silently using host I/O.

@@ -468,6 +468,7 @@ pub const net = struct {
     pub const AddressModel = network_module.AddressModel;
     pub const TimingProfile = network_module.TimingProfile;
     pub const TcpOptions = network_module.TcpOptions;
+    pub const UdpOptions = network_module.UdpOptions;
     pub const Fault = network_module.Fault;
     pub const FaultMode = network_module.FaultMode;
     pub const FaultKind = network_module.FaultKind;

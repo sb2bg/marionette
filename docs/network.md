@@ -53,6 +53,7 @@ revision fails with `IncompatibleNetworkModel`.
   the liveness transition;
 - `semantics`, `address_model`, and `timing` (see below);
 - `tcp`: per-socket send and receive buffer sizes and the segment size;
+- Set `udp` to `.{}` to enable [experimental unicast datagrams](#unicast-udp).
 - `path_capacity`: queued capacity per directed path for typed endpoints;
 - `storage` and `shared_storage_hosts`: the hosts' storage domains (see
   [Storage Domains](disk-fault-model.md#storage-domains)).
@@ -231,6 +232,64 @@ windows, retries, RTO, and owner, and every active fault. A watchdog failure
 appends a table reconstructed from the trace, since the killed worker cannot be
 asked. `control.network.recordNetstat(reason)` records one on demand.
 
+## Unicast UDP
+
+Enable datagrams in the harness. The application uses ordinary
+`std.Io.net` sockets. The default leaves datagram operations unsupported.
+
+```zig
+const sim = try world.simulate(.{ .network = .{
+    .nodes = 2,
+    .udp = .{ .duplicate_rate = .oneIn(10) },
+} });
+const a = (try sim.envForNode(0)).io();
+const b = (try sim.envForNode(1)).io();
+const src = mar.AnyNetworkControl.hostIp4(0, 0);
+const dst = mar.AnyNetworkControl.hostIp4(1, 5353);
+const client = try src.bind(a, .{ .mode = .dgram });
+defer client.close(a);
+const server = try dst.bind(b, .{ .mode = .dgram });
+defer server.close(b);
+try client.send(a, &server.address, "query");
+var buf: [512]u8 = undefined;
+const request = try server.receive(b, &buf);
+try server.send(b, &request.from, "answer");
+```
+
+IPv4 and IPv6 each have a UDP port space per host. A wildcard bind accepts
+the host's addresses in that family. The sender chooses a concrete source
+address for each destination. A connected socket selects its source up front
+and accepts replies only from the configured address and port.
+
+A cross-host send can produce two copies. Each copy samples loss and
+latency independently using `setLossiness`, `setLatency` and `degrade`.
+Jitter can reorder copies or successive sends on the same path. To force a
+specific order, send the first packet through a slow link, heal that fault
+and send again. The first packet retains its sampled delay. Same-host
+traffic bypasses link faults, latency and duplication.
+
+A drop or reject discards a packet at arrival. A hold delays it until the
+last covering hold expires or heals. Ties use nominal arrival then send
+order. A port lookup at arrival determines who receives a packet, even if
+the original socket closed or the application polls much later.
+
+`mar.net.UdpOptions` defaults to 4,096 in-flight copies across the network
+and 256 queued packets or 65,536 payload bytes per socket, whichever fills
+first. Each copy counts as one packet, including empty datagrams. If a
+limit would be exceeded, the new copy is discarded. A successful send
+only establishes local acceptance. The trace distinguishes queue pressure,
+an unbound port, peer filtering and link loss. Network summaries count
+each copy admitted to the fabric as a send. Fault coverage credits a
+duplicate only when both copies reach the same socket.
+
+The regression in `tests/network_udp.zig` uses Zig 0.17.1's
+`std.Io.net.HostName.DnsResponse` to decode two answers on a shared socket.
+It runs the same exchange on native and simulated loopback, then uses two
+simulated hosts to reproduce, reduce and replay a stale answer when the
+client checks only the source. Checking the transaction ID discards that
+reply. The responder is scripted and all DNS traffic stays local.
+See [UDP conformance](std-io-net-conformance.md#unicast-udp) for limits.
+
 ## Typed Endpoints
 
 `Endpoint(Message)` stays experimental. It sends typed values over per-path
@@ -270,12 +329,13 @@ Migration path: keep the protocol's state machine and its message type, add a
 codec, and carry the encoded messages over `std.Io.net` streams between
 `hostIp4` addresses. The codec and framing then run in production too, and
 partitions, slow links, and restarts exercise the application's real timeouts
-and reconnects. A future datagram transport will rebuild `Endpoint(Message)`
-under the same delivery contract once a pinned workload needs UDP.
+and reconnects. For a datagram protocol, use [unicast UDP](#unicast-udp)
+and handle possible duplicates and reordering in the protocol. Typed
+endpoints retain their own queues and at-most-once per-path FIFO contract.
 
 ## Limits
 
-The model does not provide UDP, real DNS, congestion control,
+The model does not provide external DNS, congestion control,
 Nagle's algorithm, keepalive, urgent data, or socket options beyond those
 listed in [`std.Io.net` Conformance](std-io-net-conformance.md). All hosts share a timeline with optional
 [per-host clocks](clocks.md). Each host has its own storage domain unless sharing is

@@ -30,6 +30,7 @@ candidate.
 
 | Surface | Why |
 | --- | --- |
+| Unicast UDP, `mar.net.UdpOptions` | Opt-in in 0.13. See [UDP conformance](std-io-net-conformance.md#unicast-udp) and the DNS matcher regression. |
 | `Endpoint(Message)`, `sim.borrowedEndpoint` | No wire, flow control, or lifecycle, under a declared delivery and ownership contract; see [Typed Endpoints](network.md#typed-endpoints). |
 | `World` and its fields and methods | The engine behind `Control`. Harnesses should not need it. |
 | `SimDisk`, `SimClock`, direct model operations | Simulator contracts and white-box tests. |

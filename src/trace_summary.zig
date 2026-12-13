@@ -58,6 +58,8 @@ pub const FaultCoverage = struct {
     disk_no_space_errors: u64 = 0,
     network_partitions: u64 = 0,
     network_drops: u64 = 0,
+    /// Additional copies delivered to the same UDP socket.
+    network_duplicates: u64 = 0,
     process_kills: u64 = 0,
     allocation_failures: u64 = 0,
     clock_changes: u64 = 0,
@@ -128,6 +130,13 @@ pub const FaultCoverage = struct {
             if (disrupts and (std.mem.eql(u8, kind, "isolate") or std.mem.eql(u8, kind, "cut"))) self.network_partitions += 1;
         } else if (std.mem.eql(u8, name, "network.drop") or std.mem.eql(u8, name, "net.drop")) {
             self.network_drops += 1;
+        } else if (std.mem.eql(u8, name, "udp.drop")) {
+            const reason = event.field("reason") orelse return error.InvalidTraceEvent;
+            // Filtering and an absent receiver are ordinary socket behavior.
+            if (!std.mem.eql(u8, reason, "unbound") and !std.mem.eql(u8, reason, "peer")) self.network_drops += 1;
+        } else if (std.mem.eql(u8, name, "udp.deliver")) {
+            const duplicate = event.field("duplicate") orelse return error.InvalidTraceEvent;
+            if (std.mem.eql(u8, duplicate, "true")) self.network_duplicates += 1;
         } else if (std.mem.eql(u8, name, "process.kill")) {
             // A disk crash restarts every process; those kills are part of
             // the crash, so a crash with nothing pending is a clean restart.
@@ -526,17 +535,17 @@ fn recordTime(summary: *Summary, event: ParsedEvent) !void {
 fn recordNetwork(summary: *Summary, event: ParsedEvent) !void {
     // Keep this parser in lockstep with the current network trace schema in
     // docs/network.md; missing required fields should surface as schema drift.
-    if (std.mem.eql(u8, event.name, "network.send") or std.mem.eql(u8, event.name, "net.send")) {
+    if (std.mem.eql(u8, event.name, "network.send") or std.mem.eql(u8, event.name, "net.send") or std.mem.eql(u8, event.name, "udp.send")) {
         summary.network_sends += 1;
         const from = try parseU16(event.field("from") orelse return error.InvalidTraceEvent);
         const to = try parseU16(event.field("to") orelse return error.InvalidTraceEvent);
         (try linkFor(summary, from, to)).sends += 1;
-    } else if (std.mem.eql(u8, event.name, "network.deliver") or std.mem.eql(u8, event.name, "net.deliver")) {
+    } else if (std.mem.eql(u8, event.name, "network.deliver") or std.mem.eql(u8, event.name, "net.deliver") or std.mem.eql(u8, event.name, "udp.deliver")) {
         summary.network_deliveries += 1;
         const from = try parseU16(event.field("from") orelse return error.InvalidTraceEvent);
         const to = try parseU16(event.field("to") orelse return error.InvalidTraceEvent);
         (try linkFor(summary, from, to)).deliveries += 1;
-    } else if (std.mem.eql(u8, event.name, "network.drop") or std.mem.eql(u8, event.name, "net.drop")) {
+    } else if (std.mem.eql(u8, event.name, "network.drop") or std.mem.eql(u8, event.name, "net.drop") or std.mem.eql(u8, event.name, "udp.drop")) {
         summary.network_drops += 1;
         const from = try parseU16(event.field("from") orelse return error.InvalidTraceEvent);
         const to = try parseU16(event.field("to") orelse return error.InvalidTraceEvent);
@@ -597,7 +606,7 @@ test "trace summary: summarizes run context and network events" {
         \\trace.network.drop_reason name=link_disabled count=1
         \\trace.network.link from=3 to=0 sends=1 deliveries=1 drops=0
         \\trace.network.link from=3 to=1 sends=0 deliveries=0 drops=1
-        \\trace.faults fired=true disk_crashes=0 crash_lost_writes=0 crash_torn_writes=0 crash_reordered_writes=0 crash_lost_metadata=0 disk_read_errors=0 disk_write_errors=0 disk_corrupt_reads=0 disk_no_space_errors=0 network_partitions=0 network_drops=1 process_kills=0 allocation_failures=0 clock_changes=0 timer_delays_drawn=0
+        \\trace.faults fired=true disk_crashes=0 crash_lost_writes=0 crash_torn_writes=0 crash_reordered_writes=0 crash_lost_metadata=0 disk_read_errors=0 disk_write_errors=0 disk_corrupt_reads=0 disk_no_space_errors=0 network_partitions=0 network_drops=1 network_duplicates=0 process_kills=0 allocation_failures=0 clock_changes=0 timer_delays_drawn=0
         \\
     , output);
 }

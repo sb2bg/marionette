@@ -20,6 +20,14 @@ const Listener = struct {
     addr: []const u8,
 };
 
+const Datagram = struct {
+    host: []const u8,
+    local: []const u8,
+    connected: []const u8,
+    packets: []const u8 = "0",
+    bytes: []const u8 = "0",
+};
+
 const ActiveFault = struct {
     id: []const u8,
     kind: []const u8,
@@ -43,6 +51,8 @@ pub fn append(allocator: std.mem.Allocator, out: *std.ArrayList(u8), trace: []co
     defer sockets.deinit(allocator);
     var listeners: std.ArrayList(Listener) = .empty;
     defer listeners.deinit(allocator);
+    var datagrams: std.StringArrayHashMapUnmanaged(Datagram) = .empty;
+    defer datagrams.deinit(allocator);
     var faults: std.ArrayList(ActiveFault) = .empty;
     defer faults.deinit(allocator);
     var saw_tcp = false;
@@ -92,6 +102,18 @@ pub fn append(allocator: std.mem.Allocator, out: *std.ArrayList(u8), trace: []co
                     break;
                 }
             }
+        } else if (std.mem.eql(u8, name, "udp.bind")) {
+            try datagrams.put(allocator, field(fields, "handle") orelse continue, .{
+                .host = field(fields, "node") orelse "?",
+                .local = field(fields, "local") orelse "?",
+                .connected = field(fields, "connected") orelse "?",
+            });
+        } else if (std.mem.eql(u8, name, "udp.close")) {
+            _ = datagrams.swapRemove(field(fields, "handle") orelse continue);
+        } else if (std.mem.eql(u8, name, "udp.deliver") or std.mem.eql(u8, name, "udp.receive")) {
+            const socket = datagrams.getPtr(field(fields, "handle") orelse continue) orelse continue;
+            socket.packets = field(fields, "packets") orelse "?";
+            socket.bytes = field(fields, "recv_q") orelse "?";
         } else if (std.mem.eql(u8, name, "network.fault")) {
             try faults.append(allocator, .{
                 .id = field(fields, "fault") orelse continue,
@@ -138,6 +160,12 @@ pub fn append(allocator: std.mem.Allocator, out: *std.ArrayList(u8), trace: []co
         try out.print(allocator, "event={} netstat.tcp conn={s} host={s} state={s} local={s} remote={s}\n", .{ event, socket.conn, socket.host, socket.state, socket.local, socket.remote });
         event += 1;
     }
+    for (datagrams.keys(), datagrams.values()) |handle, socket| {
+        try out.print(allocator, "event={} netstat.udp handle={s} host={s} local={s} connected={s} packets={s} recv_q={s}\n", .{
+            event, handle, socket.host, socket.local, socket.connected, socket.packets, socket.bytes,
+        });
+        event += 1;
+    }
     for (faults.items) |fault| {
         try out.print(allocator, "event={} netstat.fault fault={s} kind={s} mode={s}\n", .{ event, fault.id, fault.kind, fault.mode });
         event += 1;
@@ -173,4 +201,21 @@ test "netstat_trace: last socket states and active faults survive in the table" 
     try std.testing.expect(std.mem.indexOf(u8, out.items, "event=10 netstat.tcp conn=2 host=1 state=ESTABLISHED local=10.0.0.2:32768 remote=10.0.0.1:7000") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.items, "netstat.fault fault=1 kind=partition mode=drop") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.items, "fault=2") == null);
+}
+
+test "netstat_trace: watchdog retains unread UDP packets and skips retired sockets" {
+    const trace =
+        \\event=0 network.model semantics=tcp_v1
+        \\event=1 udp.bind handle=5 node=0 local=10.0.0.1:53 connected=false
+        \\event=2 udp.bind handle=6 node=1 local=10.0.0.2:5555 connected=true
+        \\event=3 udp.deliver handle=5 packets=2 recv_q=42
+        \\event=4 udp.receive handle=5 packets=1 recv_q=0
+        \\event=5 udp.close handle=6
+        \\
+    ;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(std.testing.allocator);
+    try std.testing.expectEqual(3, try append(std.testing.allocator, &out, trace, 6));
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "netstat.udp handle=5 host=0 local=10.0.0.1:53 connected=false packets=1 recv_q=0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "handle=6") == null);
 }

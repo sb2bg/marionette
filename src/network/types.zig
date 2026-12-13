@@ -25,7 +25,7 @@ pub const NetworkError = error{
     /// A directed path queue is at capacity.
     EventQueueFull,
     /// The network options specify an incompatible model revision or
-    /// invalid TCP limits.
+    /// invalid socket limits.
     InvalidNetworkModel,
     /// The fault mode is not supported by the configured network semantics.
     UnsupportedFaultMode,
@@ -71,6 +71,17 @@ pub const TcpOptions = struct {
     receive_buffer_bytes: usize = 64 * 1024,
     /// Maximum segment payload.
     mss: usize = 1460,
+};
+
+/// Experimental unicast datagrams. Both byte and packet limits apply per
+/// socket so even a stream of zero-length datagrams is bounded.
+pub const UdpOptions = struct {
+    receive_buffer_bytes: usize = 64 * 1024,
+    receive_queue_packets: usize = 256,
+    /// Shared by all hosts, including copies delayed by holds.
+    max_in_flight: usize = 4096,
+    /// Chance of a second independently delayed copy on cross-host sends.
+    duplicate_rate: env_module.BuggifyRate = .never(),
 };
 
 /// Validate a rate as a network-domain error (`error.InvalidRate`).
@@ -161,6 +172,8 @@ pub const SimNetworkOptions = struct {
     timing: TimingProfile = .linux,
     /// Socket buffers for `tcp_v1`.
     tcp: TcpOptions = .{},
+    /// Enable experimental UDP. Absent in stream-only configurations.
+    udp: ?UdpOptions = null,
     /// `network_semantic_version` the options were recorded under. Capsules
     /// carry it; replay rejects a capsule whose version differs. Leave it at
     /// its default.
@@ -201,6 +214,11 @@ pub const SimNetworkOptions = struct {
 
     pub fn validateModel(self: SimNetworkOptions) NetworkError!void {
         if (self.model_version != network_semantic_version) return error.InvalidNetworkModel;
+        if (self.udp) |udp| {
+            if (udp.receive_buffer_bytes == 0 or udp.receive_queue_packets == 0 or udp.max_in_flight == 0)
+                return error.InvalidNetworkModel;
+            try validateRate(udp.duplicate_rate);
+        }
         if (self.tcp.mss == 0 or self.tcp.send_buffer_bytes == 0 or self.tcp.receive_buffer_bytes == 0)
             return error.InvalidNetworkModel;
     }
@@ -227,6 +245,10 @@ pub const SimNetworkOptions = struct {
         try writer.write(self.timing);
         try writer.objectField("tcp");
         try writer.write(self.tcp);
+        if (self.udp) |udp| {
+            try writer.objectField("udp");
+            try writer.write(udp);
+        }
         try writer.objectField("model_version");
         try writer.write(self.model_version);
         // Missing on parse means `shared`, the layout before 0.11.
@@ -249,6 +271,7 @@ pub const SimNetworkOptions = struct {
         address_model: ?AddressModel = null,
         timing: TimingProfile = .linux,
         tcp: TcpOptions = .{},
+        udp: ?UdpOptions = null,
         // Legacy standalone options may omit the version. Zero is never a
         // valid replay version, even when decoded by the current build.
         model_version: u32 = 0,
@@ -275,6 +298,7 @@ pub const SimNetworkOptions = struct {
             .address_model = wire.address_model,
             .timing = wire.timing,
             .tcp = wire.tcp,
+            .udp = wire.udp,
             .model_version = wire.model_version,
             .storage = wire.storage,
             .shared_storage_hosts = wire.shared_storage_hosts,

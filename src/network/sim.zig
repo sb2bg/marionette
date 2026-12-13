@@ -8,6 +8,7 @@ const endpoint_module = @import("endpoint.zig");
 const env_module = @import("../env.zig");
 const faults_module = @import("faults.zig");
 const tcp_module = @import("tcp.zig");
+const udp_module = @import("udp.zig");
 const types = @import("types.zig");
 const World = @import("../world.zig").World;
 
@@ -64,6 +65,7 @@ const SharedRuntime = struct {
     registry: faults_module.Registry,
     /// The TCP-lite engine.
     tcp: *tcp_module.Engine,
+    udp: ?udp_module.Engine = null,
     /// Fault mirroring the automatic partition under `tcp_v1`.
     auto_partition_fault: ?u64 = null,
 
@@ -131,7 +133,7 @@ const SharedRuntime = struct {
         });
         runtime.tcp = engine;
         errdefer engine.deinit();
-        try world.registerTeardown(runtime, deinitSharedRuntime);
+        if (options.udp) |udp| runtime.udp = .{ .network = engine, .options = udp };
         try world.record("network.model semantics={s} address_model={s} timing={s} mss={} send_buffer={} receive_buffer={}", .{
             @tagName(options.semantics),
             @tagName(runtime.address_model),
@@ -140,6 +142,12 @@ const SharedRuntime = struct {
             options.tcp.send_buffer_bytes,
             options.tcp.receive_buffer_bytes,
         });
+        if (options.udp) |udp| try world.record("udp.model receive_bytes={} receive_packets={} max_in_flight={} duplicate_rate={}/{}", .{
+            udp.receive_buffer_bytes,     udp.receive_queue_packets,      udp.max_in_flight,
+            udp.duplicate_rate.numerator, udp.duplicate_rate.denominator,
+        });
+        // Publish the teardown only once all fallible setup has succeeded.
+        try world.registerTeardown(runtime, deinitSharedRuntime);
         return runtime;
     }
 
@@ -150,6 +158,7 @@ const SharedRuntime = struct {
     };
 
     fn deinit(self: *SharedRuntime, allocator: std.mem.Allocator) void {
+        if (self.udp) |*udp| udp.deinit();
         self.tcp.deinit();
         allocator.destroy(self.tcp);
         self.registry.deinit();
@@ -301,20 +310,21 @@ const SharedRuntime = struct {
     /// hold, partition or destination. The registry still contains timed
     /// faults here, so a long advance can resolve packets on either side
     /// of an expiry without adding a scheduler tick for every packet.
-    fn settleTyped(self: *SharedRuntime) ControlError!void {
+    fn settleArrivals(self: *SharedRuntime) ControlError!void {
+        if (self.udp) |*udp| udp.pump();
         for (self.typed_runtimes.items) |runtime| try runtime.settle(runtime.ptr);
     }
 
     fn setNode(self: *SharedRuntime, node: NodeId, up: bool) !void {
         try self.validateNode(node);
-        try self.settleTyped();
+        try self.settleArrivals();
         self.down_nodes[@intCast(node)] = !up;
         try self.world.record("network.node node={} up={}", .{ node, up });
     }
 
     fn setLink(self: *SharedRuntime, from: NodeId, to: NodeId, enabled: bool) !void {
         const index = try self.pathIndex(from, to);
-        try self.settleTyped();
+        try self.settleArrivals();
         const link = &self.links[index];
         link.manual_enabled = enabled;
         try self.world.record("network.link from={} to={} enabled={}", .{ from, to, enabled });
@@ -400,6 +410,7 @@ const SharedRuntime = struct {
     fn registryChanged(self: *SharedRuntime) void {
         for (self.links, 0..) |*link, index| link.fault_blocked = self.registry.blocks(index);
         self.tcp.faultsChanged();
+        if (self.udp) |*udp| udp.faultsChanged();
         self.wakeStreamWaiters();
     }
 
@@ -407,7 +418,7 @@ const SharedRuntime = struct {
         try self.validateNodes(left);
         try self.validateNodes(right);
         try self.validateFaultOptions(options);
-        try self.settleTyped();
+        try self.settleArrivals();
         try self.world.record("network.partition left_count={} right_count={}", .{ left.len, right.len });
         var paths = try self.registry.emptyPaths();
         var paths_owned = true;
@@ -427,7 +438,7 @@ const SharedRuntime = struct {
     fn isolate(self: *SharedRuntime, node: NodeId, options: FaultOptions) !Fault {
         try self.validateNode(node);
         try self.validateFaultOptions(options);
-        try self.settleTyped();
+        try self.settleArrivals();
         var paths = try self.registry.emptyPaths();
         var paths_owned = true;
         errdefer if (paths_owned) paths.deinit(self.world.allocator);
@@ -445,7 +456,7 @@ const SharedRuntime = struct {
     fn cut(self: *SharedRuntime, from: NodeId, to: NodeId, options: FaultOptions) !Fault {
         const index = try self.pathIndex(from, to);
         try self.validateFaultOptions(options);
-        try self.settleTyped();
+        try self.settleArrivals();
         var paths = try self.registry.emptyPaths();
         var paths_owned = true;
         errdefer if (paths_owned) paths.deinit(self.world.allocator);
@@ -476,7 +487,7 @@ const SharedRuntime = struct {
 
     fn healFault(self: *SharedRuntime, fault: Fault) !void {
         if (self.registry.find(fault.id) == null) return error.FaultNotActive;
-        try self.settleTyped();
+        try self.settleArrivals();
         for (self.links) |*link| {
             if (link.link_fault == fault.id) {
                 link.link_fault = null;
@@ -550,7 +561,7 @@ const SharedRuntime = struct {
 
         const until = self.world.now() + duration_ns;
         const link = &self.links[try self.pathIndex(from, to)];
-        try self.settleTyped();
+        try self.settleArrivals();
         link.clogged_until = @max(link.clogged_until, until);
         link.auto_clog_schedule = .pending;
         try self.world.record(
@@ -563,7 +574,7 @@ const SharedRuntime = struct {
     fn unclog(self: *SharedRuntime, from: NodeId, to: NodeId) !void {
         const link = &self.links[try self.pathIndex(from, to)];
         const active = link.clogged_until > self.world.now();
-        try self.settleTyped();
+        try self.settleArrivals();
         link.clogged_until = 0;
         link.auto_clog_schedule = .pending;
         try self.world.record("network.unclog from={} to={} active={}", .{ from, to, active });
@@ -572,7 +583,7 @@ const SharedRuntime = struct {
     }
 
     fn unclogAll(self: *SharedRuntime) !void {
-        try self.settleTyped();
+        try self.settleArrivals();
         const clogged_count = self.cloggedLinkCount();
         for (self.links) |*link| {
             link.clogged_until = 0;
@@ -584,7 +595,7 @@ const SharedRuntime = struct {
     }
 
     fn heal(self: *SharedRuntime) !void {
-        try self.settleTyped();
+        try self.settleArrivals();
         const disabled_count = self.disabledLinkCount();
         const down_count = self.downNodeCount();
         const clogged_count = self.cloggedLinkCount();
@@ -612,7 +623,7 @@ const SharedRuntime = struct {
     }
 
     fn healLinks(self: *SharedRuntime) !void {
-        try self.settleTyped();
+        try self.settleArrivals();
         const disabled_count = self.disabledLinkCount();
         for (self.links) |*link| {
             link.manual_enabled = true;
@@ -635,7 +646,7 @@ const SharedRuntime = struct {
 
     fn restoreCoreLiveness(self: *SharedRuntime, core: []const NodeId) !void {
         try self.validateNodes(core);
-        try self.settleTyped();
+        try self.settleArrivals();
         const now_ns = self.world.now();
         var restored_links: usize = 0;
         var cleared_clogs: usize = 0;
@@ -671,7 +682,7 @@ const SharedRuntime = struct {
     }
 
     fn expireDeterministicFaults(self: *SharedRuntime) !void {
-        try self.settleTyped();
+        try self.settleArrivals();
         const now_ns = self.world.now();
         for (self.links, 0..) |*link, index| {
             if (link.clogged_until == 0 or link.clogged_until > now_ns) continue;
@@ -725,7 +736,11 @@ const SharedRuntime = struct {
 
     /// Earliest network event the scheduler should advance time for.
     fn nextEssentialEventAt(self: *SharedRuntime) ?clock_module.Timestamp {
-        return self.tcp.nextEssentialEventAt();
+        const next = self.tcp.nextEssentialEventAt();
+        if (self.udp) |*udp| {
+            if (udp.nextEventAt()) |at| return minOptionalTimestamp(next, at);
+        }
+        return next;
     }
 
     fn fireDueAutoClogs(self: *SharedRuntime) !void {
@@ -933,6 +948,11 @@ const SharedRuntime = struct {
         if (self.registry.nextExpiryAfter(self.world.now(), end_ns)) |expiry| {
             next = minOptionalTimestamp(next, expiry);
         }
+        if (self.udp) |*udp| {
+            if (udp.nextEventAt()) |at| {
+                if (at > self.world.now() and at <= end_ns) next = minOptionalTimestamp(next, at);
+            }
+        }
         if (self.tcp.nextEventBeforeOrAt(end_ns)) |event_at| next = minOptionalTimestamp(next, event_at);
         const auto_partition_at_ns = switch (self.auto_partition_schedule) {
             .at => |value| value,
@@ -1101,7 +1121,9 @@ fn sharedControlAddHostName(ptr: *anyopaque, name: []const u8, node: NodeId) Con
 
 fn sharedControlRecordNetstat(ptr: *anyopaque, reason: []const u8) ControlError!void {
     const shared = sharedControl(ptr);
-    try shared.tcp.recordNetstat(reason);
+    try shared.tcp.beginNetstat(reason);
+    if (shared.udp) |*udp| try udp.recordNetstat();
+    try shared.world.record("netstat.end reason={s}", .{reason});
 }
 
 fn sharedControlNextEssentialEventAt(ptr: *anyopaque) ?clock_module.Timestamp {
@@ -1190,6 +1212,11 @@ pub fn endpointFromControl(comptime Payload: type, control: AnyNetworkControl, n
 pub fn attachTcpNotifierFromControl(control: AnyNetworkControl, notifier: tcp_module.Notifier) void {
     const shared = sharedFromControl(control) orelse return;
     shared.tcp.notifier = notifier;
+}
+
+pub fn udpEngineFromControl(control: AnyNetworkControl) ?*udp_module.Engine {
+    const shared = sharedFromControl(control) orelse return null;
+    return if (shared.udp) |*udp| udp else null;
 }
 
 pub fn tcpEngineFromControl(control: AnyNetworkControl) ?*tcp_module.Engine {

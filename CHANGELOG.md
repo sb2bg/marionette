@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased (0.13.0)
+
+- **Experimental UDP.** Set `.network.udp = .{}` on a simulated network
+  for unicast datagrams, bounded receive queues, connected peer filtering,
+  batch I/O, cancellation and timeouts. Cross-host copies can be lost,
+  duplicated or reordered. `FaultCoverage.network_duplicates` counts
+  extra deliveries to the same socket. The DNS regression reduces and
+  replays a stale answer using Zig's standard decoder.
+- **Bounded histories.** `mar.testing.Histories` enumerates short action
+  sequences with stable case indices, reruns and disjoint shards.
+- **Breaking change to network replay.** Model revision 7 resets late TCP
+  data after close even when the peer window stalls FIN. Use the pinned
+  0.12 build to replay revision 6 capsules. Leave the model revision at
+  its default for new runs.
+
 ## v0.12.0 - 2026-12-13
 
 - **Replay and diagnostics.** Passing and failing reports own their clock

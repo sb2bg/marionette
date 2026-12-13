@@ -507,21 +507,21 @@ pub const Engine = struct {
         return null;
     }
 
-    fn isLoopback(address: IpAddress) bool {
+    pub fn isLoopback(address: IpAddress) bool {
         return switch (address) {
             .ip4 => |ip4| ip4.bytes[0] == 127,
             .ip6 => |ip6| ip6.isLoopBack(),
         };
     }
 
-    fn isUnspecified(address: IpAddress) bool {
+    pub fn isUnspecified(address: IpAddress) bool {
         return switch (address) {
             .ip4 => |ip4| std.mem.allEqual(u8, &ip4.bytes, 0),
             .ip6 => |ip6| std.mem.allEqual(u8, &ip6.bytes, 0),
         };
     }
 
-    fn sameIp(a: IpAddress, b: IpAddress) bool {
+    pub fn sameIp(a: IpAddress, b: IpAddress) bool {
         return switch (a) {
             .ip4 => |x| switch (b) {
                 .ip4 => |y| std.mem.eql(u8, &x.bytes, &y.bytes),
@@ -534,11 +534,11 @@ pub const Engine = struct {
         };
     }
 
-    fn sameFamily(a: IpAddress, b: IpAddress) bool {
+    pub fn sameFamily(a: IpAddress, b: IpAddress) bool {
         return std.meta.activeTag(a) == std.meta.activeTag(b);
     }
 
-    fn sameEndpoint(a: IpAddress, b: IpAddress) bool {
+    pub fn sameEndpoint(a: IpAddress, b: IpAddress) bool {
         return sameIp(a, b) and a.getPort() == b.getPort();
     }
 
@@ -550,7 +550,7 @@ pub const Engine = struct {
     }
 
     /// The host owning `address`, if any host does.
-    fn hostOwning(self: *const Engine, address: IpAddress) ?NodeId {
+    pub fn hostOwning(self: *const Engine, address: IpAddress) ?NodeId {
         switch (address) {
             .ip4 => |ip4| {
                 if (ip4.bytes[0] != 10) return null;
@@ -569,7 +569,7 @@ pub const Engine = struct {
     }
 
     /// Whether `host` may bind `address` (unspecified, loopback, or its own).
-    fn hostMayBind(self: *const Engine, host: NodeId, address: IpAddress) bool {
+    pub fn hostMayBind(self: *const Engine, host: NodeId, address: IpAddress) bool {
         if (isUnspecified(address) or isLoopback(address)) return true;
         return self.hostOwning(address) == host;
     }
@@ -1862,8 +1862,8 @@ pub const Engine = struct {
         return self.connections.get(id);
     }
 
-    /// Record a `netstat` table of sockets and held packets into the trace.
-    pub fn recordNetstat(self: *Engine, reason: []const u8) !void {
+    /// Begin the network table with stream sockets and shared link faults.
+    pub fn beginNetstat(self: *Engine, reason: []const u8) !void {
         const world_ptr = self.world();
         try world_ptr.record("netstat.begin reason={s} now_ns={} listeners={} connections={} in_flight={} held={}", .{
             reason,
@@ -1907,7 +1907,6 @@ pub const Engine = struct {
                 fault.until_ns orelse 0,
             });
         }
-        try world_ptr.record("netstat.end reason={s}", .{reason});
     }
 
     fn inFlightSegments(self: *const Engine) usize {

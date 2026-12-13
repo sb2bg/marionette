@@ -10,15 +10,11 @@ Marionette should make failures in Zig systems code reproducible, explainable,
 and reducible while keeping application code shaped around `std.Io` and narrow
 application-owned capabilities.
 
-## 0.12 release qualification
-
-Track concrete regressions in `SIMULATOR_FINDINGS.md`.
-Require regression tests for the review's ownership, replay, recovery,
-deadline and transport cases. Keep the real-workload validations, campaign
-interruption and resume checks, evidence budgets and build matrix green.
-Keep experimental surfaces separate from the candidate API in `docs/stability.md`.
-
 ## 0.13
+
+Keep the 0.12 regression suite, real workloads, campaign interruption
+and resume checks, evidence budgets and build matrix green. Classify new
+surfaces in `docs/stability.md`.
 
 1. **Explore short histories.** Enumerate sequences of two or three mutations
    plus sync, crash, close or cancellation at each boundary. Start with rename
@@ -31,13 +27,11 @@ Keep experimental surfaces separate from the candidate API in `docs/stability.md
    misses, effective fault coverage, distinct failures, reduction cost and
    replay success. Keep the pinned workloads and add downstream raftz and
    Jig examples when available.
-3. **UDP with a pinned application.** Start with one unicast workload that
-   uses the production codec, such as a DNS client or retrying datagram service.
-   Require bind, source addresses, connected peer filtering, empty datagrams,
-   truncation, queue limits, batch, cancellation and timeouts. Model loss,
-   duplication and reordering explicitly. Preserve typed endpoints' at-most-once
-   per-path FIFO and queue contract when sharing delivery machinery. A broken
-   request matcher or duplicate handler should produce a reduced replay.
+3. **Qualify experimental UDP.** Keep the DNS matcher regression and
+   reduced replay green on macOS and Linux. Extend native comparisons
+   to the socket edge cases used by the next downstream adopter. Require
+   a concrete workload before expanding beyond unicast. Preserve typed
+   endpoints' at-most-once per-path FIFO and queue contract.
 4. **Windows build.** Resolve the open full-root compile finding or scope the
    supported matrix explicitly. A fiber-only build does not qualify the package.
 
@@ -213,8 +207,8 @@ typed delivery contract.
 
 UDP, Unix sockets, richer DNS, new storage profiles, extension hooks, and wider
 protocol surfaces require evidence from a pinned SUT or concrete adopter. Unix
-stream sockets had one in Jig and landed in 0.11 as Experimental; UDP, planned
-for 0.13, lands with a pinned datagram workload.
+stream sockets had one in Jig and landed in 0.11 as Experimental. The
+experimental UDP workload uses Zig 0.17.1's DNS response parser.
 Graphical debugging, DPOR, and scheduler rewrites wait for mature artifacts or
 measurement.
 
