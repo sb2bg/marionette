@@ -34,6 +34,7 @@ candidate.
 | `World` and its fields and methods | The engine behind `Control`. Harnesses should not need it. |
 | `SimDisk`, `SimClock`, direct model operations | Simulator contracts and white-box tests. |
 | `SimProfile` | Awaits workload evidence. |
+| `mar.testing.Histories` | New in 0.13. See [Bounded Histories](run.md#bounded-histories). |
 | `mar.testing.Seeds` | Becomes a candidate once Jig has moved to it, which counts toward independent usability. |
 | Unix-domain stream sockets, `SimulateOptions.unix_stream_buffer_bytes` | Jig is the pinned validation. A full backlog refuses; see [Unix-Domain Streams](std-io-net-conformance.md#unix-domain-streams). |
 | Simulated child processes: `sim.installPrograms`, `sim.signal`, `sim.inheritedOutput`, `mar.process.{Program,Signal,SignalTarget,supported}` | No `exe = .file` or `start_suspended`, no Windows or WASI hosts; see [Child Processes](api.md#child-processes). |

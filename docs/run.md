@@ -320,6 +320,38 @@ Indices are zero-based; a zero worker count or an index outside the worker
 count returns `InvalidSeedShard`. Empty shards succeed without running a case.
 `FuzzOptions.rerun` still runs the requested exact seed, regardless of shard.
 
+## Bounded Histories
+
+Use `mar.testing.Histories` to try every short sequence from an ordered
+list of operations. For a harness with `.Input = []const Op`, start a fresh
+run for each case. The scenario reads the sequence with `H.input()`.
+
+```zig
+const Op = enum { write, sync, crash };
+var cases = try mar.testing.Histories(Op, 3).init(&.{ .write, .sync, .crash }, .{});
+while (cases.next()) |case| {
+    var report = try H.run(allocator, .{ .input = case.steps });
+    defer report.deinit();
+    if (report == .failed) return error.HistoryFailed;
+}
+```
+
+This visits 40 cases, starting with the empty sequence, then one, two and
+three operations in list order. Set `.min_steps = 3` for just the 27 triples.
+Each list position is a choice, including duplicates. Keep the list alive and
+unchanged. The iterator owns the step buffer and reuses it on `next()` and
+`at(index)`. The harness records the concrete input in the report, so a
+saved capsule still replays after the iterator advances.
+
+Use `.shard = .{ .index = 1, .count = 4 }` for global indices 1, 5, 9 and
+so on. `cases.total` is the global count and `cases.count()` is the number
+assigned to this worker. `.rerun = index` selects one global case even on a
+different worker. `at(index)` looks up a global case without moving the cursor.
+Keep the list order and minimum depth fixed when sharing indices. Invalid
+bounds, an empty list, a bad shard, an out-of-range rerun or a count above
+`u64` fail at initialization. This enumerates operation sequences only.
+Scheduling and faults still follow the run configuration.
+
 ## Fuzz Input
 
 Seeds explore at random. `std.testing.fuzz` explores with coverage feedback:

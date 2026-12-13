@@ -550,9 +550,10 @@ pub const crash = struct {
     pub const host_attribute = @import("run.zig").crash_host_attribute;
 };
 
-/// Seed loops for plain `test` blocks that drive `std.Io` directly.
+/// Deterministic seed loops, bounded action histories and fuzz inputs.
 pub const testing = struct {
     pub const Seeds = testing_module.Seeds;
+    pub const Histories = @import("histories.zig").Histories;
     pub const fuzzDecisions = testing_module.fuzzDecisions;
 };
 
