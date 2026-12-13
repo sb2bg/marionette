@@ -1348,8 +1348,11 @@ pub const Engine = struct {
             return;
         }
         switch (conn.state) {
-            .established => {},
-            .fin_wait_1, .fin_wait_2 => if (conn.orphan or conn.read_shutdown) {
+            // A full peer window can leave a FIN queued behind unsent
+            // bytes in ESTABLISHED. Use the application's shutdown state
+            // even before the FIN goes on the wire. Receive-only shutdown
+            // still acknowledges and discards incoming data.
+            .established, .fin_wait_1, .fin_wait_2 => if (conn.orphan or (conn.read_shutdown and conn.fin_queued)) {
                 // New data for a socket that can no longer read it: Linux
                 // resets the connection (TCPAbortOnData), so the peer's
                 // write fails after one round trip.

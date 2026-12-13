@@ -64,7 +64,8 @@ test "23 missing network model version must not attest to today's model" {
     defer r.deinit();
     const good = try mar.ReplayCapsule.encode(t.allocator, &r, identity);
     defer t.allocator.free(good);
-    const bad = try std.mem.replaceOwned(u8, t.allocator, good, ",\"model_version\":6", "");
+    const model = std.fmt.comptimePrint(",\"model_version\":{d}", .{mar.net.semantic_version});
+    const bad = try std.mem.replaceOwned(u8, t.allocator, good, model, "");
     defer t.allocator.free(bad);
     try t.expect(!std.mem.eql(u8, good, bad));
     try t.expectError(error.IncompatibleNetworkModel, mar.ReplayCapsule.decode(t.allocator, bad));

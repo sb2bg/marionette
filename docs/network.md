@@ -36,7 +36,9 @@ Model version 6 (0.12) bounds Unix-domain stream buffers, so a write to a
 full buffer waits for the reader. It resolves typed messages at their
 effective arrival time and resets TCP connections closed with unread
 data after a send shutdown.
-Capsules recorded under earlier versions, including 0.11.0's version 5,
+Model version 7 (0.13) resets new TCP data after close or shutdown of
+both halves even while a full peer window holds up the `FIN`.
+Capsules recorded under earlier versions, including 0.12.0's version 6,
 require their pinned build.
 
 ## Topology

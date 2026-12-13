@@ -477,7 +477,8 @@ test "tcp_v1: capsules record the network model and replay exactly" {
     const bytes = try mar.ReplayCapsule.encode(std.testing.allocator, &report, identity);
     defer std.testing.allocator.free(bytes);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\"semantics\":\"tcp_v1\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"model_version\":6") != null);
+    const model = std.fmt.comptimePrint("\"model_version\":{d}", .{mar.net.semantic_version});
+    try std.testing.expect(std.mem.indexOf(u8, bytes, model) != null);
 
     var capsule = try mar.ReplayCapsule.decode(std.testing.allocator, bytes);
     defer capsule.deinit();
@@ -486,8 +487,9 @@ test "tcp_v1: capsules record the network model and replay exactly" {
     defer replay.deinit();
     try std.testing.expect(replay == .passed);
 
-    inline for (.{ "\"model_version\":1", "\"model_version\":2", "\"model_version\":3", "\"model_version\":4", "\"model_version\":5" }) |old_model| {
-        const changed = try std.mem.replaceOwned(u8, std.testing.allocator, bytes, "\"model_version\":6", old_model);
+    inline for (1..mar.net.semantic_version) |old| {
+        const old_model = std.fmt.comptimePrint("\"model_version\":{d}", .{old});
+        const changed = try std.mem.replaceOwned(u8, std.testing.allocator, bytes, model, old_model);
         defer std.testing.allocator.free(changed);
         try std.testing.expectError(error.IncompatibleNetworkModel, mar.ReplayCapsule.decode(std.testing.allocator, changed));
     }
@@ -853,4 +855,81 @@ test "tcp_v1: repeated output can exceed usize while the send buffer accepts a p
     var bytes: [5]u8 = undefined;
     try std.testing.expectEqual(bytes.len, try read(pair.server_io, pair.server, &bytes));
     try std.testing.expectEqualStrings("abcdc", &bytes);
+}
+
+const Traffic = enum { send, drain };
+const Teardown = enum { close, both, send_recv, recv_send, send, recv };
+
+fn lateData(steps: []const Traffic, how: Teardown) !void {
+    var world = try newWorld(13);
+    defer world.deinit();
+    var pair = try Pair.init(&world, .{
+        .nodes = 2,
+        .tcp = .{ .mss = 1, .send_buffer_bytes = 8, .receive_buffer_bytes = 1 },
+    });
+    defer pair.listener.deinit(pair.server_io);
+    defer pair.client.close(pair.client_io);
+    var open = true;
+    defer if (open) pair.server.close(pair.server_io);
+
+    // A one-byte receive window can leave a FIN queued behind unsent
+    // bytes. The peer may also reopen it before the application closes.
+    var pending: usize = 0;
+    for (steps) |step| {
+        switch (step) {
+            .send => {
+                try writeAll(pair.server_io, pair.server, "s");
+                pending += 1;
+            },
+            .drain => if (pending > 0) {
+                var byte: [1]u8 = undefined;
+                try std.testing.expectEqual(1, try read(pair.client_io, pair.client, &byte));
+                try std.testing.expectEqualStrings("s", &byte);
+                pending -= 1;
+            },
+        }
+        try pair.sim.control.runFor(50 * ms);
+    }
+    switch (how) {
+        .close => {
+            pair.server.close(pair.server_io);
+            open = false;
+        },
+        .both => try pair.server.shutdown(pair.server_io, .both),
+        .send_recv, .recv_send => {
+            try pair.server.shutdown(pair.server_io, if (how == .send_recv) .send else .recv);
+            try pair.server.shutdown(pair.server_io, if (how == .send_recv) .recv else .send);
+        },
+        .send => try pair.server.shutdown(pair.server_io, .send),
+        .recv => try pair.server.shutdown(pair.server_io, .recv),
+    }
+
+    try writeAll(pair.client_io, pair.client, "x");
+    try pair.sim.control.runFor(10 * ms);
+    const next_write = writeAll(pair.client_io, pair.client, "y");
+    switch (how) {
+        .send, .recv => {
+            try next_write;
+            var byte: [1]u8 = undefined;
+            const n = try read(pair.server_io, pair.server, &byte);
+            try std.testing.expectEqual(@as(usize, @intFromBool(how == .send)), n);
+            if (n != 0) try std.testing.expectEqualStrings("x", &byte);
+        },
+        else => try std.testing.expectError(error.ConnectionResetByPeer, next_write),
+    }
+}
+
+test "tcp_v1: late data after teardown depends on open halves even with a blocked FIN" {
+    if (!fibers) return error.SkipZigTest;
+    var cases = try mar.testing.Histories(Traffic, 3).init(std.enums.values(Traffic), .{});
+    while (cases.next()) |case| {
+        for (std.enums.values(Teardown)) |how| {
+            errdefer {
+                var buf: [256]u8 = undefined;
+                const msg = std.fmt.bufPrint(&buf, "tcp history {d} {s} {any}\n", .{ case.index, @tagName(how), case.steps }) catch unreachable;
+                std.Io.File.stderr().writeStreamingAll(std.testing.io, msg) catch {};
+            }
+            try lateData(case.steps, how);
+        }
+    }
 }
