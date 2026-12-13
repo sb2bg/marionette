@@ -24,8 +24,8 @@ pub const NetworkError = error{
     InvalidRate,
     /// A directed path queue is at capacity.
     EventQueueFull,
-    /// The network options name an unsupported combination of semantics
-    /// and address model.
+    /// The network options specify an incompatible model revision or
+    /// invalid TCP limits.
     InvalidNetworkModel,
     /// The fault mode is not supported by the configured network semantics.
     UnsupportedFaultMode,
@@ -200,6 +200,7 @@ pub const SimNetworkOptions = struct {
     }
 
     pub fn validateModel(self: SimNetworkOptions) NetworkError!void {
+        if (self.model_version != network_semantic_version) return error.InvalidNetworkModel;
         if (self.tcp.mss == 0 or self.tcp.send_buffer_bytes == 0 or self.tcp.receive_buffer_bytes == 0)
             return error.InvalidNetworkModel;
     }

@@ -39,7 +39,10 @@ data after a send shutdown.
 Model version 7 (0.13) resets new TCP data after close or shutdown of
 both halves even while a full peer window holds up the `FIN`.
 Capsules recorded under earlier versions, including 0.12.0's version 6,
-require their pinned build.
+require their pinned build. Leave `SimNetworkOptions.model_version` at its
+default. A new simulation with another revision fails with `InvalidNetworkModel`.
+Encoding a report, decoding, replaying or reducing a capsule with a stale
+revision fails with `IncompatibleNetworkModel`.
 
 ## Topology
 

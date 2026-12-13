@@ -421,3 +421,28 @@ test "replay capsule: missing format, version and provenance never acquire local
         try std.testing.expectError(error.MissingField, mar.ReplayCapsule.decode(allocator, incomplete));
     }
 }
+
+test "a stale network revision cannot label a new run, report or replay" {
+    const allocator = std.testing.allocator;
+    const H = mar.Harness(.{ .init = App.init, .scenario = App.scenario });
+    const stale = mar.net.semantic_version - 1;
+    var world = try mar.World.init(allocator, .{ .seed = 13 });
+    defer world.deinit();
+    try std.testing.expectError(error.InvalidNetworkModel, world.simulate(.{
+        .network = .{ .nodes = 1, .model_version = stale },
+    }));
+    _ = try world.simulate(.{ .network = .{ .nodes = 1 } });
+
+    var report = try H.run(allocator, .{ .simulate = .{ .network = .{ .nodes = 1 } } });
+    defer report.deinit();
+    const bytes = try mar.ReplayCapsule.encode(allocator, &report, identity);
+    defer allocator.free(bytes);
+    report.passed.simulate_options.network.?.model_version = stale;
+    try std.testing.expectError(error.IncompatibleNetworkModel, mar.ReplayCapsule.encode(allocator, &report, identity));
+
+    var capsule = try mar.ReplayCapsule.decode(allocator, bytes);
+    defer capsule.deinit();
+    capsule.parsed.value.simulate.network.?.model_version = stale;
+    try std.testing.expectError(error.IncompatibleNetworkModel, H.replay(allocator, &capsule, identity));
+    try std.testing.expectError(error.IncompatibleNetworkModel, H.reduceCapsule(allocator, &capsule, identity, .{}));
+}

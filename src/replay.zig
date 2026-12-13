@@ -77,6 +77,7 @@ pub const Capsule = struct {
             },
         };
         if (!wire.tape_complete) return error.IncompleteDecisionTape;
+        try checkNetwork(simulate);
         try wire.validate();
         return std.json.Stringify.valueAlloc(allocator, Envelope{
             .format = "marionette.replay",
@@ -93,6 +94,13 @@ pub const Capsule = struct {
             .simulate = simulate,
             .result = wire,
         }, .{});
+    }
+
+    fn checkNetwork(simulate: world_module.World.SimulateOptions) !void {
+        if (simulate.network) |network| {
+            if (network.model_version != network_types.network_semantic_version)
+                return error.IncompatibleNetworkModel;
+        }
     }
 
     /// Parse owned storage, rejecting unsupported versions and malformed decisions.
@@ -112,10 +120,7 @@ pub const Capsule = struct {
             if (failure.divergence != null) return error.UnreproducibleRun;
         }
         try @import("seed.zig").validateSeedSchedule(value.options.seed_schedule);
-        if (value.simulate.network) |network| {
-            if (network.model_version != network_types.network_semantic_version)
-                return error.IncompatibleNetworkModel;
-        }
+        try checkNetwork(value.simulate);
         var verified = try value.result.cloneResult(allocator);
         verified.deinit();
         return .{ .parsed = parsed };
@@ -133,6 +138,7 @@ pub const Capsule = struct {
         const recorded: Identity = std.mem.zeroInit(Identity, self.parsed.value.identity);
         if (recorded.disk_version != disk.disk_semantic_version or recorded.disk_version != identity.disk_version)
             return error.IncompatibleDiskModel;
+        try checkNetwork(self.simulateOptions());
         if (!recorded.compatible(identity)) return error.IncompatibleReplay;
     }
 
