@@ -79,6 +79,7 @@ test {
     if (@import("marionette").process.supported) {
         _ = @import("processes.zig");
         _ = @import("process_lifetime_012.zig");
+        _ = @import("descriptor_histories.zig");
     }
 }
 
@@ -92,4 +93,5 @@ test {
 
 test {
     _ = @import("clocks.zig");
+    _ = @import("clock_histories.zig");
 }
