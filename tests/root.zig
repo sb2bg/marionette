@@ -68,6 +68,7 @@ test {
     _ = @import("storage_domains_011.zig");
     _ = @import("testing_seeds.zig");
     _ = @import("histories.zig");
+    _ = @import("disk_histories.zig");
 }
 
 test {
