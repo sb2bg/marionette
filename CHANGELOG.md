@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.12.0 - Unreleased
+## v0.12.0 - 2026-12-13
 
 - **Replay and diagnostics.** Passing and failing reports own their clock
   settings, including after the source capsule is freed. A divergent
