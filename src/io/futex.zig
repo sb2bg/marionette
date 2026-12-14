@@ -132,24 +132,13 @@ test "task-start wait keys are bounded and miss the plain sleep key" {
 
 pub fn Ops(comptime Backend: type) type {
     return struct {
-        fn backendFromUserdata(userdata: ?*anyopaque) *Backend {
-            return @ptrCast(@alignCast(userdata.?));
-        }
-
-        fn supportsClock(clock: Io.Clock) bool {
-            return switch (clock) {
-                .real, .awake, .boot => true,
-                .cpu_process, .cpu_thread => false,
-            };
-        }
-
         pub fn simFutexWait(
             userdata: ?*anyopaque,
             ptr: *const u32,
             expected: u32,
             timeout: Io.Timeout,
         ) Io.Cancelable!void {
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             if (!backend.processIsAlive()) return error.Canceled;
             // A cancellation point delivers an armed request even when the
             // wait would otherwise complete without parking.
@@ -158,7 +147,7 @@ pub fn Ops(comptime Backend: type) type {
             }
             if (@atomicLoad(u32, ptr, .monotonic) != expected) return;
             var armed: clocks_module.Deadline = undefined;
-            const deadline: ?*clocks_module.Deadline = if (timeout != .none and supportsClock(clocks_module.baseClock(timeout))) blk: {
+            const deadline: ?*clocks_module.Deadline = if (timeout != .none and Backend.supportsClock(clocks_module.baseClock(timeout))) blk: {
                 backend.armDeadline(&armed, timeout);
                 break :blk &armed;
             } else null;
@@ -179,7 +168,7 @@ pub fn Ops(comptime Backend: type) type {
         }
 
         pub fn simFutexWaitUncancelable(userdata: ?*anyopaque, ptr: *const u32, expected: u32) void {
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             if (!backend.processIsAlive()) return;
             if (@atomicLoad(u32, ptr, .monotonic) != expected) return;
 
@@ -196,7 +185,7 @@ pub fn Ops(comptime Backend: type) type {
 
         pub fn simFutexWake(userdata: ?*anyopaque, ptr: *const u32, max_waiters: u32) void {
             if (max_waiters == 0) return;
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             if (!backend.processIsAlive()) return;
             const wait_set = backend.futex_wait_set orelse return;
             const key = backend.futexWakeKey(ptr) orelse return;

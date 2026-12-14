@@ -25,10 +25,6 @@ pub fn Ops(comptime Backend: type) type {
         /// `std.Io.Threaded` gives any non-IP peer.
         const unix_placeholder_address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
 
-        fn backendFromUserdata(userdata: ?*anyopaque) *Backend {
-            return @ptrCast(@alignCast(userdata.?));
-        }
-
         /// Deliver an armed cancellation request at a net cancellation point.
         fn takeCancel(backend: *Backend) Io.Cancelable!void {
             const runtime = backend.task_runtime orelse return;
@@ -50,7 +46,7 @@ pub fn Ops(comptime Backend: type) type {
             if (options.mode != .stream) return error.SocketModeUnsupported;
             if (options.protocol != .tcp) return error.ProtocolUnsupportedBySystem;
 
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             if (backend.tcpEngine()) |engine| return tcp_ops.listen(backend, engine, address, options);
             try takeCancel(backend);
             if (!backend.processIsAlive()) return error.NetworkDown;
@@ -96,7 +92,7 @@ pub fn Ops(comptime Backend: type) type {
             resolved: *Io.Queue(Io.net.HostName.LookupResult),
             options: Io.net.HostName.LookupOptions,
         ) Io.net.HostName.LookupError!void {
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             const backend_io = backend.io();
             defer resolved.close(backend_io);
             if (!backend.processIsAlive()) return error.NetworkDown;
@@ -221,14 +217,14 @@ pub fn Ops(comptime Backend: type) type {
             options: Io.net.IpAddress.ConnectOptions,
         ) Io.net.IpAddress.ConnectError!Io.net.Socket {
             if (options.mode == .dgram) {
-                return udp_ops.connect(backendFromUserdata(userdata), address.*, options);
+                return udp_ops.connect(Backend.fromUserdata(userdata), address.*, options);
             }
             if (options.mode != .stream) return error.SocketModeUnsupported;
             if (options.protocol) |protocol| {
                 if (protocol != .tcp) return error.ProtocolUnsupportedBySystem;
             }
 
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             if (backend.tcpEngine()) |engine| return tcp_ops.connect(backend, engine, address, options);
             try takeCancel(backend);
             if (!backend.processIsAlive()) return error.NetworkDown;
@@ -293,7 +289,7 @@ pub fn Ops(comptime Backend: type) type {
         ) Io.net.Server.AcceptError!Io.net.Socket {
             _ = options;
 
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             const unix = if (backend.listener(server)) |state| state.unix != null else false;
             if (!unix) if (backend.tcpEngine()) |engine| return tcp_ops.accept(backend, engine, server);
             try takeCancel(backend);
@@ -331,7 +327,7 @@ pub fn Ops(comptime Backend: type) type {
         }
 
         pub fn simNetRead(userdata: ?*anyopaque, src: SocketHandle, data: []const []u8) Io.net.Stream.Reader.Error!usize {
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             try takeCancel(backend);
             const connection = backend.connection(src) orelse return error.SocketUnconnected;
             if (connection.closed) {
@@ -409,7 +405,7 @@ pub fn Ops(comptime Backend: type) type {
             data: []const []const u8,
             splat: usize,
         ) Io.net.Stream.Writer.Error!usize {
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             try takeCancel(backend);
             const connection = backend.connection(dest) orelse return error.SocketUnconnected;
             if (connection.udp) return udp_ops.write(backend, dest, header, data, splat);
@@ -490,7 +486,7 @@ pub fn Ops(comptime Backend: type) type {
         }
 
         pub fn simNetClose(userdata: ?*anyopaque, sockets: []const Io.net.Socket) void {
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             for (sockets) |socket| {
                 if (!backend.releaseHandleHold(descriptor.id(socket.handle), false, backend.callerPid())) continue;
                 backend.retireNetHandle(socket.handle);
@@ -500,7 +496,7 @@ pub fn Ops(comptime Backend: type) type {
         /// Shutdown is local-only in simulation: direction state changes
         /// immediately, without a FIN traversing the network model.
         pub fn simNetShutdown(userdata: ?*anyopaque, handle: SocketHandle, how: Io.net.ShutdownHow) Io.net.ShutdownError!void {
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             try takeCancel(backend);
             if (!backend.processIsAlive()) return error.NetworkDown;
             const connection = backend.connection(handle) orelse return error.SocketUnconnected;
@@ -549,7 +545,7 @@ pub fn Ops(comptime Backend: type) type {
             address: *const Io.net.UnixAddress,
             options: Io.net.UnixAddress.ListenOptions,
         ) Io.net.UnixAddress.ListenError!SocketHandle {
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             try takeCancel(backend);
             if (!backend.processIsAlive()) return error.NetworkDown;
             if (address.path.len == 0) {
@@ -588,7 +584,7 @@ pub fn Ops(comptime Backend: type) type {
             userdata: ?*anyopaque,
             address: *const Io.net.UnixAddress,
         ) Io.net.UnixAddress.ConnectError!SocketHandle {
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             try takeCancel(backend);
             if (!backend.processIsAlive()) return error.NetworkDown;
             if (address.path.len == 0) {

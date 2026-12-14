@@ -5854,3 +5854,45 @@ test "io: a pipe write waits while the pipe is full" {
     ends.read.?.close(io);
     try sim.control.checkResources();
 }
+
+test "io: batch registration failure rolls back partial socket watches" {
+    var world = try World.init(task_world_allocator, .{ .seed = 7 });
+    defer world.deinit();
+    const sim = try world.simulate(.{ .network = .{ .nodes = 1, .udp = .{} } });
+    const io = sim.env.io();
+    const socket = try hostIp4(0, 7000).bind(io, .{ .mode = .dgram });
+    defer socket.close(io);
+    var storage: [2]Io.Operation.Storage = undefined;
+    var batch = Io.Batch.init(&storage);
+    defer batch.cancel(io);
+    var messages: [2]Io.net.IncomingMessage = @splat(.init);
+    var bytes: [2][1]u8 = undefined;
+    for (&messages, &bytes) |*message, *data| {
+        _ = batch.add(.{ .net_receive = .{
+            .socket_handle = socket.handle,
+            .message_buffer = message[0..1],
+            .data_buffer = data,
+            .flags = .{},
+        } });
+    }
+    const backend = try world_module.internal.ioRuntime(sim).backendForNode(0);
+    const waiters = &backend.resources.batch_waiters;
+    try waiters.ensureTotalCapacityPrecise(backend.allocator, 1);
+    const original = backend.allocator;
+    var failing = std.testing.FailingAllocator.init(original, .{ .fail_index = 0, .resize_fail_index = 0 });
+    {
+        backend.allocator = failing.allocator();
+        defer backend.allocator = original;
+        try std.testing.expectError(error.ConcurrencyUnavailable, batch.awaitConcurrent(io, .none));
+    }
+    try std.testing.expect(failing.has_induced_failure);
+    try std.testing.expectEqual(0, waiters.items.len);
+    // Both submissions must still work with the original allocator.
+    try socket.send(io, &socket.address, "a");
+    try socket.send(io, &socket.address, "b");
+    try batch.awaitConcurrent(io, .none);
+    try std.testing.expect(batch.next() != null);
+    try std.testing.expect(batch.next() != null);
+    try std.testing.expectEqualStrings("a", messages[0].data);
+    try std.testing.expectEqualStrings("b", messages[1].data);
+}

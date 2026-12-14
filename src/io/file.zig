@@ -13,10 +13,6 @@ pub fn Ops(comptime Backend: type) type {
         const net_ops = @import("net.zig").Ops(Backend);
         const pipe_ops = @import("pipe.zig").Ops(Backend);
 
-        fn backendFromUserdata(userdata: ?*anyopaque) *Backend {
-            return @ptrCast(@alignCast(userdata.?));
-        }
-
         fn resolvePath(
             backend: *Backend,
             dir: Io.Dir,
@@ -79,7 +75,7 @@ pub fn Ops(comptime Backend: type) type {
             sub_path: []const u8,
             permissions: Io.Dir.Permissions,
         ) Io.Dir.CreateDirError!void {
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             const path = resolvePath(backend, dir, sub_path, .directory) catch |err| return err;
             defer backend.freeOpScratch(path);
             backend.createDirectory(path) catch |err| return mapCreateDirError(err);
@@ -94,7 +90,7 @@ pub fn Ops(comptime Backend: type) type {
             sub_path: []const u8,
             permissions: Io.Dir.Permissions,
         ) Io.Dir.CreateDirPathError!Io.Dir.CreatePathStatus {
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             const path = resolvePath(backend, dir, sub_path, .directory) catch |err| return err;
             defer backend.freeOpScratch(path);
             // The requested mode applies to every directory this call creates.
@@ -128,7 +124,7 @@ pub fn Ops(comptime Backend: type) type {
 
         pub fn simFileSetPermissions(userdata: ?*anyopaque, file: Io.File, permissions: Io.File.Permissions) Io.File.SetPermissionsError!void {
             if (@sizeOf(Io.File.Permissions) == 0) return;
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             const state = backend.file(file.handle) orelse return error.AccessDenied;
             if (state.closed) return error.AccessDenied;
             if (Backend.fileDirectoryPath(state)) |path| {
@@ -148,7 +144,7 @@ pub fn Ops(comptime Backend: type) type {
 
         pub fn simDirSetPermissions(userdata: ?*anyopaque, dir: Io.Dir, permissions: Io.Dir.Permissions) Io.Dir.SetPermissionsError!void {
             if (@sizeOf(Io.Dir.Permissions) == 0) return;
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             if (namesRemovedDirectory(backend, dir, ".")) return;
             const path = resolvePath(backend, dir, ".", .directory) catch |err| switch (err) {
                 error.AccessDenied => return error.AccessDenied,
@@ -166,7 +162,7 @@ pub fn Ops(comptime Backend: type) type {
             _: Io.Dir.SetFilePermissionsOptions,
         ) Io.Dir.SetFilePermissionsError!void {
             if (@sizeOf(Io.File.Permissions) == 0) return;
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             if (namesRemovedDirectory(backend, dir, sub_path)) return;
             const path = resolvePath(backend, dir, sub_path, .directory) catch |err| switch (err) {
                 error.AccessDenied => return error.AccessDenied,
@@ -201,7 +197,7 @@ pub fn Ops(comptime Backend: type) type {
         ) Io.Dir.OpenError!Io.Dir {
             _ = options.access_sub_paths;
             _ = options.follow_symlinks;
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             const path = resolvePath(backend, dir, sub_path, .directory) catch |err| return err;
             defer backend.freeOpScratch(path);
             return backend.openDirectoryHandle(path, options.iterate) catch |err| switch (err) {
@@ -219,7 +215,7 @@ pub fn Ops(comptime Backend: type) type {
             sub_path: []const u8,
             options: Io.Dir.CreateFileOptions,
         ) Io.File.OpenError!Io.File {
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             const path = resolvePath(backend, dir, sub_path, .file) catch |err| return err;
             defer backend.freeOpScratch(path);
             backend.reserveFileMutationPaths(path, null) catch |err| switch (err) {
@@ -316,7 +312,7 @@ pub fn Ops(comptime Backend: type) type {
             options: Io.Dir.OpenFileOptions,
         ) Io.File.OpenError!Io.File {
             if (options.path_only) return error.AccessDenied;
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             const path = resolvePath(backend, dir, sub_path, .directory) catch |err| return err;
             defer backend.freeOpScratch(path);
             backend.acquireFilePathLease(path) catch |err| switch (err) {
@@ -352,7 +348,7 @@ pub fn Ops(comptime Backend: type) type {
         }
 
         pub fn simDirClose(userdata: ?*anyopaque, dirs: []const Io.Dir) void {
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             for (dirs) |dir| backend.closeDirectoryHandle(dir);
         }
 
@@ -360,7 +356,7 @@ pub fn Ops(comptime Backend: type) type {
             userdata: ?*anyopaque,
             dir: Io.Dir,
         ) Io.Dir.StatError!Io.Dir.Stat {
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             const path = backend.directoryPath(dir) orelse return error.AccessDenied;
             return statOpenedDirectory(backend, path, backend.directoryHandleInode(dir));
         }
@@ -392,7 +388,7 @@ pub fn Ops(comptime Backend: type) type {
             options: Io.Dir.StatFileOptions,
         ) Io.Dir.StatFileError!Io.File.Stat {
             _ = options.follow_symlinks;
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             const path = resolvePath(backend, dir, sub_path, .directory) catch |err| return err;
             defer backend.freeOpScratch(path);
             backend.acquireFilePathLease(path) catch |err| switch (err) {
@@ -424,7 +420,7 @@ pub fn Ops(comptime Backend: type) type {
             options: Io.Dir.AccessOptions,
         ) Io.Dir.AccessError!void {
             if (options.execute) return error.AccessDenied;
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             const path = resolvePath(backend, dir, sub_path, .directory) catch |err| return err;
             defer backend.freeOpScratch(path);
             backend.acquireFilePathLease(path) catch |err| switch (err) {
@@ -447,7 +443,7 @@ pub fn Ops(comptime Backend: type) type {
             reader: *Io.Dir.Reader,
             entries: []Io.Dir.Entry,
         ) Io.Dir.Reader.Error!usize {
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             if (!backend.directoryHandleCanIterate(reader.dir)) return error.AccessDenied;
             const base = backend.directoryPath(reader.dir) orelse return error.AccessDenied;
             if (reader.state == .reset) {
@@ -506,7 +502,7 @@ pub fn Ops(comptime Backend: type) type {
             dir: Io.Dir,
             sub_path: []const u8,
         ) Io.Dir.DeleteFileError!void {
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             const path = resolvePath(backend, dir, sub_path, .file) catch |err| return err;
             defer backend.freeOpScratch(path);
             backend.reserveFileMutationPaths(path, null) catch |err| switch (err) {
@@ -534,7 +530,7 @@ pub fn Ops(comptime Backend: type) type {
             dir: Io.Dir,
             sub_path: []const u8,
         ) Io.Dir.DeleteDirError!void {
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             const path = resolvePath(backend, dir, sub_path, .directory) catch |err| return err;
             defer backend.freeOpScratch(path);
             if (std.mem.eql(u8, path, ".")) return error.AccessDenied;
@@ -581,7 +577,7 @@ pub fn Ops(comptime Backend: type) type {
             new_sub_path: []const u8,
             preserve: bool,
         ) Io.Dir.RenamePreserveError!void {
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             const old_path = resolvePath(backend, old_dir, old_sub_path, .file) catch |err| return err;
             defer backend.freeOpScratch(old_path);
             const new_path = resolvePath(backend, new_dir, new_sub_path, .file) catch |err| return err;
@@ -649,7 +645,7 @@ pub fn Ops(comptime Backend: type) type {
             dest_path: []const u8,
             options: Io.Dir.CreateFileAtomicOptions,
         ) Io.Dir.CreateFileAtomicError!Io.File.Atomic {
-            const io = backendFromUserdata(userdata).io();
+            const io = Backend.fromUserdata(userdata).io();
             if (Io.Dir.path.dirname(dest_path)) |dirname| {
                 const new_dir = if (options.make_path)
                     dir.createDirPathOpen(io, dirname, .{}) catch |err| switch (err) {
@@ -705,7 +701,7 @@ pub fn Ops(comptime Backend: type) type {
         }
 
         pub fn simFileStat(userdata: ?*anyopaque, file: Io.File) Io.File.StatError!Io.File.Stat {
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             if (backend.pipeEnd(file.handle) != null) return .{
                 .inode = @intCast(descriptor.id(file.handle)),
                 .nlink = 1,
@@ -744,7 +740,7 @@ pub fn Ops(comptime Backend: type) type {
         }
 
         pub fn simFileLength(userdata: ?*anyopaque, file: Io.File) Io.File.LengthError!u64 {
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             if (backend.pipeEnd(file.handle) != null) return error.Streaming;
             const state = backend.file(file.handle) orelse return error.AccessDenied;
             if (state.closed) return error.AccessDenied;
@@ -755,7 +751,7 @@ pub fn Ops(comptime Backend: type) type {
         }
 
         pub fn simFileClose(userdata: ?*anyopaque, files: []const Io.File) void {
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             for (files) |file| {
                 if (!backend.releaseHandleHold(descriptor.id(file.handle), false, backend.callerPid())) continue;
                 if (backend.pipeEnd(file.handle) != null) {
@@ -774,7 +770,7 @@ pub fn Ops(comptime Backend: type) type {
             data: []const []u8,
             offset: u64,
         ) Io.File.ReadPositionalError!usize {
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             if (backend.pipeEnd(file.handle) != null) return error.Unseekable;
             const state = backend.file(file.handle) orelse return error.NotOpenForReading;
             if (state.closed or !state.read) return error.NotOpenForReading;
@@ -813,7 +809,7 @@ pub fn Ops(comptime Backend: type) type {
             splat: usize,
             offset: u64,
         ) Io.File.WritePositionalError!usize {
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             if (backend.pipeEnd(file.handle) != null) return error.Unseekable;
             const state = backend.file(file.handle) orelse return error.NotOpenForWriting;
             if (state.closed or !state.write) return error.NotOpenForWriting;
@@ -871,7 +867,7 @@ pub fn Ops(comptime Backend: type) type {
             file: Io.File,
             data: []const []u8,
         ) (Io.Operation.FileReadStreaming.Error || Io.Cancelable)!usize {
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             if (backend.pipeEnd(file.handle) != null) return pipe_ops.read(backend, file.handle, data);
             if (backend.connection(file.handle) != null) {
                 const count = net_ops.simNetRead(userdata, file.handle, data) catch |err| switch (err) {
@@ -924,7 +920,7 @@ pub fn Ops(comptime Backend: type) type {
             data: []const []const u8,
             splat: usize,
         ) (Io.Operation.FileWriteStreaming.Error || Io.Cancelable)!usize {
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             if (backend.pipeEnd(file.handle) != null) return pipe_ops.write(backend, file.handle, header, data, splat);
             if (backend.connection(file.handle) != null) {
                 return net_ops.simNetWrite(userdata, file.handle, header, data, splat) catch |err| switch (err) {
@@ -974,7 +970,7 @@ pub fn Ops(comptime Backend: type) type {
         }
 
         pub fn simFileSeekBy(userdata: ?*anyopaque, file: Io.File, relative_offset: i64) Io.File.SeekError!void {
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             if (backend.pipeEnd(file.handle) != null) return error.Unseekable;
             const state = backend.file(file.handle) orelse return error.AccessDenied;
             if (state.closed) return error.AccessDenied;
@@ -1009,7 +1005,7 @@ pub fn Ops(comptime Backend: type) type {
         }
 
         pub fn simFileSeekTo(userdata: ?*anyopaque, file: Io.File, absolute_offset: u64) Io.File.SeekError!void {
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             if (backend.pipeEnd(file.handle) != null) return error.Unseekable;
             const state = backend.file(file.handle) orelse return error.AccessDenied;
             if (state.closed) return error.AccessDenied;
@@ -1032,7 +1028,7 @@ pub fn Ops(comptime Backend: type) type {
 
         pub fn simDirReadLink(userdata: ?*anyopaque, dir: Io.Dir, sub_path: []const u8, buffer: []u8) Io.Dir.ReadLinkError!usize {
             _ = buffer;
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             const path = resolvePath(backend, dir, sub_path, .directory) catch |err| switch (err) {
                 error.FileNotFound => return error.FileNotFound,
                 error.AccessDenied => return error.AccessDenied,
@@ -1053,18 +1049,18 @@ pub fn Ops(comptime Backend: type) type {
         }
 
         pub fn simDirSymLink(userdata: ?*anyopaque, _: Io.Dir, _: []const u8, _: []const u8, _: Io.Dir.SymLinkFlags) Io.Dir.SymLinkError!void {
-            backendFromUserdata(userdata).unmodeled("sym_link");
+            Backend.fromUserdata(userdata).unmodeled("sym_link");
             // What Linux reports on a filesystem without symbolic links.
             return error.PermissionDenied;
         }
 
         pub fn simDirHardLink(userdata: ?*anyopaque, _: Io.Dir, _: []const u8, _: Io.Dir, _: []const u8, _: Io.Dir.HardLinkOptions) Io.Dir.HardLinkError!void {
-            backendFromUserdata(userdata).unmodeled("hard_link");
+            Backend.fromUserdata(userdata).unmodeled("hard_link");
             return error.OperationUnsupported;
         }
 
         pub fn simFileHardLink(userdata: ?*anyopaque, _: Io.File, _: Io.Dir, _: []const u8, _: Io.File.HardLinkOptions) Io.File.HardLinkError!void {
-            backendFromUserdata(userdata).unmodeled("hard_link");
+            Backend.fromUserdata(userdata).unmodeled("hard_link");
             return error.OperationUnsupported;
         }
 
@@ -1078,7 +1074,7 @@ pub fn Ops(comptime Backend: type) type {
         }
 
         pub fn simDirRealPath(userdata: ?*anyopaque, dir: Io.Dir, buffer: []u8) Io.Dir.RealPathError!usize {
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             const path = resolvePath(backend, dir, ".", .directory) catch |err| return err;
             defer backend.freeOpScratch(path);
             return writeRealPath(path, buffer);
@@ -1090,7 +1086,7 @@ pub fn Ops(comptime Backend: type) type {
             sub_path: []const u8,
             buffer: []u8,
         ) Io.Dir.RealPathFileError!usize {
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             if (!backend.processIsAlive()) return error.AccessDenied;
             if (sub_path.len == 0) return error.FileNotFound;
             // An absolute path starts at the simulated root, not at the
@@ -1152,7 +1148,7 @@ pub fn Ops(comptime Backend: type) type {
         }
 
         pub fn simFileRealPath(userdata: ?*anyopaque, file: Io.File, buffer: []u8) Io.File.RealPathError!usize {
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             if (!backend.processIsAlive()) return error.AccessDenied;
             // Unlink and rename-over retire the handle along with the old name.
             const state = backend.file(file.handle) orelse return error.FileNotFound;
@@ -1174,22 +1170,22 @@ pub fn Ops(comptime Backend: type) type {
         // Ownership is not modeled and `stat` reports none; an unprivileged
         // process may not give files away.
         pub fn simDirSetOwner(userdata: ?*anyopaque, _: Io.Dir, _: ?Io.File.Uid, _: ?Io.File.Gid) Io.Dir.SetOwnerError!void {
-            backendFromUserdata(userdata).unmodeled("set_owner");
+            Backend.fromUserdata(userdata).unmodeled("set_owner");
             return error.PermissionDenied;
         }
 
         pub fn simDirSetFileOwner(userdata: ?*anyopaque, _: Io.Dir, _: []const u8, _: ?Io.File.Uid, _: ?Io.File.Gid, _: Io.Dir.SetFileOwnerOptions) Io.Dir.SetFileOwnerError!void {
-            backendFromUserdata(userdata).unmodeled("set_owner");
+            Backend.fromUserdata(userdata).unmodeled("set_owner");
             return error.PermissionDenied;
         }
 
         pub fn simFileSetOwner(userdata: ?*anyopaque, _: Io.File, _: ?Io.File.Uid, _: ?Io.File.Gid) Io.File.SetOwnerError!void {
-            backendFromUserdata(userdata).unmodeled("set_owner");
+            Backend.fromUserdata(userdata).unmodeled("set_owner");
             return error.PermissionDenied;
         }
 
         pub fn simFileLock(userdata: ?*anyopaque, file: Io.File, lock: Io.File.Lock) Io.File.LockError!void {
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             backend.setFileLock(file.handle, lock, false) catch |err| return switch (err) {
                 error.OutOfMemory => error.SystemResources,
                 error.Canceled => error.Canceled,
@@ -1202,7 +1198,7 @@ pub fn Ops(comptime Backend: type) type {
         }
 
         pub fn simFileTryLock(userdata: ?*anyopaque, file: Io.File, lock: Io.File.Lock) Io.File.LockError!bool {
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             backend.setFileLock(file.handle, lock, true) catch |err| return switch (err) {
                 error.WouldBlock => false,
                 error.OutOfMemory => error.SystemResources,
@@ -1214,20 +1210,20 @@ pub fn Ops(comptime Backend: type) type {
         }
 
         pub fn simFileUnlock(userdata: ?*anyopaque, file: Io.File) void {
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             // Releasing never waits or allocates.
             backend.setFileLock(file.handle, .none, true) catch {};
         }
 
         pub fn simFileDowngradeLock(userdata: ?*anyopaque, file: Io.File) Io.File.DowngradeLockError!void {
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             const state = backend.file(file.handle) orelse return error.Unexpected;
             if (state.closed) return error.Unexpected;
             backend.downgradeFileLock(state);
         }
 
         pub fn simFileSetTimestamps(userdata: ?*anyopaque, file: Io.File, options: Io.File.SetTimestampsOptions) Io.File.SetTimestampsError!void {
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             const state = backend.file(file.handle) orelse return error.AccessDenied;
             if (state.closed) return error.AccessDenied;
             const times = try diskTimes(backend, options.access_timestamp, options.modify_timestamp);
@@ -1252,7 +1248,7 @@ pub fn Ops(comptime Backend: type) type {
             sub_path: []const u8,
             options: Io.Dir.SetTimestampsOptions,
         ) Io.Dir.SetTimestampsError!void {
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             const times = try diskTimes(backend, options.access_timestamp, options.modify_timestamp);
             if (namesRemovedDirectory(backend, dir, sub_path)) return;
             const path = resolvePath(backend, dir, sub_path, .directory) catch |err| switch (err) {
@@ -1288,7 +1284,7 @@ pub fn Ops(comptime Backend: type) type {
         }
 
         pub fn simFileSync(userdata: ?*anyopaque, file: Io.File) Io.File.SyncError!void {
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             const state = backend.file(file.handle) orelse return error.AccessDenied;
             if (state.closed) return error.AccessDenied;
             if (Backend.fileDirectoryPath(state)) |path| {
@@ -1309,7 +1305,7 @@ pub fn Ops(comptime Backend: type) type {
         }
 
         pub fn simFileSetLength(userdata: ?*anyopaque, file: Io.File, new_length: u64) Io.File.SetLengthError!void {
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             const state = backend.file(file.handle) orelse return error.AccessDenied;
             if (state.closed or !state.write) return error.AccessDenied;
             if (Backend.fileDirectoryPath(state) != null) return error.AccessDenied;

@@ -8,14 +8,17 @@
 
 const std = @import("std");
 const descriptor = @import("handles.zig");
-const writev = @import("writev.zig");
+const file_locks = @import("file_locks.zig");
+const FileLockRegistry = file_locks.FileLockRegistry;
+const PathGate = file_locks.PathGate;
+const batch = @import("batch.zig");
+const futures = @import("futures.zig");
 const clocks_module = @import("../clocks.zig");
 
 const disk_module = @import("../disk/root.zig");
 const file_module = @import("file.zig");
 const futex_module = @import("futex.zig");
 const net_module = @import("net.zig");
-const net_tcp_module = @import("net_tcp.zig");
 const pipe_module = @import("pipe.zig");
 const child_module = @import("child.zig");
 const resources_module = @import("resources.zig");
@@ -28,544 +31,6 @@ const SocketHandle = Io.net.Socket.Handle;
 const ResourceOwner = resources_module.Owner;
 const Stop = resources_module.Stop;
 const Scope = resources_module.Scope;
-
-const FileLockRegistry = struct {
-    allocator: std.mem.Allocator,
-    locks: std.ArrayList(LockState) = .empty,
-    next_key: usize = 1,
-
-    const LockState = struct {
-        file_index: usize,
-        key: usize,
-        shared: usize = 0,
-        exclusive: bool = false,
-        reservations: usize = 0,
-        waiters: std.ArrayList(*Waiter) = .empty,
-
-        fn deinit(self: *LockState, allocator: std.mem.Allocator) void {
-            for (self.waiters.items) |waiter| allocator.destroy(waiter);
-            self.waiters.deinit(allocator);
-            self.* = undefined;
-        }
-    };
-
-    const Waiter = struct {
-        owner: *anyopaque,
-        task_owned: bool,
-        ready: bool = false,
-    };
-
-    fn init(allocator: std.mem.Allocator) FileLockRegistry {
-        return .{ .allocator = allocator };
-    }
-
-    fn deinit(self: *FileLockRegistry) void {
-        for (self.locks.items) |*lock| lock.deinit(self.allocator);
-        self.locks.deinit(self.allocator);
-        self.* = undefined;
-    }
-
-    fn find(self: *FileLockRegistry, file_index: usize) ?*LockState {
-        const index = self.findIndex(file_index) orelse return null;
-        return &self.locks.items[index];
-    }
-
-    fn findIndex(self: *FileLockRegistry, file_index: usize) ?usize {
-        for (self.locks.items, 0..) |*lock, index| {
-            if (lock.file_index == file_index) {
-                return index;
-            }
-        }
-        return null;
-    }
-
-    fn getOrCreate(self: *FileLockRegistry, file_index: usize) std.mem.Allocator.Error!*LockState {
-        if (self.find(file_index)) |lock| return lock;
-        const key = self.next_key;
-        self.next_key += 1;
-        try self.locks.append(self.allocator, .{
-            .file_index = file_index,
-            .key = key,
-        });
-        return &self.locks.items[self.locks.items.len - 1];
-    }
-
-    fn acquire(
-        self: *FileLockRegistry,
-        owner: *anyopaque,
-        runtime: ?TaskRuntime,
-        file_index: usize,
-        lock_mode: Io.File.Lock,
-        nonblocking: bool,
-    ) (std.mem.Allocator.Error || error{ WouldBlock, Canceled })!void {
-        if (lock_mode == .none) return;
-
-        while (true) {
-            const lock = try self.getOrCreate(file_index);
-            const available = switch (lock_mode) {
-                .none => true,
-                .shared => lock.reservations == 0 and !lock.exclusive,
-                .exclusive => lock.reservations == 0 and !lock.exclusive and lock.shared == 0,
-            };
-            if (available) {
-                switch (lock_mode) {
-                    .none => {},
-                    .shared => lock.shared += 1,
-                    .exclusive => lock.exclusive = true,
-                }
-                return;
-            }
-            if (nonblocking) return error.WouldBlock;
-
-            const task_runtime = runtime orelse return error.WouldBlock;
-            const in_task = task_runtime.inTask();
-            const waiter = try self.allocator.create(Waiter);
-            var waiter_owned = true;
-            errdefer if (waiter_owned) self.allocator.destroy(waiter);
-            waiter.* = .{
-                .owner = owner,
-                .task_owned = in_task,
-            };
-            try lock.waiters.append(self.allocator, waiter);
-            waiter_owned = false;
-            const key = lock.key;
-            if (in_task) {
-                task_runtime.blockCancelable(futex_module.waitKey(.file_lock, key)) catch |err| switch (err) {
-                    error.Canceled, error.SchedulerFailed => {
-                        self.removeWaiter(waiter);
-                        return error.Canceled;
-                    },
-                };
-            } else {
-                task_runtime.runUntilDone(&waiter.ready) catch {
-                    self.removeWaiter(waiter);
-                    return error.Canceled;
-                };
-            }
-            self.removeWaiter(waiter);
-        }
-    }
-
-    fn release(
-        self: *FileLockRegistry,
-        runtime: ?TaskRuntime,
-        file_index: usize,
-        lock_mode: Io.File.Lock,
-    ) void {
-        if (lock_mode == .none) return;
-        const lock = self.find(file_index) orelse unreachable;
-        switch (lock_mode) {
-            .none => {},
-            .shared => {
-                std.debug.assert(lock.shared > 0);
-                lock.shared -= 1;
-            },
-            .exclusive => {
-                std.debug.assert(lock.exclusive);
-                lock.exclusive = false;
-            },
-        }
-        for (lock.waiters.items) |waiter| waiter.ready = true;
-        const key = lock.key;
-        const empty = lock.shared == 0 and !lock.exclusive and lock.reservations == 0 and lock.waiters.items.len == 0;
-        if (runtime) |task_runtime| {
-            _ = task_runtime.wake(
-                futex_module.waitKey(.file_lock, key),
-                std.math.maxInt(usize),
-            );
-        }
-        if (empty) {
-            const index = self.findIndex(file_index) orelse unreachable;
-            var removed = self.locks.orderedRemove(index);
-            removed.deinit(self.allocator);
-        }
-    }
-
-    fn reserveIdentity(
-        self: *FileLockRegistry,
-        file_index: usize,
-    ) (std.mem.Allocator.Error || error{WouldBlock})!void {
-        const lock = try self.getOrCreate(file_index);
-        if (lock.shared != 0 or lock.exclusive or lock.reservations != 0) return error.WouldBlock;
-        lock.reservations += 1;
-    }
-
-    fn releaseIdentityReservation(
-        self: *FileLockRegistry,
-        runtime: ?TaskRuntime,
-        file_index: usize,
-    ) void {
-        const lock = self.find(file_index) orelse unreachable;
-        std.debug.assert(lock.reservations > 0);
-        lock.reservations -= 1;
-        for (lock.waiters.items) |waiter| waiter.ready = true;
-        const key = lock.key;
-        const empty = lock.shared == 0 and !lock.exclusive and lock.reservations == 0 and lock.waiters.items.len == 0;
-        if (runtime) |task_runtime| {
-            _ = task_runtime.wake(
-                futex_module.waitKey(.file_lock, key),
-                std.math.maxInt(usize),
-            );
-        }
-        if (empty) {
-            const index = self.findIndex(file_index) orelse unreachable;
-            var removed = self.locks.orderedRemove(index);
-            removed.deinit(self.allocator);
-        }
-    }
-
-    /// Turn a held exclusive lock into a shared one without releasing it.
-    fn downgrade(self: *FileLockRegistry, runtime: ?TaskRuntime, file_index: usize) void {
-        const lock = self.find(file_index) orelse unreachable;
-        std.debug.assert(lock.exclusive);
-        lock.exclusive = false;
-        lock.shared += 1;
-        for (lock.waiters.items) |waiter| waiter.ready = true;
-        if (runtime) |task_runtime| {
-            _ = task_runtime.wake(futex_module.waitKey(.file_lock, lock.key), std.math.maxInt(usize));
-        }
-    }
-
-    fn removeWaiter(self: *FileLockRegistry, waiter: *Waiter) void {
-        for (self.locks.items, 0..) |*lock, lock_index| {
-            for (lock.waiters.items, 0..) |candidate, waiter_index| {
-                if (candidate != waiter) continue;
-                _ = lock.waiters.swapRemove(waiter_index);
-                self.allocator.destroy(waiter);
-                self.removeLockIfEmpty(lock_index);
-                return;
-            }
-        }
-        unreachable;
-    }
-
-    fn removeLockIfEmpty(self: *FileLockRegistry, index: usize) void {
-        const lock = &self.locks.items[index];
-        if (lock.shared != 0 or lock.exclusive or lock.reservations != 0 or lock.waiters.items.len != 0) {
-            return;
-        }
-        var removed = self.locks.orderedRemove(index);
-        removed.deinit(self.allocator);
-    }
-
-    fn retireWaiters(self: *FileLockRegistry, owner: *anyopaque) void {
-        for (self.locks.items) |*lock| {
-            var index: usize = 0;
-            while (index < lock.waiters.items.len) {
-                const waiter = lock.waiters.items[index];
-                if (waiter.owner != owner) {
-                    index += 1;
-                    continue;
-                }
-                if (!waiter.task_owned) {
-                    waiter.ready = true;
-                    index += 1;
-                    continue;
-                }
-                _ = lock.waiters.swapRemove(index);
-                self.allocator.destroy(waiter);
-            }
-        }
-    }
-};
-
-/// Coordinates pathname users with rename/delete without serializing
-/// operations on unrelated files. States are separately allocated so a task
-/// may safely park while the index grows.
-const PathGate = struct {
-    allocator: std.mem.Allocator,
-    states: std.ArrayList(*State) = .empty,
-    next_key: usize = 1,
-    /// Names each open file description's position lock.
-    next_open_id: u64 = 0,
-
-    const key_base = @as(usize, 1) << (@bitSizeOf(usize) - 5);
-
-    const Owner = struct {
-        backend: *anyopaque,
-        task_id: ?u64,
-
-        fn eql(a: Owner, b: Owner) bool {
-            return a.backend == b.backend and a.task_id == b.task_id;
-        }
-    };
-
-    const Waiter = struct {
-        owner: *anyopaque,
-        task_owned: bool,
-        ready: bool = false,
-        aborted: bool = false,
-    };
-
-    const Error = std.mem.Allocator.Error || error{ ProcessKilled, Canceled };
-
-    const State = struct {
-        path: []u8,
-        key: usize,
-        active: std.ArrayList(Owner) = .empty,
-        reservation: ?Owner = null,
-        /// A mutex beside the lease set: one data writer per path, or one
-        /// position user per open file description. Leases do not wait on it.
-        exclusive: ?Owner = null,
-        waiters: std.ArrayList(*Waiter) = .empty,
-
-        fn deinit(state: *State, allocator: std.mem.Allocator) void {
-            allocator.free(state.path);
-            state.active.deinit(allocator);
-            for (state.waiters.items) |waiter| allocator.destroy(waiter);
-            state.waiters.deinit(allocator);
-            allocator.destroy(state);
-        }
-    };
-
-    fn init(allocator: std.mem.Allocator) PathGate {
-        return .{ .allocator = allocator };
-    }
-
-    fn deinit(gate: *PathGate) void {
-        for (gate.states.items) |state| state.deinit(gate.allocator);
-        gate.states.deinit(gate.allocator);
-        gate.* = undefined;
-    }
-
-    fn find(gate: *PathGate, path: []const u8) ?*State {
-        for (gate.states.items) |state| {
-            if (std.mem.eql(u8, state.path, path)) return state;
-        }
-        return null;
-    }
-
-    fn getOrCreate(gate: *PathGate, path: []const u8) std.mem.Allocator.Error!*State {
-        if (gate.find(path)) |state| return state;
-        const state = try gate.allocator.create(State);
-        errdefer gate.allocator.destroy(state);
-        const owned_path = try gate.allocator.dupe(u8, path);
-        errdefer gate.allocator.free(owned_path);
-        state.* = .{
-            .path = owned_path,
-            .key = key_base + gate.next_key,
-        };
-        gate.next_key += 1;
-        try gate.states.append(gate.allocator, state);
-        return state;
-    }
-
-    fn owner(backend: *anyopaque, runtime: ?TaskRuntime) Owner {
-        return .{
-            .backend = backend,
-            .task_id = if (runtime) |task_runtime| task_runtime.currentTaskId() else null,
-        };
-    }
-
-    fn wait(gate: *PathGate, backend: *anyopaque, runtime: ?TaskRuntime, state: *State) Error!void {
-        const task_runtime = runtime orelse @panic("pathname contention requires an attached task runtime");
-        const waiter = try gate.allocator.create(Waiter);
-        var waiter_owned = true;
-        errdefer if (waiter_owned) gate.allocator.destroy(waiter);
-        waiter.* = .{
-            .owner = backend,
-            .task_owned = task_runtime.inTask(),
-        };
-        try state.waiters.append(gate.allocator, waiter);
-        waiter_owned = false;
-        if (waiter.task_owned) {
-            task_runtime.blockCancelable(futex_module.waitKey(.file_lock, state.key)) catch |err| switch (err) {
-                error.Canceled, error.SchedulerFailed => {
-                    gate.removeWaiter(waiter);
-                    return error.Canceled;
-                },
-            };
-        } else {
-            task_runtime.runUntilDone(&waiter.ready) catch {
-                gate.removeWaiter(waiter);
-                return error.Canceled;
-            };
-        }
-        const aborted = waiter.aborted;
-        gate.removeWaiter(waiter);
-        if (aborted) return error.ProcessKilled;
-    }
-
-    fn acquire(gate: *PathGate, backend: *anyopaque, runtime: ?TaskRuntime, path: []const u8) Error!void {
-        const lease_owner = owner(backend, runtime);
-        while (true) {
-            const state = try gate.getOrCreate(path);
-            errdefer gate.removeIfEmpty(state);
-            if (state.reservation == null) {
-                try state.active.append(gate.allocator, lease_owner);
-                return;
-            }
-            try gate.wait(backend, runtime, state);
-        }
-    }
-
-    fn release(gate: *PathGate, backend: *anyopaque, runtime: ?TaskRuntime, path: []const u8) void {
-        const state = gate.find(path) orelse unreachable;
-        const lease_owner = owner(backend, runtime);
-        for (state.active.items, 0..) |candidate, index| {
-            if (!candidate.eql(lease_owner)) continue;
-            _ = state.active.swapRemove(index);
-            gate.wake(runtime, state);
-            gate.removeIfEmpty(state);
-            return;
-        }
-        unreachable;
-    }
-
-    fn lockExclusive(gate: *PathGate, backend: *anyopaque, runtime: ?TaskRuntime, name: []const u8) Error!void {
-        const lock_owner = owner(backend, runtime);
-        while (true) {
-            const state = try gate.getOrCreate(name);
-            errdefer gate.removeIfEmpty(state);
-            if (state.exclusive == null) {
-                state.exclusive = lock_owner;
-                return;
-            }
-            try gate.wait(backend, runtime, state);
-        }
-    }
-
-    fn unlockExclusive(gate: *PathGate, runtime: ?TaskRuntime, name: []const u8) void {
-        const state = gate.find(name) orelse unreachable;
-        state.exclusive = null;
-        // Every waiter registers before it blocks. Waking none would record
-        // an empty wake, so an uncontended lock leaves no trace.
-        if (state.waiters.items.len != 0) gate.wake(runtime, state);
-        gate.removeIfEmpty(state);
-    }
-
-    fn reserve(gate: *PathGate, backend: *anyopaque, runtime: ?TaskRuntime, first_path: []const u8, second_path: ?[]const u8) Error!void {
-        const reservation_owner = owner(backend, runtime);
-        var reserved = false;
-        errdefer if (reserved) gate.releaseReservation(runtime, first_path, second_path);
-        while (true) {
-            const first = try gate.getOrCreate(first_path);
-            errdefer gate.removeIfEmpty(first);
-            const second = if (second_path) |path|
-                if (std.mem.eql(u8, first_path, path)) first else try gate.getOrCreate(path)
-            else
-                null;
-            errdefer if (second) |state| if (state != first) gate.removeIfEmpty(state);
-            const blocked = if (first.reservation != null)
-                first
-            else if (second) |state|
-                if (state.reservation != null) state else null
-            else
-                null;
-            if (blocked) |state| {
-                try gate.wait(backend, runtime, state);
-                continue;
-            }
-            first.reservation = reservation_owner;
-            if (second) |state| state.reservation = reservation_owner;
-            reserved = true;
-            while (first.active.items.len != 0 or if (second) |state| state.active.items.len != 0 else false) {
-                const state = if (first.active.items.len != 0) first else second.?;
-                try gate.wait(backend, runtime, state);
-            }
-            return;
-        }
-    }
-
-    fn releaseReservation(gate: *PathGate, runtime: ?TaskRuntime, first_path: []const u8, second_path: ?[]const u8) void {
-        const first = gate.find(first_path) orelse unreachable;
-        first.reservation = null;
-        gate.wake(runtime, first);
-        if (second_path) |path| if (!std.mem.eql(u8, first_path, path)) {
-            const second = gate.find(path) orelse unreachable;
-            second.reservation = null;
-            gate.wake(runtime, second);
-            gate.removeIfEmpty(second);
-        };
-        gate.removeIfEmpty(first);
-    }
-
-    fn wake(_: *PathGate, runtime: ?TaskRuntime, state: *State) void {
-        for (state.waiters.items) |waiter| waiter.ready = true;
-        if (runtime) |task_runtime| {
-            _ = task_runtime.wake(futex_module.waitKey(.file_lock, state.key), std.math.maxInt(usize));
-        }
-    }
-
-    fn removeWaiter(gate: *PathGate, waiter: *Waiter) void {
-        for (gate.states.items) |state| {
-            for (state.waiters.items, 0..) |candidate, index| {
-                if (candidate != waiter) continue;
-                _ = state.waiters.swapRemove(index);
-                gate.allocator.destroy(waiter);
-                gate.removeIfEmpty(state);
-                return;
-            }
-        }
-        unreachable;
-    }
-
-    fn removeIfEmpty(gate: *PathGate, state: *State) void {
-        if (state.active.items.len != 0 or state.reservation != null or state.exclusive != null or state.waiters.items.len != 0) return;
-        for (gate.states.items, 0..) |candidate, index| {
-            if (candidate != state) continue;
-            _ = gate.states.swapRemove(index);
-            state.deinit(gate.allocator);
-            return;
-        }
-        unreachable;
-    }
-
-    fn retireInactive(gate: *PathGate, backend: *anyopaque, control: ?ProcessTaskControl, runtime: ?TaskRuntime) void {
-        const task_control = control orelse return;
-        var state_index: usize = 0;
-        while (state_index < gate.states.items.len) {
-            const state = gate.states.items[state_index];
-            var changed = false;
-            var active_index: usize = 0;
-            while (active_index < state.active.items.len) {
-                const lease_owner = state.active.items[active_index];
-                if (lease_owner.backend != backend or lease_owner.task_id == null or task_control.taskActive(lease_owner.task_id.?)) {
-                    active_index += 1;
-                    continue;
-                }
-                _ = state.active.swapRemove(active_index);
-                changed = true;
-            }
-            if (state.reservation) |reservation_owner| {
-                if (reservation_owner.backend == backend and reservation_owner.task_id != null and !task_control.taskActive(reservation_owner.task_id.?)) {
-                    state.reservation = null;
-                    changed = true;
-                }
-            }
-            if (state.exclusive) |exclusive_owner| {
-                if (exclusive_owner.backend == backend and exclusive_owner.task_id != null and !task_control.taskActive(exclusive_owner.task_id.?)) {
-                    state.exclusive = null;
-                    changed = true;
-                }
-            }
-            var waiter_index: usize = 0;
-            while (waiter_index < state.waiters.items.len) {
-                const waiter = state.waiters.items[waiter_index];
-                if (waiter.owner != backend) {
-                    waiter_index += 1;
-                    continue;
-                }
-                if (!waiter.task_owned) {
-                    waiter.aborted = true;
-                    changed = true;
-                    waiter_index += 1;
-                    continue;
-                }
-                _ = state.waiters.swapRemove(waiter_index);
-                gate.allocator.destroy(waiter);
-                changed = true;
-            }
-            if (changed) gate.wake(runtime, state);
-            if (state.active.items.len == 0 and state.reservation == null and state.exclusive == null and state.waiters.items.len == 0) {
-                _ = gate.states.swapRemove(state_index);
-                state.deinit(gate.allocator);
-            } else {
-                state_index += 1;
-            }
-        }
-    }
-};
 
 pub const FutexWaitResult = futex_module.FutexWaitResult;
 pub const FutexWaitSet = futex_module.FutexWaitSet;
@@ -591,6 +56,17 @@ pub const FileStore = struct {
 };
 
 pub const Backend = struct {
+    pub fn fromUserdata(userdata: ?*anyopaque) *Backend {
+        return @ptrCast(@alignCast(userdata.?));
+    }
+
+    pub fn supportsClock(clock: Io.Clock) bool {
+        return switch (clock) {
+            .real, .awake, .boot => true,
+            .cpu_process, .cpu_thread => false,
+        };
+    }
+
     allocator: std.mem.Allocator,
     world: *World,
     disk: disk_module.Disk,
@@ -634,12 +110,12 @@ pub const Backend = struct {
         directory_handles: std.ArrayList(DirectoryHandle) = .empty,
         /// Future result records live until their caller awaits or cancels
         /// them, so they outlive a stopped process.
-        async_futures: std.ArrayList(*AsyncFuture) = .empty,
+        async_futures: std.ArrayList(*futures.AsyncFuture) = .empty,
         /// Task-only async contexts, retired when their task completes or is
         /// killed, independently of the future result record.
-        async_closures: std.ArrayList(*AsyncClosure) = .empty,
-        group_closures: std.ArrayList(*GroupClosure) = .empty,
-        group_states: std.ArrayList(*GroupState) = .empty,
+        async_closures: std.ArrayList(*futures.AsyncClosure) = .empty,
+        group_closures: std.ArrayList(*futures.GroupClosure) = .empty,
+        group_states: std.ArrayList(*futures.GroupState) = .empty,
         /// Logical keys of the futexes this process's tasks wait on.
         futex_keys: std.ArrayList(FutexKeyEntry) = .empty,
         /// Operation-scoped buffers (sector scratch, path copies) held across
@@ -652,7 +128,7 @@ pub const Backend = struct {
         batch_waiters: std.ArrayList(BatchWaiter) = .empty,
         /// Waits on a child's future through `waitFutureDone`. An orphaned
         /// future is freed only once none remain.
-        future_waits: std.ArrayList(FutureWait) = .empty,
+        future_waits: std.ArrayList(futures.FutureWait) = .empty,
         children: std.ArrayList(*child_module.Child) = .empty,
         /// Children a node stop discarded, kept until their own task ends:
         /// the task that triggered the stop runs on until it suspends or
@@ -674,16 +150,16 @@ pub const Backend = struct {
     /// does not compile.
     const resource_kinds = .{
         HandleKind,
-        FutureKind,
-        AsyncClosureKind,
-        GroupClosureKind,
+        futures.FutureKind,
+        futures.AsyncClosureKind,
+        futures.GroupClosureKind,
         ChildKind,
-        GroupStateKind,
+        futures.GroupStateKind,
         DirectoryKind,
         FutexKeyKind,
         ScratchKind,
         BatchWaitKind,
-        FutureWaitKind,
+        futures.FutureWaitKind,
         DiscardedChildKind,
         PipeWaitKind,
         DetachedPipeEndKind,
@@ -751,56 +227,6 @@ pub const Backend = struct {
         }
     };
 
-    const FutureKind = struct {
-        pub const field = "async_futures";
-        pub const Entry = *AsyncFuture;
-        pub const scope: Scope = .collector;
-
-        /// Unblock awaiters with a zeroed result; the record stays until
-        /// collected.
-        pub fn exit(_: *Backend, column: *std.ArrayList(Entry), _: Stop) void {
-            for (column.items) |future| future.cancelForKill();
-        }
-
-        pub fn deinit_entry(backend: *Backend, future: Entry) void {
-            future.destroy(backend.allocator);
-        }
-    };
-
-    const AsyncClosureKind = struct {
-        pub const field = "async_closures";
-        pub const Entry = *AsyncClosure;
-        pub const scope: Scope = .task;
-
-        pub fn release(backend: *Backend, closure: Entry) void {
-            closure.destroy(backend.allocator);
-        }
-
-        pub const deinit_entry = release;
-    };
-
-    const GroupClosureKind = struct {
-        pub const field = "group_closures";
-        pub const Entry = *GroupClosure;
-        pub const scope: Scope = .task;
-
-        /// Detach every member from its group, completing the group.
-        pub fn exit(_: *Backend, column: *std.ArrayList(Entry), _: Stop) void {
-            for (column.items) |closure| closure.cancelForKill();
-        }
-
-        /// A member still attached to its group finishes on its own path.
-        pub fn reapable(closure: Entry) bool {
-            return closure.state == null;
-        }
-
-        pub fn release(backend: *Backend, closure: Entry) void {
-            closure.destroy(backend.allocator);
-        }
-
-        pub const deinit_entry = release;
-    };
-
     const ChildKind = struct {
         pub const field = "children";
         pub const Entry = *child_module.Child;
@@ -825,23 +251,6 @@ pub const Backend = struct {
 
         pub fn deinit_entry(backend: *Backend, child: Entry) void {
             child.deinit(backend.allocator);
-        }
-    };
-
-    const GroupStateKind = struct {
-        pub const field = "group_states";
-        pub const Entry = *GroupState;
-        pub const scope: Scope = .process;
-
-        /// Release completed groups while their owning task stacks are still
-        /// mapped; a task killed inside `Group.await` never resumes to
-        /// release its state itself.
-        pub fn exit(backend: *Backend, _: *std.ArrayList(Entry), _: Stop) void {
-            backend.releaseCompletedGroupStatesForKill();
-        }
-
-        pub fn deinit_entry(backend: *Backend, state: Entry) void {
-            backend.allocator.destroy(state);
         }
     };
 
@@ -895,19 +304,6 @@ pub const Backend = struct {
         pub const scope: Scope = .task;
 
         pub fn release(_: *Backend, _: Entry) void {}
-    };
-
-    const FutureWaitKind = struct {
-        pub const field = "future_waits";
-        pub const Entry = FutureWait;
-        pub const scope: Scope = .task;
-
-        pub fn release(_: *Backend, _: Entry) void {}
-    };
-
-    pub const FutureWait = struct {
-        owner: ResourceOwner,
-        future: *AsyncFuture,
     };
 
     const DiscardedChildKind = struct {
@@ -1473,60 +869,13 @@ pub const Backend = struct {
         return child_ops.callerPid(self);
     }
 
-    /// The program that started a task other than a program's main task,
-    /// if one did.
-    pub fn taskProgram(self: *Backend, task_id: u64) ?i64 {
-        for (self.resources.async_futures.items) |future| {
-            if (future.task_id == task_id and !future.done) return future.program;
-        }
-        for (self.resources.group_closures.items) |closure| {
-            if (closure.task_id == task_id) return closure.program;
-        }
-        return null;
-    }
-
-    /// Cancels the tasks that the program with `pid` started, as its exit
-    /// or a fatal signal ends its threads. The children it spawned are
-    /// processes of their own and run on.
-    pub fn cancelProgramTasks(self: *Backend, pid: i64) void {
-        const runtime = self.task_runtime orelse return;
-        for (self.resources.async_futures.items) |future| {
-            if (future.program == pid and !future.done) runtime.requestCancel(future.task_id);
-        }
-        for (self.resources.group_closures.items) |closure| {
-            if (closure.program == pid and closure.task_id != std.math.maxInt(u64)) runtime.requestCancel(closure.task_id);
-        }
-    }
-
-    /// A program is a process of its own, even when a child spawned it.
-    pub fn detachProgramMain(_: *Backend, any_future: *Io.AnyFuture) u64 {
-        const future: *AsyncFuture = @ptrCast(@alignCast(any_future));
-        future.program = null;
-        return future.task_id;
-    }
-
-    /// Wait on task IDs, never on a pointer that another worker can collect.
-    /// Rescan after each suspension as the task tables can move or shrink.
-    pub fn finishProgramTasks(self: *Backend, pid: i64) void {
-        const runtime = self.task_runtime orelse return;
-        self.cancelProgramTasks(pid);
-        while (self.processIsAlive()) {
-            const key = self.programCompletionKey(pid) orelse return;
-            runtime.block(key);
-        }
-    }
-
-    fn programCompletionKey(self: *Backend, pid: i64) ?usize {
-        for (self.resources.async_futures.items) |future| {
-            if (future.program == pid and !future.done) return future.completionKey();
-        }
-        for (self.resources.group_closures.items) |closure| {
-            if (closure.program != pid or closure.task_id == std.math.maxInt(u64)) continue;
-            closure.joining_program = true;
-            return futex_module.waitKey(.task, @intCast(closure.task_id));
-        }
-        return null;
-    }
+    pub const taskProgram = futures.taskProgram;
+    pub const cancelProgramTasks = futures.cancelProgramTasks;
+    pub const detachProgramMain = futures.detachProgramMain;
+    pub const finishProgramTasks = futures.finishProgramTasks;
+    pub const requestFutureCancel = futures.requestFutureCancel;
+    pub const waitFutureDone = futures.waitFutureDone;
+    pub const orphanFuture = futures.orphanFuture;
 
     /// Makes the program with `pid` the primary holder of a handle, such
     /// as a child's end of its stdio, which the parent created.
@@ -1651,7 +1000,7 @@ pub const Backend = struct {
         return descriptor.fromId(handle);
     }
 
-    fn allocateGroupId(self: *Backend) usize {
+    pub fn allocateGroupId(self: *Backend) usize {
         if (self.process_registry) |registry| return registry.allocateGroupId();
         const id = self.next_group_id;
         self.next_group_id += 1;
@@ -1770,33 +1119,6 @@ pub const Backend = struct {
         return child_ops.signal(self, target, signal);
     }
 
-    /// Requests cancellation of the future's task without waiting for it.
-    pub fn requestFutureCancel(_: *Backend, any_future: *Io.AnyFuture) void {
-        requestCancel(@ptrCast(@alignCast(any_future)));
-    }
-
-    /// Waits until the future's task has finished, without collecting its
-    /// result. Unlike `await`, a canceled wait leaves the task running.
-    pub fn waitFutureDone(self: *Backend, any_future: *Io.AnyFuture, cancelable: bool) Io.Cancelable!void {
-        const future: *AsyncFuture = @ptrCast(@alignCast(any_future));
-        const wait: FutureWait = .{ .owner = self.taskOwner(), .future = future };
-        self.resources.future_waits.append(self.allocator, wait) catch {
-            // Unregistered, the wait could outlive the record; keep it.
-            future.pinned = true;
-            return waitDone(future, if (cancelable) .cancelable else .uncancelable);
-        };
-        defer {
-            for (self.resources.future_waits.items, 0..) |entry, index| {
-                if (entry.future == future and std.meta.eql(entry.owner, wait.owner)) {
-                    _ = self.resources.future_waits.swapRemove(index);
-                    break;
-                }
-            }
-            self.reclaimOrphanedFutures();
-        }
-        try waitDone(future, if (cancelable) .cancelable else .uncancelable);
-    }
-
     /// Records that the calling task waits on `end`, and returns the wait
     /// for `endPipeWait`. Reserves room to detach every waited-on end, so a
     /// node stop never fails to keep one.
@@ -1870,33 +1192,6 @@ pub const Backend = struct {
             }
             _ = self.resources.detached_pipe_ends.swapRemove(index);
             pipe_ops.destroyEnd(self.allocator, end);
-        }
-    }
-
-    /// Marks a future whose collector is gone, such as the future of a
-    /// child that a node stop discarded. It is freed once it is done and
-    /// nothing waits on it.
-    pub fn orphanFuture(_: *Backend, any_future: *Io.AnyFuture) void {
-        const future: *AsyncFuture = @ptrCast(@alignCast(any_future));
-        future.orphaned = true;
-    }
-
-    fn reclaimOrphanedFutures(self: *Backend) void {
-        var index: usize = 0;
-        next: while (index < self.resources.async_futures.items.len) {
-            const future = self.resources.async_futures.items[index];
-            if (!future.orphaned or future.pinned or !future.done) {
-                index += 1;
-                continue;
-            }
-            for (self.resources.future_waits.items) |wait| {
-                if (wait.future == future) {
-                    index += 1;
-                    continue :next;
-                }
-            }
-            _ = self.resources.async_futures.swapRemove(index);
-            future.destroy(self.allocator);
         }
     }
 
@@ -2460,22 +1755,6 @@ pub const Backend = struct {
         }
     }
 
-    fn releaseCompletedGroupStatesForKill(self: *Backend) void {
-        // `killProcessTasks` destroys suspended fibers immediately after this
-        // backend teardown returns. Clear completed group tokens while their
-        // owning task stacks are still mapped; a task killed inside
-        // `Group.await` will never resume to release its state itself.
-        var index: usize = 0;
-        while (index < self.resources.group_states.items.len) {
-            const state = self.resources.group_states.items[index];
-            if (!state.done) {
-                index += 1;
-                continue;
-            }
-            releaseGroupState(state);
-        }
-    }
-
     /// A machine crash of a backend outside a process runtime: its storage
     /// goes stale and its process stops.
     pub fn onDiskCrash(self: *Backend) void {
@@ -2500,7 +1779,7 @@ pub const Backend = struct {
         lifecycle.reapEndedTasks(self, &self.resources, control);
         // Killed waiters are gone now, so a discarded child's future, and a
         // pipe end they waited on, may be.
-        self.reclaimOrphanedFutures();
+        futures.reclaimOrphanedFutures(self);
         self.reclaimIdlePipeEnds();
     }
 
@@ -3098,6 +2377,7 @@ const pipe_ops = pipe_module.Ops(Backend);
 const child_ops = child_module.Ops(Backend);
 const futex_ops = futex_module.Ops(Backend);
 const net_ops = net_module.Ops(Backend);
+const net_udp_ops = @import("net_udp.zig").Ops(Backend);
 
 pub fn deinitBackendOpaque(ptr: *anyopaque, allocator: std.mem.Allocator) void {
     const backend: *Backend = @ptrCast(@alignCast(ptr));
@@ -3122,12 +2402,12 @@ pub fn onProcessRuntimeDiskCrashOpaque(ptr: *anyopaque) void {
 }
 
 fn simFileMemoryMapCreate(userdata: ?*anyopaque, _: Io.File, _: Io.File.MemoryMap.CreateOptions) Io.File.MemoryMap.CreateError!Io.File.MemoryMap {
-    backendFromUserdata(userdata).unmodeled("memory_map");
+    Backend.fromUserdata(userdata).unmodeled("memory_map");
     return error.AccessDenied;
 }
 
 fn simNetBindIp(userdata: ?*anyopaque, address: *const Io.net.IpAddress, options: Io.net.IpAddress.BindOptions) Io.net.IpAddress.BindError!Io.net.Socket {
-    return net_udp_ops.bind(backendFromUserdata(userdata), address.*, options);
+    return net_udp_ops.bind(Backend.fromUserdata(userdata), address.*, options);
 }
 
 /// Zero-copy file sends are not modeled. `Unimplemented` makes the standard
@@ -3152,28 +2432,28 @@ fn simNetWriteFile(
 const sim_vtable: Io.VTable = .{
     .crashHandler = Io.noCrashHandler,
 
-    .async = simAsync,
-    .concurrent = simConcurrent,
-    .await = simAwait,
-    .cancel = simCancel,
+    .async = futures.simAsync,
+    .concurrent = futures.simConcurrent,
+    .await = futures.simAwait,
+    .cancel = futures.simCancel,
 
-    .groupAsync = simGroupAsync,
-    .groupConcurrent = simGroupConcurrent,
-    .groupAwait = simGroupAwait,
-    .groupCancel = simGroupCancel,
+    .groupAsync = futures.simGroupAsync,
+    .groupConcurrent = futures.simGroupConcurrent,
+    .groupAwait = futures.simGroupAwait,
+    .groupCancel = futures.simGroupCancel,
 
-    .recancel = simRecancel,
-    .swapCancelProtection = simSwapCancelProtection,
-    .checkCancel = simCheckCancel,
+    .recancel = futures.simRecancel,
+    .swapCancelProtection = futures.simSwapCancelProtection,
+    .checkCancel = futures.simCheckCancel,
 
     .futexWait = futex_ops.simFutexWait,
     .futexWaitUncancelable = futex_ops.simFutexWaitUncancelable,
     .futexWake = futex_ops.simFutexWake,
 
-    .operate = simOperate,
-    .batchAwaitAsync = simBatchAwaitAsync,
-    .batchAwaitConcurrent = simBatchAwaitConcurrent,
-    .batchCancel = simBatchCancel,
+    .operate = batch.simOperate,
+    .batchAwaitAsync = batch.simBatchAwaitAsync,
+    .batchAwaitConcurrent = batch.simBatchAwaitConcurrent,
+    .batchCancel = batch.simBatchCancel,
 
     .dirCreateDir = file_ops.simDirCreateDir,
     .dirCreateDirPath = file_ops.simDirCreateDirPath,
@@ -3271,630 +2551,8 @@ const sim_vtable: Io.VTable = .{
     .netLookup = net_ops.simNetLookup,
 };
 
-fn backendFromUserdata(userdata: ?*anyopaque) *Backend {
-    return @ptrCast(@alignCast(userdata.?));
-}
-
 fn worldFromUserdata(userdata: ?*anyopaque) *World {
-    return backendFromUserdata(userdata).world;
-}
-
-fn supportsClock(clock: Io.Clock) bool {
-    return switch (clock) {
-        .real, .awake, .boot => true,
-        .cpu_process, .cpu_thread => false,
-    };
-}
-
-/// Heap record backing one spawned `Io.async`/`Io.concurrent` task.
-///
-/// Context and result are stored out-of-line because the caller's context
-/// buffer expires when the vtable call returns, while the result must
-/// survive until `await`/`cancel` collects it.
-const AlignedStorage = struct {
-    bytes: []u8,
-    alignment: std.mem.Alignment,
-
-    fn create(
-        allocator: std.mem.Allocator,
-        len: usize,
-        alignment: std.mem.Alignment,
-    ) error{OutOfMemory}!AlignedStorage {
-        if (len == 0) {
-            const address = alignment.backward(std.math.maxInt(usize));
-            return .{
-                .bytes = @as([*]u8, @ptrFromInt(address))[0..0],
-                .alignment = alignment,
-            };
-        }
-        const ptr = allocator.rawAlloc(len, alignment, @returnAddress()) orelse
-            return error.OutOfMemory;
-        return .{ .bytes = ptr[0..len], .alignment = alignment };
-    }
-
-    fn destroy(self: AlignedStorage, allocator: std.mem.Allocator) void {
-        if (self.bytes.len == 0) return;
-        allocator.rawFree(self.bytes, self.alignment, @returnAddress());
-    }
-};
-
-const GroupState = struct {
-    owner: ResourceOwner,
-    backend: *Backend,
-    group: *Io.Group,
-    id: usize,
-    // Members are linked in monotonic task-ID order only after spawn
-    // succeeds. Cancellation neither allocates nor sorts during teardown.
-    members: std.DoublyLinkedList = .{},
-    done: bool = false,
-
-    fn completionKey(self: *const GroupState) usize {
-        return futex_module.waitKey(.group, self.id);
-    }
-
-    fn addTask(self: *GroupState, closure: *GroupClosure) void {
-        self.members.append(&closure.member);
-        self.done = false;
-    }
-
-    fn completeTask(self: *GroupState, closure: *GroupClosure) void {
-        self.members.remove(&closure.member);
-        if (self.members.first != null) return;
-        self.done = true;
-        if (self.backend.task_runtime) |runtime| {
-            _ = runtime.wake(self.completionKey(), std.math.maxInt(usize));
-        }
-    }
-};
-
-const GroupClosure = struct {
-    /// The member task, once spawned.
-    owner: ResourceOwner,
-    backend: *Backend,
-    state: ?*GroupState,
-    member: std.DoublyLinkedList.Node = .{},
-    task_id: u64 = std.math.maxInt(u64),
-    /// The simulated program whose task started this one, which it
-    /// belongs to as a thread belongs to its process.
-    program: ?i64 = null,
-    joining_program: bool = false,
-    start: *const fn (context: *const anyopaque) void,
-    context: AlignedStorage,
-
-    fn create(
-        backend: *Backend,
-        state: *GroupState,
-        context: []const u8,
-        context_alignment: std.mem.Alignment,
-        start: *const fn (context: *const anyopaque) void,
-    ) error{OutOfMemory}!*GroupClosure {
-        const closure = try backend.allocator.create(GroupClosure);
-        errdefer backend.allocator.destroy(closure);
-        const context_copy = try AlignedStorage.create(
-            backend.allocator,
-            context.len,
-            context_alignment,
-        );
-        errdefer context_copy.destroy(backend.allocator);
-        @memcpy(context_copy.bytes, context);
-        closure.* = .{
-            .owner = backend.processOwner(),
-            .backend = backend,
-            .state = state,
-            .start = start,
-            .context = context_copy,
-        };
-        return closure;
-    }
-
-    fn fromMember(node: *std.DoublyLinkedList.Node) *GroupClosure {
-        // On 32-bit targets a list node may have weaker alignment than
-        // its enclosing closure. Every member is embedded in a closure.
-        return @alignCast(@fieldParentPtr("member", node));
-    }
-
-    fn destroy(self: *GroupClosure, allocator: std.mem.Allocator) void {
-        self.context.destroy(allocator);
-        allocator.destroy(self);
-    }
-
-    fn cancelForKill(self: *GroupClosure) void {
-        const state = self.state orelse return;
-        self.state = null;
-        state.completeTask(self);
-    }
-
-    fn run(raw: *anyopaque) void {
-        const closure: *GroupClosure = @ptrCast(@alignCast(raw));
-        closure.start(closure.context.bytes.ptr);
-        if (closure.state) |state| state.completeTask(closure);
-        closure.state = null;
-        if (closure.joining_program) {
-            const runtime = closure.backend.task_runtime.?;
-            _ = runtime.wake(futex_module.waitKey(.task, @intCast(closure.task_id)), 1);
-        }
-        releaseGroupClosure(closure);
-    }
-};
-
-/// Stable result record returned through `Io.AnyFuture`.
-///
-/// Process kill completes the record with a zero value, but it must remain
-/// valid until a caller collects it through `await` or `cancel`.
-const AsyncFuture = struct {
-    owner: ResourceOwner,
-    backend: *Backend,
-    task_id: u64 = 0,
-    /// As `GroupClosure.program`.
-    program: ?i64 = null,
-    done: bool = false,
-    result: AlignedStorage,
-    cancel_acknowledged: bool = false,
-    /// No caller can collect the record any more.
-    orphaned: bool = false,
-    /// An unregistered wait may still read the record.
-    pinned: bool = false,
-
-    fn create(
-        backend: *Backend,
-        result_len: usize,
-        result_alignment: std.mem.Alignment,
-    ) error{OutOfMemory}!*AsyncFuture {
-        const future = try backend.allocator.create(AsyncFuture);
-        errdefer backend.allocator.destroy(future);
-        const result = try AlignedStorage.create(backend.allocator, result_len, result_alignment);
-        errdefer result.destroy(backend.allocator);
-
-        future.* = .{
-            .owner = backend.processOwner(),
-            .backend = backend,
-            .result = result,
-        };
-        return future;
-    }
-
-    fn destroy(self: *AsyncFuture, allocator: std.mem.Allocator) void {
-        self.result.destroy(allocator);
-        allocator.destroy(self);
-    }
-
-    fn completionKey(self: *const AsyncFuture) usize {
-        return futex_module.waitKey(.task, @intCast(self.task_id));
-    }
-
-    /// Publish cancellation completion for a future whose task was killed.
-    ///
-    /// `std.Io`'s single-future ABI has no cancellation error channel here, so
-    /// the least surprising simulator behavior is to unblock awaiters with a
-    /// zeroed result after the owning process has been killed.
-    fn cancelForKill(self: *AsyncFuture) void {
-        if (self.done) return;
-        @memset(self.result.bytes, 0);
-        self.done = true;
-        if (self.backend.task_runtime) |runtime| {
-            _ = runtime.wake(self.completionKey(), std.math.maxInt(usize));
-        }
-    }
-};
-
-/// Execution-only state for one scheduled async task.
-///
-/// Unlike `AsyncFuture`, this closure is not exposed to the caller. Its copied
-/// context can therefore be reclaimed as soon as the task completes or a
-/// process kill retires the task before it resumes.
-const AsyncClosure = struct {
-    /// The task that runs it, once spawned.
-    owner: ResourceOwner,
-    backend: *Backend,
-    future: *AsyncFuture,
-    start: *const fn (context: *const anyopaque, result: *anyopaque) void,
-    context: AlignedStorage,
-
-    fn create(
-        backend: *Backend,
-        future: *AsyncFuture,
-        context: []const u8,
-        context_alignment: std.mem.Alignment,
-        start: *const fn (context: *const anyopaque, result: *anyopaque) void,
-    ) error{OutOfMemory}!*AsyncClosure {
-        const closure = try backend.allocator.create(AsyncClosure);
-        errdefer backend.allocator.destroy(closure);
-        const context_copy = try AlignedStorage.create(backend.allocator, context.len, context_alignment);
-        errdefer context_copy.destroy(backend.allocator);
-        @memcpy(context_copy.bytes, context);
-        closure.* = .{
-            .owner = backend.processOwner(),
-            .backend = backend,
-            .future = future,
-            .start = start,
-            .context = context_copy,
-        };
-        return closure;
-    }
-
-    fn destroy(self: *AsyncClosure, allocator: std.mem.Allocator) void {
-        self.context.destroy(allocator);
-        allocator.destroy(self);
-    }
-
-    /// Task entry: run the user function, then publish completion and release
-    /// the task-only closure while the future waits for collection.
-    fn run(raw: *anyopaque) void {
-        const closure: *AsyncClosure = @ptrCast(@alignCast(raw));
-        const future = closure.future;
-        const backend = closure.backend;
-        closure.start(closure.context.bytes.ptr, future.result.bytes.ptr);
-        const runtime = backend.task_runtime orelse unreachable;
-        future.cancel_acknowledged = runtime.cancelAcknowledged();
-        future.done = true;
-        _ = runtime.wake(future.completionKey(), std.math.maxInt(usize));
-        releaseAsyncClosure(closure);
-    }
-};
-
-fn simAsync(
-    userdata: ?*anyopaque,
-    result: []u8,
-    result_alignment: std.mem.Alignment,
-    context: []const u8,
-    context_alignment: std.mem.Alignment,
-    start: *const fn (context: *const anyopaque, result: *anyopaque) void,
-) ?*Io.AnyFuture {
-    const backend = backendFromUserdata(userdata);
-    if (!backend.processIsAlive()) {
-        @memset(result, 0);
-        return null;
-    }
-    return simConcurrent(userdata, result.len, result_alignment, context, context_alignment, start) catch {
-        // No task runtime attached: run eagerly on the caller, preserving
-        // `async` semantics (concurrency is optional for it).
-        start(context.ptr, result.ptr);
-        return null;
-    };
-}
-
-const AcquiredGroupState = struct {
-    state: *GroupState,
-    created: bool,
-};
-
-fn acquireGroupState(backend: *Backend, group: *Io.Group) error{OutOfMemory}!AcquiredGroupState {
-    if (group.token.load(.acquire)) |token| {
-        return .{ .state = @ptrCast(@alignCast(token)), .created = false };
-    }
-
-    const state = try backend.allocator.create(GroupState);
-    errdefer backend.allocator.destroy(state);
-    state.* = .{
-        .owner = backend.processOwner(),
-        .backend = backend,
-        .group = group,
-        .id = backend.allocateGroupId(),
-    };
-    try backend.resources.group_states.append(backend.allocator, state);
-    errdefer _ = backend.resources.group_states.pop();
-
-    if (group.token.cmpxchgStrong(null, @ptrCast(state), .acq_rel, .acquire)) |token| {
-        _ = backend.resources.group_states.pop();
-        backend.allocator.destroy(state);
-        return .{ .state = @ptrCast(@alignCast(token)), .created = false };
-    }
-    return .{ .state = state, .created = true };
-}
-
-fn releaseGroupState(state: *GroupState) void {
-    const backend = state.backend;
-    state.group.token.store(null, .release);
-    for (backend.resources.group_states.items, 0..) |candidate, index| {
-        if (candidate == state) {
-            _ = backend.resources.group_states.swapRemove(index);
-            break;
-        }
-    }
-    backend.allocator.destroy(state);
-}
-
-/// Give up a group whose members cannot make further progress because the
-/// scheduler has entered a terminal failure state. The closures can outlive
-/// the public group token during backend teardown, so sever their pointers
-/// before releasing the shared state.
-fn abandonGroupState(state: *GroupState) void {
-    while (state.members.popFirst()) |node| {
-        const closure = GroupClosure.fromMember(node);
-        closure.state = null;
-    }
-    releaseGroupState(state);
-}
-
-fn spawnGroupTask(
-    backend: *Backend,
-    group: *Io.Group,
-    context: []const u8,
-    context_alignment: std.mem.Alignment,
-    start: *const fn (context: *const anyopaque) void,
-) Io.ConcurrentError!void {
-    if (!backend.processIsAlive() or child_ops.callerExiting(backend)) return error.ConcurrencyUnavailable;
-    const runtime = backend.task_runtime orelse return error.ConcurrencyUnavailable;
-    const acquired = acquireGroupState(backend, group) catch return error.ConcurrencyUnavailable;
-    errdefer if (acquired.created) releaseGroupState(acquired.state);
-
-    const closure = GroupClosure.create(
-        backend,
-        acquired.state,
-        context,
-        context_alignment,
-        start,
-    ) catch return error.ConcurrencyUnavailable;
-    errdefer closure.destroy(backend.allocator);
-
-    backend.resources.group_closures.append(backend.allocator, closure) catch
-        return error.ConcurrencyUnavailable;
-    errdefer _ = backend.resources.group_closures.pop();
-
-    closure.program = backend.callerPid();
-    closure.task_id = try runtime.spawn(GroupClosure.run, closure);
-    closure.owner.task = closure.task_id;
-    acquired.state.addTask(closure);
-}
-
-fn simGroupAsync(
-    userdata: ?*anyopaque,
-    group: *Io.Group,
-    context: []const u8,
-    context_alignment: std.mem.Alignment,
-    start: *const fn (context: *const anyopaque) void,
-) void {
-    const backend = backendFromUserdata(userdata);
-    if (!backend.processIsAlive()) return;
-    spawnGroupTask(backend, group, context, context_alignment, start) catch {
-        start(context.ptr);
-    };
-}
-
-fn simGroupConcurrent(
-    userdata: ?*anyopaque,
-    group: *Io.Group,
-    context: []const u8,
-    context_alignment: std.mem.Alignment,
-    start: *const fn (context: *const anyopaque) void,
-) Io.ConcurrentError!void {
-    try spawnGroupTask(
-        backendFromUserdata(userdata),
-        group,
-        context,
-        context_alignment,
-        start,
-    );
-}
-
-fn simGroupAwait(
-    userdata: ?*anyopaque,
-    group: *Io.Group,
-    token: *anyopaque,
-) Io.Cancelable!void {
-    const backend = backendFromUserdata(userdata);
-    const state: *GroupState = @ptrCast(@alignCast(token));
-    std.debug.assert(state.backend == backend);
-    std.debug.assert(state.group == group);
-    const runtime = backend.task_runtime orelse unreachable;
-    var canceled = false;
-
-    if (!state.done) {
-        if (runtime.inTask()) {
-            const wait_set = backend.futex_wait_set orelse unreachable;
-            while (!state.done) {
-                if (canceled) {
-                    runtime.block(state.completionKey());
-                    continue;
-                }
-                switch (wait_set.blockUntilCancelable(state.completionKey(), null)) {
-                    .woken => {},
-                    .timed_out => unreachable,
-                    .failed => {
-                        canceled = true;
-                        requestGroupCancel(backend, state);
-                    },
-                    .canceled => {
-                        canceled = true;
-                        requestGroupCancel(backend, state);
-                    },
-                }
-            }
-        } else {
-            runtime.runUntilDone(&state.done) catch {
-                return error.Canceled;
-            };
-        }
-    }
-    releaseGroupState(state);
-    if (canceled) return error.Canceled;
-}
-
-fn simGroupCancel(userdata: ?*anyopaque, group: *Io.Group, token: *anyopaque) void {
-    const backend = backendFromUserdata(userdata);
-    const state: *GroupState = @ptrCast(@alignCast(token));
-    std.debug.assert(state.backend == backend);
-    std.debug.assert(state.group == group);
-
-    if (!state.done) requestGroupCancel(backend, state);
-    // A terminal scheduler failure is reported through Group.await's narrow
-    // cancellation channel. Group.cancel itself cannot return an error, so
-    // detach the unreachable members and still satisfy its token-clearing
-    // contract instead of panicking while the runner reports the deadlock.
-    simGroupAwait(userdata, group, token) catch {
-        if (group.token.load(.acquire)) |active_token| {
-            if (active_token == token) abandonGroupState(state);
-        }
-    };
-}
-
-/// Arm cancellation requests on every live member of `state`, in ascending
-/// task order so delivery is deterministic regardless of spawn interleaving.
-fn requestGroupCancel(backend: *Backend, state: *GroupState) void {
-    const runtime = backend.task_runtime orelse return;
-
-    var cursor = state.members.first;
-    while (cursor) |node| : (cursor = node.next) {
-        const closure = GroupClosure.fromMember(node);
-        runtime.requestCancel(closure.task_id);
-    }
-}
-
-fn simConcurrent(
-    userdata: ?*anyopaque,
-    result_len: usize,
-    result_alignment: std.mem.Alignment,
-    context: []const u8,
-    context_alignment: std.mem.Alignment,
-    start: *const fn (context: *const anyopaque, result: *anyopaque) void,
-) Io.ConcurrentError!*Io.AnyFuture {
-    const backend = backendFromUserdata(userdata);
-    if (!backend.processIsAlive() or child_ops.callerExiting(backend)) return error.ConcurrencyUnavailable;
-    const runtime = backend.task_runtime orelse return error.ConcurrencyUnavailable;
-
-    const future = AsyncFuture.create(
-        backend,
-        result_len,
-        result_alignment,
-    ) catch return error.ConcurrencyUnavailable;
-    errdefer future.destroy(backend.allocator);
-
-    backend.resources.async_futures.append(backend.allocator, future) catch return error.ConcurrencyUnavailable;
-    errdefer _ = backend.resources.async_futures.pop();
-
-    const closure = AsyncClosure.create(
-        backend,
-        future,
-        context,
-        context_alignment,
-        start,
-    ) catch return error.ConcurrencyUnavailable;
-    errdefer closure.destroy(backend.allocator);
-
-    backend.resources.async_closures.append(backend.allocator, closure) catch return error.ConcurrencyUnavailable;
-    errdefer _ = backend.resources.async_closures.pop();
-
-    // A cooperative task is a unit of concurrency in the deterministic
-    // simulation: it makes progress whenever the caller suspends, which is
-    // what `concurrent` requires of single-threaded executors.
-    future.program = backend.callerPid();
-    future.task_id = try runtime.spawn(AsyncClosure.run, closure);
-    closure.owner.task = future.task_id;
-    return @ptrCast(future);
-}
-
-fn simAwait(
-    userdata: ?*anyopaque,
-    any_future: *Io.AnyFuture,
-    result: []u8,
-    result_alignment: std.mem.Alignment,
-) void {
-    _ = result_alignment;
-    _ = backendFromUserdata(userdata);
-    awaitFuture(any_future, result, true);
-}
-
-fn awaitFuture(any_future: *Io.AnyFuture, result: []u8, cancelable: bool) void {
-    const future: *AsyncFuture = @ptrCast(@alignCast(any_future));
-    waitDone(future, if (cancelable) .forward else .uncancelable) catch unreachable;
-    @memcpy(result, future.result.bytes[0..result.len]);
-    releaseFuture(future);
-}
-
-const WaitMode = enum {
-    uncancelable,
-    /// Returns `error.Canceled` and leaves the task running.
-    cancelable,
-    /// Forwards the cancellation to the task and keeps waiting, as `await`
-    /// does.
-    forward,
-};
-
-fn waitDone(future: *AsyncFuture, mode: WaitMode) Io.Cancelable!void {
-    if (future.done) return;
-    // A future exists only when `async` or `concurrent` found a runtime.
-    const runtime = future.backend.task_runtime orelse unreachable;
-    if (!runtime.inTask()) {
-        runtime.runUntilDone(&future.done) catch runtime.abortFailed();
-        return;
-    }
-    var forwarded = false;
-    while (!future.done) {
-        if (mode == .uncancelable or forwarded) {
-            runtime.block(future.completionKey());
-            continue;
-        }
-        runtime.blockCancelable(future.completionKey()) catch |err| switch (err) {
-            error.Canceled => switch (mode) {
-                .cancelable => return error.Canceled,
-                .forward => {
-                    forwarded = true;
-                    runtime.requestCancel(future.task_id);
-                },
-                .uncancelable => unreachable,
-            },
-            error.SchedulerFailed => runtime.abortFailed(),
-        };
-    }
-    // Await transfers cancellation responsibility to the child only
-    // when it acknowledges the request, matching std.Io.Threaded.
-    if (forwarded and !future.cancel_acknowledged) runtime.recancel();
-}
-
-fn requestCancel(future: *AsyncFuture) void {
-    if (future.done) return;
-    // The task receives `error.Canceled` at its next cancellation point;
-    // cooperative tasks cannot be preempted mid-run, so a task that never
-    // reaches one runs to completion.
-    const runtime = future.backend.task_runtime orelse unreachable;
-    runtime.requestCancel(future.task_id);
-}
-
-fn simCancel(
-    userdata: ?*anyopaque,
-    any_future: *Io.AnyFuture,
-    result: []u8,
-    result_alignment: std.mem.Alignment,
-) void {
-    requestCancel(@ptrCast(@alignCast(any_future)));
-    _ = userdata;
-    _ = result_alignment;
-    // Explicit cancel joins without consuming the caller's cancellation.
-    awaitFuture(any_future, result, false);
-}
-
-fn releaseFuture(future: *AsyncFuture) void {
-    const backend = future.backend;
-    for (backend.resources.async_futures.items, 0..) |candidate, index| {
-        if (candidate == future) {
-            _ = backend.resources.async_futures.swapRemove(index);
-            break;
-        }
-    }
-    future.destroy(backend.allocator);
-}
-
-fn releaseAsyncClosure(closure: *AsyncClosure) void {
-    const backend = closure.backend;
-    for (backend.resources.async_closures.items, 0..) |candidate, index| {
-        if (candidate == closure) {
-            _ = backend.resources.async_closures.swapRemove(index);
-            closure.destroy(backend.allocator);
-            return;
-        }
-    }
-    unreachable;
-}
-
-fn releaseGroupClosure(closure: *GroupClosure) void {
-    const backend = closure.backend;
-    for (backend.resources.group_closures.items, 0..) |candidate, index| {
-        if (candidate == closure) {
-            _ = backend.resources.group_closures.swapRemove(index);
-            break;
-        }
-    }
-    closure.destroy(backend.allocator);
+    return Backend.fromUserdata(userdata).world;
 }
 
 fn simRandom(userdata: ?*anyopaque, buffer: []u8) void {
@@ -3911,245 +2569,20 @@ fn simRandomSecure(userdata: ?*anyopaque, buffer: []u8) Io.RandomSecureError!voi
     simRandom(userdata, buffer);
 }
 
-fn simRecancel(userdata: ?*anyopaque) void {
-    const backend = backendFromUserdata(userdata);
-    // Without a scheduler there are no cancelable tasks, so cancellation
-    // checks stay inert instead of asserting.
-    const runtime = backend.task_runtime orelse return;
-    runtime.recancel();
-}
-
-fn simSwapCancelProtection(userdata: ?*anyopaque, new: Io.CancelProtection) Io.CancelProtection {
-    const backend = backendFromUserdata(userdata);
-    const runtime = backend.task_runtime orelse return .unblocked;
-    return runtime.swapCancelProtection(new);
-}
-
-fn simCheckCancel(userdata: ?*anyopaque) Io.Cancelable!void {
-    const backend = backendFromUserdata(userdata);
-    const runtime = backend.task_runtime orelse return;
-    if (runtime.takeCancelRequest()) return error.Canceled;
-}
-
-const net_tcp_ops = net_tcp_module.Ops(Backend);
-const net_udp_ops = @import("net_udp.zig").Ops(Backend);
-
-fn streamReadReady(backend: *Backend, handle: SocketHandle) bool {
-    const connection = backend.connection(handle) orelse return true;
-    if (connection.closed) return true;
-    if (connection.udp) {
-        const engine = backend.udpEngine().?;
-        return engine.peer(descriptor.id(handle)) == null or engine.peek(descriptor.id(handle)) != null;
-    }
-    if (connection.tcp != null) {
-        const engine = backend.tcpEngine() orelse return true;
-        return net_tcp_ops.readReady(engine, connection);
-    }
-    if (connection.inbox.items.len > 0 or connection.read_error != null or
-        connection.read_failed or connection.read_shutdown) return true;
-    return connection.unix and net_ops.peerFinished(connection);
-}
-
-fn streamWriteReady(backend: *Backend, handle: SocketHandle, write: anytype) bool {
-    const connection = backend.connection(handle) orelse return true;
-    if (writev.length(write.header, write.data, write.splat) == 0) return true;
-    if (connection.unix) return net_ops.unixWriteReady(backend, connection);
-    if (connection.closed or connection.tcp == null) return true;
-    const engine = backend.tcpEngine() orelse return true;
-    return net_tcp_ops.writeReady(engine, connection);
-}
-
-/// File stdio can name the same stream as a network operation. Both must
-/// agree about immediate errors, empty writes and socket backpressure.
-fn simOperationReady(backend: *Backend, operation: Io.Operation) bool {
-    return switch (operation) {
-        .net_receive => |op| net_udp_ops.receiveReady(backend, op),
-        .net_read => |read| streamReadReady(backend, read.socket_handle),
-        .net_write => |write| write.control.len != 0 or streamWriteReady(backend, write.socket_handle, write),
-        .file_read_streaming => |read| if (backend.pipeEnd(read.file.handle)) |end|
-            pipe_module.readReady(end)
-        else
-            streamReadReady(backend, read.file.handle),
-        .file_write_streaming => |write| if (backend.pipeEnd(write.file.handle)) |end|
-            writev.length(write.header, write.data, write.splat) == 0 or pipe_module.writeReady(end)
-        else
-            streamWriteReady(backend, write.file.handle, write),
-        else => true,
-    };
-}
-
-fn batchHandle(operation: Io.Operation) ?u64 {
-    return switch (operation) {
-        .net_receive => |op| descriptor.id(op.socket_handle),
-        .net_read => |read| descriptor.id(read.socket_handle),
-        .net_write => |write| descriptor.id(write.socket_handle),
-        .file_read_streaming => |read| descriptor.id(read.file.handle),
-        .file_write_streaming => |write| descriptor.id(write.file.handle),
-        else => null,
-    };
-}
-
-fn simBatchAwait(backend: *Backend, batch: *Io.Batch, deadline: ?*const clocks_module.Deadline, concurrent: bool) (Io.Cancelable || Io.Timeout.Error || Io.ConcurrentError)!void {
-    while (true) {
-        if (backend.task_runtime) |runtime| {
-            if (runtime.takeCancelRequest()) return error.Canceled;
-        }
-        var prev_index: Io.Operation.OptionalIndex = .none;
-        var index = batch.submitted.head;
-        var any_ready = false;
-        while (index != .none) {
-            const storage = &batch.storage[index.toIndex()];
-            const next_index = storage.submission.node.next;
-            const ready = simOperationReady(backend, storage.submission.operation);
-            if (ready or (!concurrent and batch.completed.head == .none and !any_ready and next_index == .none and prev_index == .none)) {
-                // Without concurrency a lone operation may simply block.
-                const result = try simOperate(backend, storage.submission.operation);
-                switch (prev_index) {
-                    .none => batch.submitted.head = next_index,
-                    else => batch.storage[prev_index.toIndex()].submission.node.next = next_index,
-                }
-                if (next_index == .none) batch.submitted.tail = prev_index;
-                switch (batch.completed.tail) {
-                    .none => batch.completed.head = index,
-                    else => |tail_index| batch.storage[tail_index.toIndex()].completion.node.next = index,
-                }
-                storage.* = .{ .completion = .{ .node = .{ .next = .none }, .result = result } };
-                batch.completed.tail = index;
-                any_ready = true;
-            } else {
-                prev_index = index;
-            }
-            index = next_index;
-        }
-        if (batch.completed.head != .none or batch.submitted.head == .none) return;
-        if (deadline) |at| if (at.expired(backend.world.now())) return error.Timeout;
-        const wait_set = backend.futex_wait_set orelse return error.ConcurrencyUnavailable;
-        // In-memory IP streams (no network configured) never wake a batch;
-        // Unix streams and pipe ends do.
-        var watched = batch.submitted.head;
-        while (watched != .none) {
-            const storage = &batch.storage[watched.toIndex()];
-            const handle = batchHandle(storage.submission.operation) orelse {
-                watched = storage.submission.node.next;
-                continue;
-            };
-            if (backend.connection(descriptor.fromId(handle))) |connection| {
-                if (connection.tcp == null and !connection.udp and !connection.unix) return error.ConcurrencyUnavailable;
-            } else if (backend.pipeEnd(descriptor.fromId(handle)) == null) return error.ConcurrencyUnavailable;
-            watched = storage.submission.node.next;
-        }
-        const key = futex_module.waitKey(.connection, futex_module.max_wait_key_payload - backend.next_batch_key);
-        backend.next_batch_key += 1;
-        const registered_from = backend.resources.batch_waiters.items.len;
-        watched = batch.submitted.head;
-        while (watched != .none) {
-            const storage = &batch.storage[watched.toIndex()];
-            if (batchHandle(storage.submission.operation)) |handle| {
-                backend.resources.batch_waiters.append(backend.allocator, .{
-                    .owner = backend.taskOwner(),
-                    .handle = handle,
-                    .key = key,
-                }) catch {
-                    backend.resources.batch_waiters.shrinkRetainingCapacity(registered_from);
-                    return error.ConcurrencyUnavailable;
-                };
-            }
-            watched = storage.submission.node.next;
-        }
-        const result = wait_set.blockUntilDeadline(key, deadline, true);
-        var cursor: usize = 0;
-        while (cursor < backend.resources.batch_waiters.items.len) {
-            if (backend.resources.batch_waiters.items[cursor].key == key) {
-                _ = backend.resources.batch_waiters.swapRemove(cursor);
-            } else cursor += 1;
-        }
-        switch (result) {
-            .woken, .timed_out => {},
-            .canceled, .failed => return error.Canceled,
-        }
-        // Honor the raw deadline before consuming readiness from a rounded
-        // wakeup. Keep the initial ready-operation pass above, so a zero-time
-        // poll can still complete without blocking.
-        if (deadline) |at| if (at.expired(backend.world.now())) return error.Timeout;
-    }
-}
-
-fn simBatchAwaitAsync(userdata: ?*anyopaque, batch: *Io.Batch) Io.Cancelable!void {
-    const backend = backendFromUserdata(userdata);
-    simBatchAwait(backend, batch, null, false) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
-        error.Timeout, error.ConcurrencyUnavailable => unreachable,
-    };
-}
-
-fn simBatchAwaitConcurrent(userdata: ?*anyopaque, batch: *Io.Batch, timeout: Io.Timeout) Io.Batch.AwaitConcurrentError!void {
-    const backend = backendFromUserdata(userdata);
-    if (timeout != .none and !supportsClock(clocks_module.baseClock(timeout))) return error.ConcurrencyUnavailable;
-    if (timeout == .none) return simBatchAwait(backend, batch, null, true);
-    var deadline: clocks_module.Deadline = undefined;
-    backend.armDeadline(&deadline, timeout);
-    defer backend.disarmDeadline(&deadline);
-    try simBatchAwait(backend, batch, &deadline, true);
-}
-
-fn simBatchCancel(_: ?*anyopaque, _: *Io.Batch) void {
-    // Operations complete synchronously once ready; none is ever pending.
-}
-
-fn simOperate(userdata: ?*anyopaque, operation: Io.Operation) Io.Cancelable!Io.Operation.Result {
-    return switch (operation) {
-        .file_read_streaming => |read| .{
-            .file_read_streaming = file_ops.simFileReadStreaming(userdata, read.file, read.data) catch |err| switch (err) {
-                error.Canceled => return error.Canceled,
-                else => @errorCast(err),
-            },
-        },
-        .file_write_streaming => |write| .{
-            .file_write_streaming = file_ops.simFileWriteStreaming(userdata, write.file, write.header, write.data, write.splat) catch |err| switch (err) {
-                error.Canceled => return error.Canceled,
-                else => @errorCast(err),
-            },
-        },
-        .device_io_control => unreachable,
-        .net_receive => |op| .{ .net_receive = try net_udp_ops.receive(backendFromUserdata(userdata), op) },
-        .net_send => |op| .{ .net_send = try net_udp_ops.send(backendFromUserdata(userdata), op) },
-        .net_read => |read| blk: {
-            const data_len = net_ops.simNetRead(userdata, read.socket_handle, read.data) catch |err| switch (err) {
-                error.Canceled => return error.Canceled,
-                else => break :blk .{ .net_read = @errorCast(err) },
-            };
-            // Simulated TCP streams carry no ancillary data.
-            break :blk .{ .net_read = .{ .data_len = data_len } };
-        },
-        .net_write => |write| blk: {
-            // Do not silently discard unsupported ancillary data or send its payload.
-            if (write.control.len != 0) {
-                backendFromUserdata(userdata).unmodeled("net_write_control");
-                break :blk .{ .net_write = error.Unexpected };
-            }
-            const written = net_ops.simNetWrite(userdata, write.socket_handle, write.header, write.data, write.splat) catch |err| switch (err) {
-                error.Canceled => return error.Canceled,
-                else => break :blk .{ .net_write = @errorCast(err) },
-            };
-            break :blk .{ .net_write = written };
-        },
-    };
-}
-
 fn simNow(userdata: ?*anyopaque, clock: Io.Clock) Io.Timestamp {
-    if (!supportsClock(clock)) return .zero;
-    const backend = backendFromUserdata(userdata);
+    if (!Backend.supportsClock(clock)) return .zero;
+    const backend = Backend.fromUserdata(userdata);
     return .fromNanoseconds(@intCast(backend.world.hostClockNow(backend.clockHost(), clock)));
 }
 
 fn simClockResolution(userdata: ?*anyopaque, clock: Io.Clock) Io.Clock.ResolutionError!Io.Duration {
-    if (!supportsClock(clock)) return error.ClockUnavailable;
+    if (!Backend.supportsClock(clock)) return error.ClockUnavailable;
     const world = worldFromUserdata(userdata);
     return .fromNanoseconds(@intCast(world.clock().tick_ns));
 }
 
 fn simSleep(userdata: ?*anyopaque, timeout: Io.Timeout) Io.Cancelable!void {
-    const backend = backendFromUserdata(userdata);
+    const backend = Backend.fromUserdata(userdata);
     if (!backend.processIsAlive()) return error.Canceled;
     // A cancellation point delivers an armed request even for zero-length
     // sleeps that would return without parking.
@@ -4157,7 +2590,7 @@ fn simSleep(userdata: ?*anyopaque, timeout: Io.Timeout) Io.Cancelable!void {
         if (runtime.takeCancelRequest()) return error.Canceled;
     }
     const world = backend.world;
-    if (timeout == .none or !supportsClock(clocks_module.baseClock(timeout))) return;
+    if (timeout == .none or !Backend.supportsClock(clocks_module.baseClock(timeout))) return;
     var deadline: clocks_module.Deadline = undefined;
     backend.armDeadline(&deadline, timeout);
     defer backend.disarmDeadline(&deadline);

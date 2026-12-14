@@ -110,10 +110,6 @@ pub fn Ops(comptime Backend: type) type {
     return struct {
         const pipe_ops = pipe_module.Ops(Backend);
 
-        fn backendFromUserdata(userdata: ?*anyopaque) *Backend {
-            return @ptrCast(@alignCast(userdata.?));
-        }
-
         fn findProgram(backend: *Backend, argv0: []const u8) ?*const Program {
             const base = std.fs.path.basename(argv0);
             for (backend.programs) |*program| {
@@ -303,7 +299,7 @@ pub fn Ops(comptime Backend: type) type {
         }
 
         pub fn spawn(userdata: ?*anyopaque, options: std.process.SpawnOptions) std.process.SpawnError!std.process.Child {
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             if (!backend.processIsAlive()) return error.OperationUnsupported;
             if (options.argv.len == 0) return error.InvalidExe;
             if (options.exe == .file) return unsupported(backend, "process_spawn_exe_file");
@@ -500,7 +496,7 @@ pub fn Ops(comptime Backend: type) type {
 
         /// Reports `.unknown` for a child that a node kill discarded.
         pub fn wait(userdata: ?*anyopaque, std_child: *std.process.Child) std.process.Child.WaitError!std.process.Child.Term {
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             const pid = std_child.id.?;
             if (findChild(backend, pid)) |index| {
                 try backend.waitFutureDone(backend.resources.children.items[index].future.any_future.?, true);
@@ -512,7 +508,7 @@ pub fn Ops(comptime Backend: type) type {
 
         /// Sends `Signal.term` and waits for the child to end, as `std.process.Child.kill` does.
         pub fn kill(userdata: ?*anyopaque, std_child: *std.process.Child) void {
-            const backend = backendFromUserdata(userdata);
+            const backend = Backend.fromUserdata(userdata);
             const pid = std_child.id.?;
             const index = findChild(backend, pid) orelse return release(backend, std_child);
             deliver(backend, backend.resources.children.items[index], .term);
