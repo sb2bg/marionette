@@ -2809,6 +2809,7 @@ test "io: canceling Future.await forwards cancellation and joins the child" {
 const FutureAwaitMode = enum { acknowledge, ignore, rearm, protected, explicit_cancel, nested };
 
 const FutureAwaitState = struct {
+    release: Io.Event = .unset,
     started: Io.Event = .unset,
     child_canceled: bool = false,
     parent_canceled_after_join: bool = false,
@@ -2819,18 +2820,16 @@ const FutureAwaitState = struct {
 fn futureAwaitChild(io: Io, state: *FutureAwaitState, mode: FutureAwaitMode) u32 {
     state.started.set(io);
     if (mode == .ignore or mode == .protected) {
-        const old = Io.swapCancelProtection(io, .blocked);
-        defer _ = Io.swapCancelProtection(io, old);
-        Io.sleep(io, .fromMilliseconds(10), .awake) catch unreachable;
+        state.release.waitUncancelable(io);
+        if (mode == .protected) Io.checkCancel(io) catch {
+            state.child_canceled = true;
+        };
     } else {
-        Io.sleep(io, .fromSeconds(1), .awake) catch {
+        // Only cancellation can finish this wait.
+        var pending: Io.Event = .unset;
+        pending.wait(io) catch {
             state.child_canceled = true;
             if (mode == .rearm) Io.recancel(io);
-            if (mode == .explicit_cancel) {
-                const old = Io.swapCancelProtection(io, .blocked);
-                defer _ = Io.swapCancelProtection(io, old);
-                Io.sleep(io, .fromMilliseconds(10), .awake) catch unreachable;
-            }
         };
     }
     return 42;
@@ -2843,11 +2842,20 @@ fn futureAwaitMiddle(io: Io, state: *FutureAwaitState) u32 {
 }
 
 fn futureAwaitParent(io: Io, state: *FutureAwaitState, mode: FutureAwaitMode) void {
-    const old = if (mode == .protected) Io.swapCancelProtection(io, .blocked) else null;
     var child = if (mode == .nested)
         Io.concurrent(io, futureAwaitMiddle, .{ io, state }) catch @panic("middle spawn failed")
     else
         Io.concurrent(io, futureAwaitChild, .{ io, state, mode }) catch @panic("child spawn failed");
+    // An ignored request, a protected await or an explicit child cancel
+    // can finish before the caller gets CPU time to cancel the parent.
+    // Arrange a pending request at join entry for those cases. The other
+    // cases exercise forwarding while the parent is already waiting.
+    if (mode == .ignore or mode == .protected or mode == .explicit_cancel) {
+        var pending: Io.Event = .unset;
+        pending.wait(io) catch Io.recancel(io);
+        state.release.set(io);
+    }
+    const old = if (mode == .protected) Io.swapCancelProtection(io, .blocked) else null;
     state.result = if (mode == .explicit_cancel) child.cancel(io) else child.await(io);
     state.child_joined = true;
     if (old) |protection| _ = Io.swapCancelProtection(io, protection);
