@@ -31,7 +31,7 @@ pub fn Ops(comptime Backend: type) type {
             const host = (try backend.allocateNetworkNode()) orelse return error.NetworkDown;
             const state = try backend.allocator.create(Backend.ConnectionState);
             errdefer backend.allocator.destroy(state);
-            state.* = .{ .address = address, .node = host, .udp = true };
+            state.* = .{ .address = address, .node = host, .transport = .udp };
             const handle = try backend.createHandle(.{ .connection = state });
             errdefer _ = backend.resources.handles.pop();
             state.address = try backend.udpEngine().?.open(host, descriptor.id(handle), address, connected);
@@ -83,7 +83,7 @@ pub fn Ops(comptime Backend: type) type {
             };
             try takeCancel(backend);
             const state = backend.connection(op.socket_handle) orelse return .{ error.SocketUnconnected, 0 };
-            if (!state.udp or state.closed) return .{ error.SocketUnconnected, 0 };
+            if (state.transport != .udp or state.closed) return .{ error.SocketUnconnected, 0 };
             if (@as(u8, @bitCast(op.flags)) != 0) {
                 backend.unmodeled("net_send_datagram_flags");
                 return .{ error.Unexpected, 0 };
@@ -108,7 +108,7 @@ pub fn Ops(comptime Backend: type) type {
         pub fn receiveReady(backend: *Backend, op: Receive) bool {
             if (op.message_buffer.len == 0 or unsupported(op.flags)) return true;
             const state = backend.connection(op.socket_handle) orelse return true;
-            return !state.udp or state.closed or backend.udpEngine().?.peek(descriptor.id(op.socket_handle)) != null;
+            return state.transport != .udp or state.closed or backend.udpEngine().?.peek(descriptor.id(op.socket_handle)) != null;
         }
 
         fn wait(backend: *Backend, handle: Socket.Handle, state: *Backend.ConnectionState) (Io.Cancelable || error{ SystemResources, SocketUnconnected })!void {
@@ -134,7 +134,7 @@ pub fn Ops(comptime Backend: type) type {
             };
             try takeCancel(backend);
             const state = backend.connection(op.socket_handle) orelse return .{ error.SocketUnconnected, 0 };
-            if (!state.udp or state.closed) return .{ error.SocketUnconnected, 0 };
+            if (state.transport != .udp or state.closed) return .{ error.SocketUnconnected, 0 };
             if (unsupported(op.flags)) {
                 backend.unmodeled("net_receive_datagram_flags");
                 return .{ error.Unexpected, 0 };

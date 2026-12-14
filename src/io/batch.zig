@@ -17,26 +17,27 @@ const net_udp_ops = @import("net_udp.zig").Ops(Backend);
 fn streamReadReady(backend: *Backend, handle: SocketHandle) bool {
     const connection = backend.connection(handle) orelse return true;
     if (connection.closed) return true;
-    if (connection.udp) {
-        const engine = backend.udpEngine().?;
-        return engine.peer(descriptor.id(handle)) == null or engine.peek(descriptor.id(handle)) != null;
-    }
-    if (connection.tcp != null) {
-        const engine = backend.tcpEngine() orelse return true;
-        return net_tcp_ops.readReady(engine, connection);
-    }
-    if (connection.inbox.items.len > 0 or connection.read_error != null or
-        connection.read_failed or connection.read_shutdown) return true;
-    return connection.unix and net_ops.peerFinished(connection);
+    return switch (connection.transport) {
+        .udp => blk: {
+            const engine = backend.udpEngine().?;
+            const id = descriptor.id(handle);
+            break :blk engine.peer(id) == null or engine.peek(id) != null;
+        },
+        .tcp => net_tcp_ops.readReady(backend.tcpEngine() orelse return true, connection),
+        .unix, .memory => connection.inbox.items.len > 0 or connection.read_error != null or
+            connection.read_failed or connection.read_shutdown or
+            (connection.transport == .unix and net_ops.peerFinished(connection)),
+    };
 }
 
 fn streamWriteReady(backend: *Backend, handle: SocketHandle, write: anytype) bool {
     const connection = backend.connection(handle) orelse return true;
     if (writev.length(write.header, write.data, write.splat) == 0) return true;
-    if (connection.unix) return net_ops.unixWriteReady(backend, connection);
-    if (connection.closed or connection.tcp == null) return true;
-    const engine = backend.tcpEngine() orelse return true;
-    return net_tcp_ops.writeReady(engine, connection);
+    return switch (connection.transport) {
+        .unix => net_ops.unixWriteReady(backend, connection),
+        .tcp => connection.closed or net_tcp_ops.writeReady(backend.tcpEngine() orelse return true, connection),
+        .udp, .memory => true,
+    };
 }
 
 /// File stdio can name the same stream as a network operation. Both must
@@ -115,7 +116,7 @@ fn waitForChange(backend: *Backend, batch: *Io.Batch, deadline: ?*const clocks_m
             const handle = batchHandle(submission.operation) orelse return error.ConcurrencyUnavailable;
             if (backend.connection(handle)) |connection| {
                 // In-memory IP streams never signal a batch.
-                if (connection.tcp == null and !connection.udp and !connection.unix) return error.ConcurrencyUnavailable;
+                if (connection.transport == .memory) return error.ConcurrencyUnavailable;
             } else if (backend.pipeEnd(handle) == null) return error.ConcurrencyUnavailable;
             waiters.append(backend.allocator, .{
                 .owner = backend.taskOwner(),

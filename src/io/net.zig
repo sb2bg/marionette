@@ -334,8 +334,8 @@ pub fn Ops(comptime Backend: type) type {
                 backend.retireClosedNetHandleIfIdle(src);
                 return error.SocketUnconnected;
             }
-            if (connection.udp) return udp_ops.read(backend, src, connection, data);
-            if (connection.tcp != null) {
+            if (connection.transport == .udp) return udp_ops.read(backend, src, connection, data);
+            if (connection.transport == .tcp) {
                 return tcp_ops.read(backend, backend.tcpEngine().?, src, connection, data, null) catch |err| switch (err) {
                     error.Timeout => unreachable,
                     else => |other| other,
@@ -381,7 +381,7 @@ pub fn Ops(comptime Backend: type) type {
             }
 
             connection.inbox.replaceRangeAssumeCapacity(0, total_read, &.{});
-            if (connection.unix) {
+            if (connection.transport == .unix) {
                 // Readers and the peer's writers share wait keys, so wake
                 // all of them: this side's other readers for what is left,
                 // and the peer's writers for the room this read made.
@@ -408,15 +408,15 @@ pub fn Ops(comptime Backend: type) type {
             const backend = Backend.fromUserdata(userdata);
             try takeCancel(backend);
             const connection = backend.connection(dest) orelse return error.SocketUnconnected;
-            if (connection.udp) return udp_ops.write(backend, dest, header, data, splat);
-            if (connection.tcp != null) {
+            if (connection.transport == .udp) return udp_ops.write(backend, dest, header, data, splat);
+            if (connection.transport == .tcp) {
                 if (connection.closed) return error.SocketUnconnected;
                 return tcp_ops.write(backend, backend.tcpEngine().?, dest, connection, header, data, splat, null) catch |err| switch (err) {
                     error.Timeout => unreachable,
                     else => |other| other,
                 };
             }
-            if (connection.unix) return writeUnix(backend, dest, header, data, splat);
+            if (connection.transport == .unix) return writeUnix(backend, dest, header, data, splat);
             if (connection.closed or connection.write_shutdown) return error.SocketUnconnected;
             const peer_ref = connection.peer orelse return error.SocketUnconnected;
             const peer = peer_ref.backend.connection(peer_ref.handle) orelse return error.ConnectionResetByPeer;
@@ -501,11 +501,11 @@ pub fn Ops(comptime Backend: type) type {
             if (!backend.processIsAlive()) return error.NetworkDown;
             const connection = backend.connection(handle) orelse return error.SocketUnconnected;
             if (connection.closed) return error.SocketUnconnected;
-            if (connection.udp) {
+            if (connection.transport == .udp) {
                 backend.unmodeled("net_shutdown_datagram");
                 return error.Unexpected;
             }
-            if (connection.tcp != null) return tcp_ops.shutdown(backend, backend.tcpEngine().?, handle, connection, how);
+            if (connection.transport == .tcp) return tcp_ops.shutdown(backend, backend.tcpEngine().?, handle, connection, how);
             backend.world.record(
                 "io.net.shutdown handle={} how={s}",
                 .{ descriptor.id(handle), @tagName(how) },
@@ -520,10 +520,10 @@ pub fn Ops(comptime Backend: type) type {
             }
             if (connection.read_shutdown) connection.inbox.clearRetainingCapacity();
             backend.wakeConnection(handle, std.math.maxInt(usize));
-            if (connection.unix) backend.wakeBatchWaiters(descriptor.id(handle));
+            if (connection.transport == .unix) backend.wakeBatchWaiters(descriptor.id(handle));
             if (connection.peer) |peer| {
                 peer.backend.wakeConnection(peer.handle, std.math.maxInt(usize));
-                if (connection.unix) peer.backend.wakeBatchWaiters(descriptor.id(peer.handle));
+                if (connection.transport == .unix) peer.backend.wakeBatchWaiters(descriptor.id(peer.handle));
             }
         }
 
@@ -603,12 +603,12 @@ pub fn Ops(comptime Backend: type) type {
 
             const client = backend.allocator.create(Backend.ConnectionState) catch return error.SystemResources;
             errdefer backend.allocator.destroy(client);
-            client.* = .{ .address = unix_placeholder_address, .unix = true };
+            client.* = .{ .address = unix_placeholder_address, .transport = .unix };
             errdefer client.inbox.deinit(backend.allocator);
 
             const server = backend.allocator.create(Backend.ConnectionState) catch return error.SystemResources;
             errdefer backend.allocator.destroy(server);
-            server.* = .{ .address = unix_placeholder_address, .unix = true };
+            server.* = .{ .address = unix_placeholder_address, .transport = .unix };
             errdefer server.inbox.deinit(backend.allocator);
 
             const client_handle = backend.createHandle(.{ .connection = client }) catch return error.SystemResources;

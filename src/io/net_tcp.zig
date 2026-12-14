@@ -73,7 +73,7 @@ pub fn Ops(comptime Backend: type) type {
                             engine.abort(accepted.conn);
                             return error.SystemResources;
                         };
-                        connection.* = .{ .address = accepted.remote, .node = state.node, .tcp = accepted.conn };
+                        connection.* = .{ .address = accepted.remote, .node = state.node, .transport = .{ .tcp = accepted.conn } };
                         const handle = backend.createHandle(.{ .connection = connection }) catch {
                             backend.allocator.destroy(connection);
                             engine.abort(accepted.conn);
@@ -136,7 +136,7 @@ pub fn Ops(comptime Backend: type) type {
                     error.OutOfMemory, error.InvalidTracePayload => error.SystemResources,
                 };
             };
-            connection.tcp = conn_id;
+            connection.transport = .{ .tcp = conn_id };
 
             while (true) {
                 // Scheduler waits round up to a tick. A handshake becoming
@@ -208,13 +208,13 @@ pub fn Ops(comptime Backend: type) type {
 
         /// Readiness for a batch: whether a read would not block.
         pub fn readReady(engine: *Engine, connection: *Backend.ConnectionState) bool {
-            const conn = engine.connection(connection.tcp.?) orelse return true;
+            const conn = engine.connection(connection.transport.tcp) orelse return true;
             return conn.recv_buf.items.len > 0 or conn.err != null or conn.fin_received or
                 conn.read_shutdown or conn.state == .closed;
         }
 
         pub fn writeReady(engine: *Engine, connection: *Backend.ConnectionState) bool {
-            const conn = engine.connection(connection.tcp.?) orelse return true;
+            const conn = engine.connection(connection.transport.tcp) orelse return true;
             return switch (conn.state) {
                 .established, .close_wait => conn.err != null or conn.terminal != null or conn.fin_queued or
                     conn.send_buf.items.len < conn.send_capacity,
@@ -232,7 +232,7 @@ pub fn Ops(comptime Backend: type) type {
             deadline: ?u64,
         ) (Io.net.Stream.Reader.Error || error{Timeout})!usize {
             while (true) {
-                switch (engine.read(connection.tcp.?, data)) {
+                switch (engine.read(connection.transport.tcp, data)) {
                     .bytes => |count| return count,
                     .end_of_stream => return 0,
                     .failed => |failure| return readErrorFor(failure),
@@ -269,7 +269,7 @@ pub fn Ops(comptime Backend: type) type {
             deadline: ?u64,
         ) (Io.net.Stream.Writer.Error || error{Timeout})!usize {
             while (true) {
-                const outcome = engine.write(connection.tcp.?, header, data, splat) catch return error.SystemResources;
+                const outcome = engine.write(connection.transport.tcp, header, data, splat) catch return error.SystemResources;
                 switch (outcome) {
                     .accepted => |count| return count,
                     .failed => |failure| return writeErrorFor(failure),
@@ -297,7 +297,7 @@ pub fn Ops(comptime Backend: type) type {
 
         pub fn shutdown(backend: *Backend, engine: *Engine, handle: SocketHandle, connection: *Backend.ConnectionState, how: Io.net.ShutdownHow) Io.net.ShutdownError!void {
             backend.world.record("io.net.shutdown handle={} how={s}", .{ descriptor.id(handle), @tagName(how) }) catch return error.SystemResources;
-            const ok = engine.shutdown(connection.tcp.?, switch (how) {
+            const ok = engine.shutdown(connection.transport.tcp, switch (how) {
                 .recv => .recv,
                 .send => .send,
                 .both => .both,
