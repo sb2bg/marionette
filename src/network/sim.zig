@@ -7,6 +7,7 @@ const control_module = @import("control.zig");
 const endpoint_module = @import("endpoint.zig");
 const env_module = @import("../env.zig");
 const faults_module = @import("faults.zig");
+const Fabric = @import("fabric.zig");
 const tcp_module = @import("tcp.zig");
 const udp_module = @import("udp.zig");
 const types = @import("types.zig");
@@ -63,7 +64,7 @@ const SharedRuntime = struct {
     semantics: types.Semantics,
     address_model: types.AddressModel,
     registry: faults_module.Registry,
-    /// The TCP-lite engine.
+    fabric: Fabric,
     tcp: *tcp_module.Engine,
     udp: ?udp_module.Engine = null,
     /// Fault mirroring the automatic partition under `tcp_v1`.
@@ -114,18 +115,20 @@ const SharedRuntime = struct {
             .semantics = options.semantics,
             .address_model = options.resolvedAddressModel(),
             .registry = .init(world.allocator, options.nodes),
+            .fabric = undefined,
             .tcp = undefined,
         };
         errdefer runtime.registry.deinit();
         const engine = try world.allocator.create(tcp_module.Engine);
         errdefer world.allocator.destroy(engine);
-        engine.* = try tcp_module.Engine.init(world.allocator, .{
+        runtime.fabric = .{
             .world = world,
             .nodes = options.nodes,
             .down_nodes = runtime.down_nodes,
             .registry = &runtime.registry,
             .faults = &runtime.faults,
-        }, .{
+        };
+        engine.* = try tcp_module.Engine.init(world.allocator, &runtime.fabric, .{
             .timing = tcp_module.Timing.forProfile(options.timing),
             .send_buffer_bytes = options.tcp.send_buffer_bytes,
             .receive_buffer_bytes = options.tcp.receive_buffer_bytes,
@@ -133,7 +136,7 @@ const SharedRuntime = struct {
         });
         runtime.tcp = engine;
         errdefer engine.deinit();
-        if (options.udp) |udp| runtime.udp = .{ .network = engine, .options = udp };
+        if (options.udp) |udp| runtime.udp = .{ .fabric = &runtime.fabric, .options = udp };
         try world.record("network.model semantics={s} address_model={s} timing={s} mss={} send_buffer={} receive_buffer={}", .{
             @tagName(options.semantics),
             @tagName(runtime.address_model),
@@ -161,6 +164,7 @@ const SharedRuntime = struct {
         if (self.udp) |*udp| udp.deinit();
         self.tcp.deinit();
         allocator.destroy(self.tcp);
+        self.fabric.deinit();
         self.registry.deinit();
         self.typed_runtimes.deinit(allocator);
         allocator.free(self.links);
@@ -1124,7 +1128,7 @@ fn sharedControlActiveFaults(ptr: *anyopaque) usize {
 fn sharedControlAddHostName(ptr: *anyopaque, name: []const u8, node: NodeId) ControlError!void {
     const shared = sharedControl(ptr);
     try shared.validateNode(node);
-    try shared.tcp.registerName(name, node);
+    try shared.fabric.registerName(name, node);
     try shared.world.record("network.host_name name={s} node={}", .{ name, node });
 }
 
@@ -1223,9 +1227,14 @@ pub fn endpointFromControl(comptime Payload: type, control: AnyNetworkControl, n
     return try TypedRuntime(Payload).endpoint(shared, node);
 }
 
-pub fn attachTcpNotifierFromControl(control: AnyNetworkControl, notifier: tcp_module.Notifier) void {
+pub fn resolveName(control: AnyNetworkControl, name: []const u8) ?NodeId {
+    const shared = sharedFromControl(control) orelse return null;
+    return shared.fabric.resolveName(name);
+}
+
+pub fn attachSocketNotifierFromControl(control: AnyNetworkControl, notifier: Fabric.Notifier) void {
     const shared = sharedFromControl(control) orelse return;
-    shared.tcp.notifier = notifier;
+    shared.fabric.notifier = notifier;
 }
 
 pub fn udpEngineFromControl(control: AnyNetworkControl) ?*udp_module.Engine {

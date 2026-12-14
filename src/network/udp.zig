@@ -1,7 +1,7 @@
 //! Opt-in unicast datagrams. Each copy has its own delivery time. A packet
 //! names an address, never a socket, until it reaches its destination.
 const std = @import("std");
-const tcp = @import("tcp.zig");
+const Fabric = @import("fabric.zig");
 const types = @import("types.zig");
 const Rate = @import("../fault.zig").BuggifyRate;
 const NodeId = types.NodeId;
@@ -50,15 +50,15 @@ const Socket = struct {
     bytes: usize = 0,
 
     fn matches(self: *const Socket, host: NodeId, address: Ip) bool {
-        return self.host == host and tcp.Engine.sameFamily(self.local, address) and
+        return self.host == host and Fabric.sameFamily(self.local, address) and
             self.local.getPort() == address.getPort() and
-            (tcp.Engine.isUnspecified(self.local) or tcp.Engine.isUnspecified(address) or
-                tcp.Engine.sameIp(self.local, address));
+            (Fabric.isUnspecified(self.local) or Fabric.isUnspecified(address) or
+                Fabric.sameIp(self.local, address));
     }
 };
 
 pub const Engine = struct {
-    network: *tcp.Engine,
+    fabric: *const Fabric,
     options: types.UdpOptions,
     sockets: std.AutoArrayHashMapUnmanaged(u64, Socket) = .empty,
     pending: std.PriorityQueue(*Packet, void, Packet.order) = .empty,
@@ -66,7 +66,7 @@ pub const Engine = struct {
     cursors: ?[]u16 = null,
 
     pub fn deinit(self: *Engine) void {
-        const allocator = self.network.allocator;
+        const allocator = self.fabric.world.allocator;
         for (self.sockets.values()) |*socket| self.drain(socket);
         self.sockets.deinit(allocator);
         for (self.pending.items) |packet| self.destroy(packet);
@@ -75,12 +75,12 @@ pub const Engine = struct {
     }
 
     fn destroy(self: *Engine, packet: *Packet) void {
-        self.network.allocator.free(packet.data);
-        self.network.allocator.destroy(packet);
+        self.fabric.world.allocator.free(packet.data);
+        self.fabric.world.allocator.destroy(packet);
     }
 
     fn record(self: *Engine, comptime fmt: []const u8, args: anytype) void {
-        const world = self.network.fabric.world;
+        const world = self.fabric.world;
         world.record(fmt, args) catch |err| world.latchRecordingFailure(err);
     }
 
@@ -93,40 +93,32 @@ pub const Engine = struct {
 
     fn ephemeral(self: *Engine, host: NodeId, local: *Ip) !void {
         if (self.cursors == null) {
-            self.cursors = try self.network.allocator.alloc(u16, self.network.fabric.nodes);
-            @memset(self.cursors.?, tcp.ephemeral_port_min);
+            self.cursors = try self.fabric.world.allocator.alloc(u16, self.fabric.nodes);
+            @memset(self.cursors.?, Fabric.ephemeral_port_min);
         }
         const cursor = &self.cursors.?[host];
-        for (0..tcp.ephemeral_port_max - tcp.ephemeral_port_min + 1) |_| {
-            local.setPort(cursor.*);
-            cursor.* = if (cursor.* == tcp.ephemeral_port_max) tcp.ephemeral_port_min else cursor.* + 1;
+        for (0..Fabric.ephemeral_count) |_| {
+            local.setPort(Fabric.nextPort(cursor));
             if (self.lookup(host, local.*) == null) return;
         }
         return error.AddressInUse;
     }
 
-    fn sourceFor(host: NodeId, dst: Ip, port: u16) Ip {
-        return switch (dst) {
-            .ip4 => if (tcp.Engine.isLoopback(dst)) .{ .ip4 = .loopback(port) } else tcp.Engine.hostIp4(host, port),
-            .ip6 => if (tcp.Engine.isLoopback(dst)) .{ .ip6 = .loopback(port) } else tcp.Engine.hostIp6(host, port),
-        };
-    }
-
     fn route(self: *Engine, host: NodeId, dst: Ip) error{NetworkUnreachable}!NodeId {
         if (dst.getPort() == 0) return error.NetworkUnreachable;
-        if (tcp.Engine.isLoopback(dst)) return host;
-        return self.network.hostOwning(dst) orelse error.NetworkUnreachable;
+        if (Fabric.isLoopback(dst)) return host;
+        return self.fabric.hostOwning(dst) orelse error.NetworkUnreachable;
     }
 
     pub fn open(self: *Engine, host: NodeId, handle: u64, address: Ip, connected: bool) !Ip {
         self.pump();
         if (connected) _ = try self.route(host, address);
-        var local = if (connected) sourceFor(host, address, 0) else address;
-        if (!self.network.hostMayBind(host, local)) return error.AddressUnavailable;
+        var local = if (connected) Fabric.sourceFor(host, address, 0) else address;
+        if (!self.fabric.hostMayBind(host, local)) return error.AddressUnavailable;
         if (local.getPort() == 0) {
             try self.ephemeral(host, &local);
         } else if (self.lookup(host, local) != null) return error.AddressInUse;
-        try self.sockets.putNoClobber(self.network.allocator, handle, .{
+        try self.sockets.putNoClobber(self.fabric.world.allocator, handle, .{
             .host = host,
             .local = local,
             .peer = if (connected) address else null,
@@ -141,7 +133,7 @@ pub const Engine = struct {
     }
 
     pub fn recordNetstat(self: *Engine) !void {
-        const world = self.network.fabric.world;
+        const world = self.fabric.world;
         try world.record("netstat.udp_summary sockets={} in_flight={}", .{ self.sockets.count(), self.pending.count() });
         for (self.sockets.values(), self.sockets.keys()) |*socket, handle| {
             try world.record("netstat.udp handle={} host={} local={f} connected={} packets={} recv_q={}", .{
@@ -167,35 +159,26 @@ pub const Engine = struct {
 
     fn fires(self: *Engine, comptime site: []const u8, rate: Rate) !bool {
         if (rate.numerator == 0) return false;
-        return rate.fires(try self.network.fabric.world.chooseIntLessThan(site, u32, rate.denominator));
-    }
-
-    fn jitter(self: *Engine, comptime site: []const u8, maximum: u64) !u64 {
-        const world = self.network.fabric.world;
-        const tick = world.clock().tick_ns;
-        const ticks = maximum / tick;
-        if (ticks == 0) return 0;
-        if (ticks == std.math.maxInt(u64)) return world.chooseU64(site);
-        return tick * try world.chooseIntLessThan(site, u64, ticks + 1);
+        return rate.fires(try self.fabric.world.chooseIntLessThan(site, u32, rate.denominator));
     }
 
     /// All configurable latency components are tick-aligned. An overflow
     /// cannot be represented by an event on this clock.
     fn deliveryTime(self: *Engine, from: NodeId, to: NodeId) !?u64 {
-        const fabric = self.network.fabric;
+        const fabric = self.fabric;
         var at = fabric.world.now();
         if (from == to) return at;
         const options = fabric.faults;
         if (try self.fires("network.udp_drop", options.drop_rate)) return null;
         at = try std.math.add(u64, at, options.min_latency_ns);
-        at = try std.math.add(u64, at, try self.jitter("network.udp_latency", options.latency_jitter_ns));
+        at = try std.math.add(u64, at, try fabric.jitter("network.udp_latency", options.latency_jitter_ns));
         const path = fabric.registry.pathIndex(from, to);
         for (fabric.registry.faults.items) |*fault| {
             if (fault.mode != .slow or !fault.covers(path)) continue;
             if (fault.until_ns) |until| if (until <= fabric.world.now()) continue;
             if (try self.fires("network.udp_degrade_drop", fault.drop_rate)) return null;
             at = try std.math.add(u64, at, fault.delay_ns);
-            at = try std.math.add(u64, at, try self.jitter("network.udp_degrade_latency", fault.jitter_ns));
+            at = try std.math.add(u64, at, try fabric.jitter("network.udp_degrade_latency", fault.jitter_ns));
         }
         return at;
     }
@@ -207,32 +190,32 @@ pub const Engine = struct {
     pub fn send(self: *Engine, handle: u64, dst: Ip, data: []const u8) SendError!void {
         self.pump();
         const socket = self.sockets.getPtr(handle) orelse return error.SocketUnconnected;
-        if (!tcp.Engine.sameFamily(socket.local, dst)) return error.AddressFamilyUnsupported;
+        if (!Fabric.sameFamily(socket.local, dst)) return error.AddressFamilyUnsupported;
         if (data.len > maxPayload(dst)) return error.MessageOversize;
         const from = socket.host;
         const to = try self.route(from, dst);
-        if (tcp.Engine.isLoopback(socket.local) and from != to) return error.NetworkUnreachable;
-        const src = if (tcp.Engine.isUnspecified(socket.local)) sourceFor(from, dst, socket.local.getPort()) else socket.local;
+        if (Fabric.isLoopback(socket.local) and from != to) return error.NetworkUnreachable;
+        const src = if (Fabric.isUnspecified(socket.local)) Fabric.sourceFor(from, dst, socket.local.getPort()) else socket.local;
         const id = self.next_id;
         self.next_id += 1;
-        if (self.network.fabric.down_nodes[from]) {
+        if (self.fabric.down_nodes[from]) {
             self.record("udp.drop id={} from={} to={} reason=source_down", .{ id, from, to });
             return;
         }
         const duplicate = from != to and (self.fires("network.udp_duplicate", self.options.duplicate_rate) catch |err| {
-            self.network.fabric.world.latchRecordingFailure(err);
+            self.fabric.world.latchRecordingFailure(err);
             return error.SystemResources;
         });
         // Stage both copies before publishing either. A failed send must
         // never leave half a datagram operation in the network.
-        const allocator = self.network.allocator;
+        const allocator = self.fabric.world.allocator;
         var staged: [2]*Packet = undefined;
         var count: usize = 0;
         errdefer for (staged[0..count]) |packet| self.destroy(packet);
         const copies: usize = if (duplicate) 2 else 1;
         for (0..copies) |copy| {
             const at = (self.deliveryTime(from, to) catch |err| {
-                if (err != error.Overflow) self.network.fabric.world.latchRecordingFailure(err);
+                if (err != error.Overflow) self.fabric.world.latchRecordingFailure(err);
                 return error.SystemResources;
             }) orelse {
                 self.record("udp.drop id={} copy={} from={} to={} reason=loss", .{ id, copy, from, to });
@@ -269,7 +252,7 @@ pub const Engine = struct {
     }
 
     fn publish(self: *Engine, packets: []const *Packet) SendError!void {
-        self.pending.pushSlice(self.network.allocator, packets) catch return error.SystemResources;
+        self.pending.pushSlice(self.fabric.world.allocator, packets) catch return error.SystemResources;
         for (packets) |packet| {
             self.record("udp.send id={} copy={} from={} to={} src={f} dst={f} len={} deliver_at={}", .{
                 packet.id, packet.copy, packet.from, packet.to, packet.source, packet.destination, packet.data.len, packet.at,
@@ -284,7 +267,7 @@ pub const Engine = struct {
         packet.ready_at = packet.at;
         packet.blocked = false;
         if (packet.from == packet.to) return;
-        const registry = self.network.fabric.registry;
+        const registry = self.fabric.registry;
         const path = registry.pathIndex(packet.from, packet.to);
         for (registry.faults.items) |*fault| {
             if (!fault.covers(path)) continue;
@@ -318,7 +301,7 @@ pub const Engine = struct {
 
     pub fn pump(self: *Engine) void {
         while (self.nextEventAt()) |at| {
-            if (at > self.network.fabric.world.now()) break;
+            if (at > self.fabric.world.now()) break;
             const packet = self.pending.pop().?;
             if (packet.sibling) |other| other.sibling = null;
             if (self.arrive(packet)) |reason| {
@@ -330,11 +313,11 @@ pub const Engine = struct {
 
     fn arrive(self: *Engine, packet: *Packet) ?[]const u8 {
         if (packet.blocked) return "fault";
-        if (self.network.fabric.down_nodes[packet.to]) return "destination_down";
+        if (self.fabric.down_nodes[packet.to]) return "destination_down";
         const handle = self.lookup(packet.to, packet.destination) orelse return "unbound";
         const socket = self.sockets.getPtr(handle).?;
         if (socket.peer) |remote| {
-            if (!tcp.Engine.sameEndpoint(packet.source, remote)) return "peer";
+            if (!Fabric.sameEndpoint(packet.source, remote)) return "peer";
         }
         if (socket.packets == self.options.receive_queue_packets or
             packet.data.len > self.options.receive_buffer_bytes - socket.bytes) return "queue_full";
@@ -349,7 +332,7 @@ pub const Engine = struct {
         self.record("udp.deliver id={} copy={} from={} to={} duplicate={} handle={} packets={} recv_q={}", .{
             packet.id, packet.copy, packet.from, packet.to, packet.prior_delivery == handle, handle, socket.packets, socket.bytes,
         });
-        if (self.network.notifier) |observer| observer.notify(observer.ptr, .connection, handle);
+        self.fabric.notify(.connection, handle);
         return null;
     }
 

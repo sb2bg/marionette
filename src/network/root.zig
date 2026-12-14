@@ -45,14 +45,15 @@ pub const internal = struct {
     pub const initSimControl = sim.initSimControl;
     pub const processCountFromControl = sim.processCountFromControl;
     pub const tcpEngineFromControl = sim.tcpEngineFromControl;
-    pub const attachTcpNotifierFromControl = sim.attachTcpNotifierFromControl;
+    pub const attachSocketNotifierFromControl = sim.attachSocketNotifierFromControl;
+    pub const resolveName = sim.resolveName;
     pub const settleDuePackets = sim.settleDuePackets;
     pub const nextEssentialEventAtFromControl = control.internal.nextEssentialEventAt;
     pub const TcpEngine = tcp.Engine;
     pub const UdpEngine = @import("udp.zig").Engine;
     pub const udpEngineFromControl = sim.udpEngineFromControl;
-    pub const TcpNotifier = tcp.Notifier;
-    pub const tcp_ephemeral_port_min = tcp.ephemeral_port_min;
+    pub const SocketNotifier = @import("fabric.zig").Notifier;
+    pub const ephemeral_port_min = @import("fabric.zig").ephemeral_port_min;
     pub const attachStreamWaitObserverFromControl = sim.attachStreamWaitObserverFromControl;
 };
 

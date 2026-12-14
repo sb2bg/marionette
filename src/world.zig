@@ -720,9 +720,9 @@ pub const World = struct {
             network_control,
             io_module.internal.streamWaitObserver(sim_io),
         );
-        network_module.internal.attachTcpNotifierFromControl(
+        network_module.internal.attachSocketNotifierFromControl(
             network_control,
-            io_module.internal.tcpNotifier(sim_io),
+            io_module.internal.socketNotifier(sim_io),
         );
         for (storage.disks) |domain_disk| domain_disk.attachLatencyRuntime(scheduler_module.diskLatencyRuntime(scheduler));
 

@@ -18,7 +18,7 @@ const std = @import("std");
 const writev = @import("../io/writev.zig");
 
 const clock_module = @import("../clock.zig");
-const faults_module = @import("faults.zig");
+const Fabric = @import("fabric.zig");
 const types = @import("types.zig");
 const World = @import("../world.zig").World;
 
@@ -333,23 +333,6 @@ pub const AcceptResult = struct {
     remote: IpAddress,
 };
 
-/// How the application or kernel is told that a socket became ready.
-pub const Notifier = struct {
-    ptr: *anyopaque,
-    notify: *const fn (*anyopaque, kind: Kind, handle: u64) void,
-
-    pub const Kind = enum { connection, listener };
-};
-
-/// The fabric's view of the shared network runtime.
-pub const Fabric = struct {
-    world: *World,
-    nodes: usize,
-    down_nodes: []const bool,
-    registry: *faults_module.Registry,
-    faults: *const types.NetworkFaultOptions,
-};
-
 pub const Options = struct {
     timing: Timing,
     send_buffer_bytes: usize,
@@ -357,16 +340,12 @@ pub const Options = struct {
     mss: usize,
 };
 
-pub const ephemeral_port_min: u16 = 32768;
-pub const ephemeral_port_max: u16 = 60999;
-
 pub const Engine = struct {
     pub const SocketErrorKind = SocketError;
 
     allocator: std.mem.Allocator,
-    fabric: Fabric,
+    fabric: *const Fabric,
     options: Options,
-    notifier: ?Notifier = null,
     events: std.PriorityQueue(Event, void, Event.order) = .empty,
     /// Segments waiting at a `hold` fault, oldest first.
     held: std.ArrayList(*Segment) = .empty,
@@ -377,17 +356,9 @@ pub const Engine = struct {
     next_packet: u64 = 0,
     next_event_seq: u64 = 0,
     pumping: bool = false,
-    /// Extra host names resolved by the simulated DNS.
-    names: std.ArrayList(Name) = .empty,
-
-    const Name = struct {
-        name: []u8,
-        host: NodeId,
-    };
-
-    pub fn init(allocator: std.mem.Allocator, fabric: Fabric, options: Options) !Engine {
+    pub fn init(allocator: std.mem.Allocator, fabric: *const Fabric, options: Options) !Engine {
         const next_ephemeral = try allocator.alloc(u16, fabric.nodes);
-        @memset(next_ephemeral, ephemeral_port_min);
+        @memset(next_ephemeral, Fabric.ephemeral_port_min);
         return .{
             .allocator = allocator,
             .fabric = fabric,
@@ -411,8 +382,6 @@ pub const Engine = struct {
             self.allocator.destroy(listener);
         }
         self.listeners.deinit(self.allocator);
-        for (self.names.items) |entry| self.allocator.free(entry.name);
-        self.names.deinit(self.allocator);
         self.allocator.free(self.next_ephemeral);
         self.* = undefined;
     }
@@ -447,148 +416,24 @@ pub const Engine = struct {
         return self.fabric.world.clock().ceilDuration(duration_ns);
     }
 
-    fn sampleJitter(self: *Engine, comptime site: []const u8, maximum_ns: Duration) Duration {
-        const tick = self.world().clock().tick_ns;
-        const maximum_ticks = maximum_ns / tick;
-        const ticks = if (maximum_ticks == std.math.maxInt(u64))
-            self.world().chooseU64(site) catch 0
-        else
-            self.world().chooseIntLessThan(site, u64, maximum_ticks + 1) catch 0;
-        return ticks * tick;
-    }
-
     // ------------------------------------------------------------------
-    // Addresses and names.
-
-    /// Host-owned IPv4 address: `10.0.0.0/8` offset by `node + 1`.
-    pub fn hostIp4(node: NodeId, port: u16) IpAddress {
-        const value: u32 = @as(u32, node) + 1;
-        return .{ .ip4 = .{
-            .bytes = .{ 10, @truncate(value >> 16), @truncate(value >> 8), @truncate(value) },
-            .port = port,
-        } };
-    }
-
-    /// Host-owned IPv6 address: `fd00::/8` offset by `node + 1`.
-    pub fn hostIp6(node: NodeId, port: u16) IpAddress {
-        const value: u32 = @as(u32, node) + 1;
-        var bytes: [16]u8 = @splat(0);
-        bytes[0] = 0xfd;
-        std.mem.writeInt(u32, bytes[12..16], value, .big);
-        return .{ .ip6 = .{ .bytes = bytes, .port = port } };
-    }
-
-    pub fn registerName(self: *Engine, name: []const u8, host: NodeId) !void {
-        if (@as(usize, host) >= self.fabric.nodes) return error.InvalidNode;
-        for (self.names.items) |*entry| {
-            if (std.ascii.eqlIgnoreCase(entry.name, name)) {
-                entry.host = host;
-                return;
-            }
-        }
-        const owned = try self.allocator.dupe(u8, name);
-        errdefer self.allocator.free(owned);
-        try self.names.append(self.allocator, .{ .name = owned, .host = host });
-    }
-
-    /// Resolve a simulated host name: registered names, then `nodeN`.
-    pub fn resolveName(self: *const Engine, name_with_dot: []const u8) ?NodeId {
-        const name = if (name_with_dot.len > 0 and name_with_dot[name_with_dot.len - 1] == '.')
-            name_with_dot[0 .. name_with_dot.len - 1]
-        else
-            name_with_dot;
-        for (self.names.items) |entry| {
-            if (std.ascii.eqlIgnoreCase(entry.name, name)) return entry.host;
-        }
-        if (name.len > 4 and std.ascii.eqlIgnoreCase(name[0..4], "node")) {
-            const index = std.fmt.parseInt(NodeId, name[4..], 10) catch return null;
-            if (@as(usize, index) < self.fabric.nodes) return index;
-        }
-        return null;
-    }
-
-    pub fn isLoopback(address: IpAddress) bool {
-        return switch (address) {
-            .ip4 => |ip4| ip4.bytes[0] == 127,
-            .ip6 => |ip6| ip6.isLoopBack(),
-        };
-    }
-
-    pub fn isUnspecified(address: IpAddress) bool {
-        return switch (address) {
-            .ip4 => |ip4| std.mem.allEqual(u8, &ip4.bytes, 0),
-            .ip6 => |ip6| std.mem.allEqual(u8, &ip6.bytes, 0),
-        };
-    }
-
-    pub fn sameIp(a: IpAddress, b: IpAddress) bool {
-        return switch (a) {
-            .ip4 => |x| switch (b) {
-                .ip4 => |y| std.mem.eql(u8, &x.bytes, &y.bytes),
-                .ip6 => false,
-            },
-            .ip6 => |x| switch (b) {
-                .ip6 => |y| std.mem.eql(u8, &x.bytes, &y.bytes),
-                .ip4 => false,
-            },
-        };
-    }
-
-    pub fn sameFamily(a: IpAddress, b: IpAddress) bool {
-        return std.meta.activeTag(a) == std.meta.activeTag(b);
-    }
-
-    pub fn sameEndpoint(a: IpAddress, b: IpAddress) bool {
-        return sameIp(a, b) and a.getPort() == b.getPort();
-    }
-
-    fn inSimulatedSubnet(address: IpAddress) bool {
-        return switch (address) {
-            .ip4 => |ip4| ip4.bytes[0] == 10,
-            .ip6 => |ip6| ip6.bytes[0] == 0xfd,
-        };
-    }
-
-    /// The host owning `address`, if any host does.
-    pub fn hostOwning(self: *const Engine, address: IpAddress) ?NodeId {
-        switch (address) {
-            .ip4 => |ip4| {
-                if (ip4.bytes[0] != 10) return null;
-                const value = (@as(u32, ip4.bytes[1]) << 16) | (@as(u32, ip4.bytes[2]) << 8) | ip4.bytes[3];
-                if (value == 0 or value > self.fabric.nodes) return null;
-                return @intCast(value - 1);
-            },
-            .ip6 => |ip6| {
-                if (ip6.bytes[0] != 0xfd) return null;
-                if (!std.mem.allEqual(u8, ip6.bytes[1..12], 0)) return null;
-                const value = std.mem.readInt(u32, ip6.bytes[12..16], .big);
-                if (value == 0 or value > self.fabric.nodes) return null;
-                return @intCast(value - 1);
-            },
-        }
-    }
-
-    /// Whether `host` may bind `address` (unspecified, loopback, or its own).
-    pub fn hostMayBind(self: *const Engine, host: NodeId, address: IpAddress) bool {
-        if (isUnspecified(address) or isLoopback(address)) return true;
-        return self.hostOwning(address) == host;
-    }
+    // Listener and connection address matching.
 
     fn listenerMatches(_: *const Engine, listener: *const Listener, host: NodeId, dst: IpAddress) bool {
         if (listener.closed) return false;
         if (listener.host != host) return false;
-        if (!sameFamily(listener.address, dst)) return false;
+        if (!Fabric.sameFamily(listener.address, dst)) return false;
         if (listener.address.getPort() != dst.getPort()) return false;
-        if (isUnspecified(listener.address)) return true;
-        return sameIp(listener.address, dst);
+        if (Fabric.isUnspecified(listener.address)) return true;
+        return Fabric.sameIp(listener.address, dst);
     }
 
     fn listenerConflicts(_: *const Engine, existing: *const Listener, host: NodeId, candidate: IpAddress) bool {
         if (existing.closed) return false;
         if (existing.host != host) return false;
-        if (!sameFamily(existing.address, candidate)) return false;
+        if (!Fabric.sameFamily(existing.address, candidate)) return false;
         if (existing.address.getPort() != candidate.getPort()) return false;
-        return isUnspecified(existing.address) or isUnspecified(candidate) or sameIp(existing.address, candidate);
+        return Fabric.isUnspecified(existing.address) or Fabric.isUnspecified(candidate) or Fabric.sameIp(existing.address, candidate);
     }
 
     fn portInUse(self: *const Engine, host: NodeId, family_address: IpAddress, port: u16) bool {
@@ -599,18 +444,15 @@ pub const Engine = struct {
         }
         for (self.connections.values()) |conn| {
             if (conn.host != host) continue;
-            if (conn.local.getPort() == port and sameFamily(conn.local, family_address)) return true;
+            if (conn.local.getPort() == port and Fabric.sameFamily(conn.local, family_address)) return true;
         }
         return false;
     }
 
     fn allocateEphemeral(self: *Engine, host: NodeId, family_address: IpAddress) ?u16 {
         const cursor = &self.next_ephemeral[host];
-        const range: u32 = @as(u32, ephemeral_port_max - ephemeral_port_min) + 1;
-        var attempts: u32 = 0;
-        while (attempts < range) : (attempts += 1) {
-            const port = cursor.*;
-            cursor.* = if (port == ephemeral_port_max) ephemeral_port_min else port + 1;
+        for (0..Fabric.ephemeral_count) |_| {
+            const port = Fabric.nextPort(cursor);
             if (!self.portInUse(host, family_address, port)) return port;
         }
         return null;
@@ -624,7 +466,7 @@ pub const Engine = struct {
 
     pub fn listen(self: *Engine, host: NodeId, address: IpAddress, backlog: u31, handle: u64) ListenError!struct { id: u64, address: IpAddress } {
         defer self.pumpQuiet();
-        if (!self.hostMayBind(host, address)) return error.AddressUnavailable;
+        if (!self.fabric.hostMayBind(host, address)) return error.AddressUnavailable;
         var bound = address;
         if (bound.getPort() == 0) {
             bound.setPort(self.allocateEphemeral(host, bound) orelse return error.AddressInUse);
@@ -708,26 +550,14 @@ pub const Engine = struct {
 
         var peer_host: ?NodeId = null;
         var arp_failure = false;
-        var source = destination;
-        if (isLoopback(destination) or isUnspecified(destination)) {
+        var source = Fabric.sourceFor(host, destination, 0);
+        if (Fabric.isLoopback(destination) or Fabric.isUnspecified(destination)) {
             peer_host = host;
-            source = switch (destination) {
-                .ip4 => .{ .ip4 = .loopback(0) },
-                .ip6 => .{ .ip6 = .loopback(0) },
-            };
-        } else if (self.hostOwning(destination)) |owner| {
+        } else if (self.fabric.hostOwning(destination)) |owner| {
             peer_host = owner;
-            source = switch (destination) {
-                .ip4 => hostIp4(host, 0),
-                .ip6 => hostIp6(host, 0),
-            };
             if (owner == host) source = destination;
-        } else if (inSimulatedSubnet(destination)) {
+        } else if (Fabric.inSimulatedSubnet(destination)) {
             arp_failure = true;
-            source = switch (destination) {
-                .ip4 => hostIp4(host, 0),
-                .ip6 => hostIp6(host, 0),
-            };
         } else {
             return error.NetworkUnreachable;
         }
@@ -1052,14 +882,14 @@ pub const Engine = struct {
         if (!loopback) {
             delay = options.min_latency_ns;
             if (options.latency_jitter_ns > 0) {
-                delay +|= self.sampleJitter("network.tcp_latency", options.latency_jitter_ns);
+                delay +|= self.fabric.jitter("network.tcp_latency", options.latency_jitter_ns) catch 0;
             }
             for (self.fabric.registry.faults.items) |*fault| {
                 if (!fault.covers(path)) continue;
                 if (fault.mode == .slow) {
                     delay +|= fault.delay_ns;
                     if (fault.jitter_ns > 0) {
-                        delay +|= self.sampleJitter("network.tcp_degrade_latency", fault.jitter_ns);
+                        delay +|= self.fabric.jitter("network.tcp_degrade_latency", fault.jitter_ns) catch 0;
                     }
                     if (fault.drop_rate.numerator > 0) {
                         const roll = world_ptr.chooseIntLessThan("network.tcp_degrade_drop", u32, fault.drop_rate.denominator) catch 0;
@@ -1154,8 +984,8 @@ pub const Engine = struct {
         for (self.connections.values()) |conn| {
             if (conn.host != host) continue;
             if (conn.state == .closed) continue;
-            if (!sameEndpoint(conn.local, local)) continue;
-            if (!sameEndpoint(conn.remote, remote)) continue;
+            if (!Fabric.sameEndpoint(conn.local, local)) continue;
+            if (!Fabric.sameEndpoint(conn.remote, remote)) continue;
             return conn;
         }
         return null;
@@ -1262,7 +1092,7 @@ pub const Engine = struct {
             if (conn.listener) |listener_id| {
                 if (self.listeners.get(listener_id)) |listener| {
                     listener.accept_queue.append(self.allocator, conn.id) catch {};
-                    self.notify(.listener, listener.handle);
+                    self.fabric.notify(.listener, listener.handle);
                 }
             }
         }
@@ -1736,13 +1566,8 @@ pub const Engine = struct {
         return false;
     }
 
-    fn notify(self: *Engine, kind: Notifier.Kind, handle: u64) void {
-        const notifier = self.notifier orelse return;
-        notifier.notify(notifier.ptr, kind, handle);
-    }
-
     fn notifyConnection(self: *Engine, conn: *const Connection) void {
-        if (conn.handle) |handle| self.notify(.connection, handle);
+        if (conn.handle) |handle| self.fabric.notify(.connection, handle);
     }
 
     // ------------------------------------------------------------------
@@ -1803,7 +1628,7 @@ pub const Engine = struct {
         }
         for (self.connections.values()) |peer| {
             if (peer.host != conn.peer_host) continue;
-            if (!sameEndpoint(peer.local, conn.remote) or !sameEndpoint(peer.remote, conn.local)) continue;
+            if (!Fabric.sameEndpoint(peer.local, conn.remote) or !Fabric.sameEndpoint(peer.remote, conn.local)) continue;
             return peer.window() > 0 or peer.state == .closed;
         }
         return true;

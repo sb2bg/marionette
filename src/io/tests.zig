@@ -965,7 +965,7 @@ test "io: accept reports the client's address and ephemeral port" {
 
     const peer = accepted.socket.address;
     try std.testing.expectEqualSlices(u8, &hostIp4(1, 0).ip4.bytes, &peer.ip4.bytes);
-    try std.testing.expect(peer.getPort() >= network_module.internal.tcp_ephemeral_port_min);
+    try std.testing.expect(peer.getPort() >= network_module.internal.ephemeral_port_min);
 }
 
 test "io: directional stream shutdown preserves the opposite direction" {

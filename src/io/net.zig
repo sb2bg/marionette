@@ -159,30 +159,28 @@ pub fn Ops(comptime Backend: type) type {
                 return;
             }
 
-            if (backend.tcpEngine()) |engine| {
-                if (engine.resolveName(name)) |node| {
-                    var results: [3]Io.net.HostName.LookupResult = undefined;
-                    var count: usize = 0;
-                    // IPv4 first: RFC 6724 ranks IPv4 above ULA `fd00::/8`.
-                    if (options.family != .ip6) {
-                        results[count] = .{ .address = network_module.AnyNetworkControl.hostIp4(node, options.port) };
-                        count += 1;
-                    }
-                    if (options.family != .ip4) {
-                        results[count] = .{ .address = network_module.AnyNetworkControl.hostIp6(node, options.port) };
-                        count += 1;
-                    }
-                    if (copyCanonicalName(options.canonical_name_buffer, name)) |canonical| {
-                        results[count] = .{ .canonical_name = canonical };
-                        count += 1;
-                    }
-                    backend.world.record(
-                        "io.net.lookup host={s} port={} results={} node={}",
-                        .{ name, options.port, count, node },
-                    ) catch return error.NameServerFailure;
-                    try resolved.putAll(backend_io, results[0..count]);
-                    return;
+            if (network_module.internal.resolveName(backend.network_control, name)) |node| {
+                var results: [3]Io.net.HostName.LookupResult = undefined;
+                var count: usize = 0;
+                // IPv4 first: RFC 6724 ranks IPv4 above ULA `fd00::/8`.
+                if (options.family != .ip6) {
+                    results[count] = .{ .address = network_module.AnyNetworkControl.hostIp4(node, options.port) };
+                    count += 1;
                 }
+                if (options.family != .ip4) {
+                    results[count] = .{ .address = network_module.AnyNetworkControl.hostIp6(node, options.port) };
+                    count += 1;
+                }
+                if (copyCanonicalName(options.canonical_name_buffer, name)) |canonical| {
+                    results[count] = .{ .canonical_name = canonical };
+                    count += 1;
+                }
+                backend.world.record(
+                    "io.net.lookup host={s} port={} results={} node={}",
+                    .{ name, options.port, count, node },
+                ) catch return error.NameServerFailure;
+                try resolved.putAll(backend_io, results[0..count]);
+                return;
             }
 
             return error.UnknownHostName;

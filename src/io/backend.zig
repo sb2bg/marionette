@@ -3023,11 +3023,11 @@ pub const ProcessRuntime = struct {
         };
     }
 
-    pub fn tcpNotifier(self: *ProcessRuntime) network_module.internal.TcpNotifier {
-        return .{ .ptr = self, .notify = notifyTcpOpaque };
+    pub fn socketNotifier(self: *ProcessRuntime) network_module.internal.SocketNotifier {
+        return .{ .ptr = self, .notify = notifySocketOpaque };
     }
 
-    fn notifyTcpOpaque(ptr: *anyopaque, kind: network_module.internal.TcpNotifier.Kind, handle: u64) void {
+    fn notifySocketOpaque(ptr: *anyopaque, kind: network_module.internal.SocketNotifier.Kind, handle: u64) void {
         const self: *ProcessRuntime = @ptrCast(@alignCast(ptr));
         const backend = &self.backends[0];
         const key = switch (kind) {

@@ -173,12 +173,12 @@ pub const AnyNetworkControl = struct {
 
     /// The node's IPv4 address under `per_host_v1`.
     pub fn hostIp4(node: NodeId, port: u16) @import("std").Io.net.IpAddress {
-        return @import("tcp.zig").Engine.hostIp4(node, port);
+        return @import("fabric.zig").hostIp4(node, port);
     }
 
     /// The node's IPv6 address under `per_host_v1`.
     pub fn hostIp6(node: NodeId, port: u16) @import("std").Io.net.IpAddress {
-        return @import("tcp.zig").Engine.hostIp6(node, port);
+        return @import("fabric.zig").hostIp6(node, port);
     }
 
     /// Re-enable every link, clear every clog, and mark every node up.

@@ -719,3 +719,23 @@ test "UDP: netstat includes due arrivals without a receiver poll" {
     try testing.expect(std.mem.indexOf(u8, rows, "packets=1 recv_q=5") != null);
     try pair.expect("hello", 0);
 }
+
+test "UDP and TCP share the host address and keep separate port bindings" {
+    if (!fibers) return error.SkipZigTest;
+    var world = try mar.World.init(testing.allocator, .{ .seed = 21, .tick_ns = ms });
+    defer world.deinit();
+    const pair = try Pair.init(&world, .{});
+    defer pair.close();
+    const dst = pair.receiver.address;
+    var listener = try dst.listen(pair.b, .{});
+    defer listener.deinit(pair.b);
+    try testing.expectError(error.AddressInUse, dst.bind(pair.b, dgram));
+    try pair.send("first");
+    const client = try dst.connect(pair.a, .{ .mode = .stream });
+    defer client.close(pair.a);
+    const server = try listener.accept(pair.b);
+    defer server.close(pair.b);
+    try pair.expect("first", 0);
+    try pair.send("second");
+    try pair.expect("second", 2 * ms);
+}
