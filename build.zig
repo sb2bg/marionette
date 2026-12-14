@@ -135,6 +135,17 @@ pub fn build(b: *std.Build) void {
     check_baseline.setCwd(b.path("."));
     b.step("check-baseline", "Fail when baseline trace, tape, decision, or event totals exceed benchmarks/budget.json (10% over v0.10)").dependOn(&check_baseline.step);
 
+    const discovery_mod = b.createModule(.{
+        .root_source_file = b.path("benchmarks/discovery.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    discovery_mod.addImport("marionette", mod);
+    const discovery = b.addRunArtifact(b.addExecutable(.{ .name = "marionette-discovery", .root_module = discovery_mod }));
+    discovery.addPassthruArgs();
+    b.step("discovery", "Compare seeded, mutation-guided and bounded publication tests").dependOn(&discovery.step);
+    const discovery_tests = b.addRunArtifact(b.addTest(.{ .root_module = discovery_mod }));
+
     const scaling_mod = b.createModule(.{
         .root_source_file = b.path("benchmarks/scaling.zig"),
         .target = target,
@@ -442,6 +453,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_example_tests.step);
     test_step.dependOn(&run_tests.step);
+    test_step.dependOn(&discovery_tests.step);
     test_step.dependOn(&run_validate_bounded_queue.step);
     test_step.dependOn(&run_validate_std_io_net_kv.step);
     test_step.dependOn(&run_validate_kv_compat.step);

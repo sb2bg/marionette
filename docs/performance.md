@@ -185,3 +185,63 @@ uneven partitions through the build runner. New tests cover shard identity on
 resume, empty and invalid shards, legacy journals, overflow boundaries,
 reduction rollback/retry, and unsafe trace formats. These local checks do not
 replace native Linux/other-platform CI.
+
+## Discovery
+
+How often does each method catch a missing durability barrier within the
+same time budget? Run `zig build discovery -Doptimize=fast -- 10 24` to
+give each method 10 milliseconds per round for 24 rounds. Omit both
+arguments for 100 milliseconds and 10 rounds. The command emits JSON.
+
+Each case chooses four operations from stage, sync file, publish, sync
+directory and crash. All three publishers run the same choices. One skips
+the file sync before rename, one skips the directory sync after rename,
+and one performs both. A crash applies the lost-write profile and checks
+the live name and contents after restart. Of the 625 possible sequences,
+13 expose payload loss and 14 expose name loss. Actions after the first
+crash have no effect.
+
+- **Seeded** runs the harness with successive seeds.
+- **Guided** mutates one choice and uses `runFuzzInput` with a
+  `std.testing.Smith` input. The local corpus keeps new starting actions
+  and adjacent pairs through the first crash. This measures that specific
+  feedback rule. Zig compiler coverage feedback is outside this benchmark.
+- **Bounded** visits a seeded permutation of the 625 histories without
+  replacement. Fixed lexicographic order finds both bugs at case 15 on
+  every run. Shuffling tests how detection varies with the starting order.
+
+The methods rotate order each round and share a starting seed. The clock
+includes search setup and all three executions per case. A case finishing
+past the deadline earns no credit. Bounded search stops on exhaustion.
+After timing, each first finding must survive capsule encoding, exact
+trace replay, reduction and exact replay of the exported reduced capsule.
+A replay mismatch, an unexpected failure or a failed control aborts the run.
+
+### Local sample
+
+Zig 0.17.1, fast, ARM64 macOS, December 14, 2026. Hit counts are out of
+24 rounds. Medians include hits only. A missing result has no detection
+time. Effects count lost data operations for the file defect and rolled
+back namespace changes for the directory defect across all cases.
+
+| Method | Missing sync | Hits | Misses | Median case | Median time | Median reduction | Effects |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Seeded | File | 20 | 4 | 23.5 | 2.57 ms | 199 µs | 87 |
+| Seeded | Directory | 19 | 5 | 36 | 3.35 ms | 191 µs | 302 |
+| Guided | File | 17 | 7 | 18 | 1.86 ms | 194 µs | 109 |
+| Guided | Directory | 17 | 7 | 18 | 1.86 ms | 193 µs | 433 |
+| Bounded | File | 23 | 1 | 28 | 3.21 ms | 188 µs | 102 |
+| Bounded | Directory | 23 | 1 | 28 | 3.21 ms | 195 µs | 350 |
+
+Bounded search found both bugs in 23 rounds, seeded in 19 and guided
+in 16. Guided search triggered the most relevant fault effects and still
+missed more often. An effect can occur before publication, when losing
+data is harmless. All 119 first findings replayed exactly before and
+after reduction. The corrected publisher passed all 6,666 cases.
+
+The [raw samples](https://github.com/sb2bg/marionette/blob/main/benchmarks/results/discovery-aarch64-macos.json)
+include hit fractions, trial seeds, injections, eligible crashes, effects,
+distinct failures and reduction attempts. Summary timing and case totals
+are sums over hits. The two defects often share a trigger. Short time
+budgets depend on host load, and this small storage workload alone provides
+little evidence about other applications or task scheduling.
