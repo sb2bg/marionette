@@ -10,30 +10,19 @@ Marionette should make failures in Zig systems code reproducible, explainable,
 and reducible while keeping application code shaped around `std.Io` and narrow
 application-owned capabilities.
 
-## 0.13
+## Next after 0.13
 
-Keep the 0.12 regression suite, real workloads, campaign interruption
-and resume checks, evidence budgets and build matrix green. Classify new
-surfaces in `docs/stability.md`.
-
-1. **Explore short histories.** Enumerate sequences of two or three mutations
-   plus sync, crash, close or cancellation at each boundary. Start with rename
-   chains, descriptor handoff, connection teardown and clock changes during
-   waits. Use small independent state models and native comparisons. Vary
-   receiver polling without changing the simulated network schedule.
-2. **Measure discovery.** Compare seeded, fuzzer-directed and bounded
-   schedules on known defects and corrected counterparts at equal time
-   budgets. Track detection probability, time and cases to detection,
-   misses, effective fault coverage, distinct failures, reduction cost and
-   replay success. Keep the pinned workloads and add downstream raftz and
-   Jig examples when available.
-3. **Qualify experimental UDP.** Keep the DNS matcher regression and
-   reduced replay green on macOS and Linux. Extend native comparisons
-   to the socket edge cases used by the next downstream adopter. Require
-   a concrete workload before expanding beyond unicast. Preserve typed
-   endpoints' at-most-once per-path FIFO and queue contract.
-4. **Windows build.** Resolve the open full-root compile finding or scope the
-   supported matrix explicitly. A fiber-only build does not qualify the package.
+1. **Measure scheduling choices.** Use the discovery benchmark's paired
+   controls and replay checks on a concurrency bug. Compare the existing
+   scheduler with bounded switches or priority changes at equal budgets.
+   Include a pinned application before changing defaults. A four-operation
+   storage example alone cannot justify a scheduling policy.
+2. **Expand downstream evidence.** Run the Jig socket cases directly on
+   simulated Unix streams once the downstream shim is removed. Extend
+   unicast UDP comparisons with the next adopter's actual socket usage.
+   Preserve typed endpoints' at-most-once delivery and per-path FIFO.
+3. **Keep platform claims testable.** Require a native Windows runner and
+   agreement on which operations it covers before promising Windows execution.
 
 ## Later: Fidelity
 
@@ -80,16 +69,15 @@ replay and reduction keep working.
 
 ## Stabilization Candidates
 
-The candidates run alongside 0.12 and 0.13: their remaining gates are
-downstream adoption, not new features here.
+The remaining gates depend on downstream adoption.
 
 The public contract is complete as of 0.11: `portable_v2` storage durability,
 `tcp_v1` networking, the `mar.Harness` workflow, and per-host storage domains.
 The stabilization candidates freeze it.
 
-One item from the 0.11 plan lives outside this repository. The pinned Raft
-validation is downstream in raftz, so its independent power-loss scenarios run
-there. The replicated-service example covers the same path here.
+The pinned raftz WAL recovery scenarios and Jig tests live downstream.
+`tools/verify-downstream.py` runs them against the current Marionette source.
+The replicated-service example covers the local multi-host path.
 
 Work for the stabilization candidates, in order:
 
@@ -97,10 +85,9 @@ Work for the stabilization candidates, in order:
   once Jig has moved to it, which counts toward the independent-usability
   gate.
 - **Native Unix stream sockets.** Added as Experimental in 0.11. Mark them a
-  candidate once 0.12's bounded buffers land and Jig drops its TCP shim and
-  its round-trip, refusal, and closed-peer checks pass on them; the shim's
-  closed-peer write waited out a 60 s `FIN_WAIT_2` that a Unix socket does
-  not have.
+  candidate once Jig drops its TCP shim and its round-trip, refusal and
+  closed-peer checks pass on simulated Unix streams. The shim's closed-peer
+  write waits out a 60 s `FIN_WAIT_2` that a Unix socket does not have.
 - **Allocator guidance.** Documented in 0.11 ([Choosing An
   Allocator](https://sb2bg.github.io/marionette/api/#choosing-an-allocator)).
   The measurements behind it belong to the support-and-performance gate

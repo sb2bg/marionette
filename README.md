@@ -159,10 +159,10 @@ Ochi supports Zig 0.17.
 
 ## Install
 
-Marionette v0.12.0 requires Zig 0.17 and is tested with Zig 0.17.1:
+Marionette v0.13.0 requires Zig 0.17 and is tested with Zig 0.17.1:
 
 ```sh
-zig fetch --save https://github.com/sb2bg/marionette/archive/refs/tags/v0.12.0.tar.gz
+zig fetch --save https://github.com/sb2bg/marionette/archive/refs/tags/v0.13.0.tar.gz
 ```
 
 For Zig 0.16.x, use v0.7.2 instead.
@@ -206,13 +206,15 @@ const mar = @import("marionette");
 - **Campaigns:** unattended runs that deduplicate failures, retain replay
   capsules, reduce each new failure, and resume after a kill.
   ([campaigns](docs/campaigns.md))
-- **Experimental:**
-  [Unix-domain stream sockets](docs/std-io-net-conformance.md#unix-domain-streams)
-  within a host;
-  [child processes](docs/api.md#child-processes) that run registered Zig
-  programs through `std.process`, with piped stdio and signals;
-  [seed loops](docs/api.md#seed-loops) for plain `test` blocks; and typed
-  endpoints for testing protocol and state-machine behavior above the wire.
+- **Experimental networking** includes [unicast UDP](docs/network.md#unicast-udp)
+  with bounded queues, loss, duplication and reordering,
+  [Unix-domain streams](docs/std-io-net-conformance.md#unix-domain-streams)
+  within a host, and typed endpoints for protocol tests.
+- **Experimental test helpers** include [seed loops](docs/api.md#seed-loops)
+  and [bounded action histories](docs/run.md#bounded-histories) with
+  direct reruns and sharding.
+- **Experimental [child processes](docs/api.md#child-processes)** run registered
+  Zig programs through `std.process` with piped stdio and signals.
 
 ## Status
 
@@ -226,9 +228,9 @@ ordinary unit tests still belong in `std.testing`.
 The simulator covers deliberate subsets of `std.Io`. It is not syscall
 interception and cannot make arbitrary nondeterministic code deterministic. It
 does not model preemptive OS-thread scheduling, the CPU memory model, or real
-DNS. Scheduler-backed fibers are tested on Linux and macOS. Windows is
-unsupported in 0.12. CI checks that the disabled Win64 fiber path compiles.
-The full package still assumes Unix handle types.
+DNS. Scheduler-backed fibers are tested on Linux and macOS. The
+[platform matrix](docs/development.md#platforms) lists the WASI subset
+and the Win64 compile checks. Windows execution remains unsupported.
 
 For exact contracts and unsupported behavior, see the
 [`std.Io.net` conformance matrix](docs/std-io-net-conformance.md),
@@ -240,7 +242,7 @@ For exact contracts and unsupported behavior, see the
 - **Understand the design:** [architecture](docs/architecture.md) and [determinism contract](docs/determinism.md)
 - **Use the library:** [API reference](docs/api.md), [campaigns](docs/campaigns.md), and [trace format](docs/trace-format.md)
 - **Follow the project:** [roadmap](ROADMAP.md), [findings](FOUND_BUGS.md), and the [technical blog](docs/blog/index.md)
-- **Contribute:** [local verification](docs/development.md)
+- **Contribute:** [local verification](docs/development.md) and [discovery measurements](docs/performance.md#discovery)
 
 The complete documentation is published at [sb2bg.github.io/marionette](https://sb2bg.github.io/marionette/).
 

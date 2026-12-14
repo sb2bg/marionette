@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (0.13.0)
+## v0.13.0 - Unreleased
 
 - **Experimental UDP.** Set `.network.udp = .{}` on a simulated network
   for unicast datagrams, bounded receive queues, connected peer filtering,
@@ -10,10 +10,28 @@
   replays a stale answer using Zig's standard decoder.
 - **Bounded histories.** `mar.testing.Histories` enumerates short action
   sequences with stable case indices, reruns and disjoint shards.
+  New model and native comparisons cover rename chains, crash recovery,
+  open handles, descriptor handoff, connection teardown and clock changes
+  during waits. The UDP suite checks 4,096 link histories with three
+  receiver polling patterns.
+- **Discovery measurements.** `zig build discovery -Doptimize=fast -- 10 24`
+  compares seeded, mutation-guided and bounded searches on two missing
+  durability barriers and a corrected publisher. The JSON includes misses,
+  crash effects, time and cases to detection, and exact replay before and
+  after reduction. See [measurements](docs/performance.md#discovery).
+- **Downstream checks.** [Local verification](docs/development.md#downstream-checks)
+  includes optional pinned Jig socket and journal scenarios and raftz WAL
+  recovery tests.
+- **Win64 compilation.** The library test root now cross-compiles for
+  `x86_64-windows-gnu`. Simulated handles preserve their numeric identities
+  and file metadata preserves all 64 inode bits. Windows execution remains
+  unsupported.
 - **Breaking change to network replay.** Model revision 7 resets late TCP
   data after close even when the peer window stalls FIN. Use the pinned
   0.12 build to replay revision 6 capsules. Leave the model revision at
-  its default for new runs.
+  its default for new runs. Simulation, capsule encoding and replay reject
+  stale revisions. A paired greeting regression demonstrates how closing
+  early can truncate a reply and how send shutdown plus draining avoids it.
 
 ## v0.12.0 - 2026-12-13
 
