@@ -1,6 +1,7 @@
 //! `std.Io.File` and directory operations backed by Marionette disk.
 
 const std = @import("std");
+const descriptor = @import("handles.zig");
 
 const disk_module = @import("../disk/root.zig");
 const errors = @import("errors.zig");
@@ -42,7 +43,7 @@ pub fn Ops(comptime Backend: type) type {
 
         fn buildDirectoryStat(backend: *Backend, stat: disk_module.DiskStatDirResult) Io.File.Stat {
             return .{
-                .inode = stat.inode,
+                .inode = @bitCast(stat.inode),
                 .nlink = 1,
                 .size = 0,
                 .permissions = permissionsOf(stat.mode, .default_dir),
@@ -490,7 +491,7 @@ pub fn Ops(comptime Backend: type) type {
                         .file => if (backend.fileStore().socket_inodes.contains(if (cached) |meta| meta.inode else candidate.inode)) .unix_domain_socket else .file,
                         .directory => .directory,
                     },
-                    .inode = if (cached) |meta| meta.inode else candidate.inode,
+                    .inode = @bitCast(if (cached) |meta| meta.inode else candidate.inode),
                 };
                 name_offset += name.len;
                 output_count += 1;
@@ -706,7 +707,7 @@ pub fn Ops(comptime Backend: type) type {
         pub fn simFileStat(userdata: ?*anyopaque, file: Io.File) Io.File.StatError!Io.File.Stat {
             const backend = backendFromUserdata(userdata);
             if (backend.pipeEnd(file.handle) != null) return .{
-                .inode = @intCast(file.handle),
+                .inode = @intCast(descriptor.id(file.handle)),
                 .nlink = 1,
                 .size = 0,
                 .permissions = .default_file,
@@ -730,7 +731,7 @@ pub fn Ops(comptime Backend: type) type {
         fn buildFileStat(backend: *Backend, file_index: usize) Io.File.Stat {
             const meta = backend.fileStore().files.items[file_index];
             return .{
-                .inode = meta.inode,
+                .inode = @bitCast(meta.inode),
                 .nlink = 1,
                 .size = meta.len,
                 .permissions = permissionsOf(meta.mode, .default_file),
@@ -756,11 +757,11 @@ pub fn Ops(comptime Backend: type) type {
         pub fn simFileClose(userdata: ?*anyopaque, files: []const Io.File) void {
             const backend = backendFromUserdata(userdata);
             for (files) |file| {
-                if (!backend.releaseHandleHold(@intCast(file.handle), false, backend.callerPid())) continue;
+                if (!backend.releaseHandleHold(descriptor.id(file.handle), false, backend.callerPid())) continue;
                 if (backend.pipeEnd(file.handle) != null) {
                     pipe_ops.closeHandle(backend, file.handle);
-                } else if (backend.connection(@intCast(file.handle)) != null or backend.listener(@intCast(file.handle)) != null) {
-                    backend.retireNetHandle(@intCast(file.handle));
+                } else if (backend.connection(file.handle) != null or backend.listener(file.handle) != null) {
+                    backend.retireNetHandle(file.handle);
                 } else {
                     backend.retireFileHandle(file.handle);
                 }
@@ -872,8 +873,8 @@ pub fn Ops(comptime Backend: type) type {
         ) (Io.Operation.FileReadStreaming.Error || Io.Cancelable)!usize {
             const backend = backendFromUserdata(userdata);
             if (backend.pipeEnd(file.handle) != null) return pipe_ops.read(backend, file.handle, data);
-            if (backend.connection(@intCast(file.handle)) != null) {
-                const count = net_ops.simNetRead(userdata, @intCast(file.handle), data) catch |err| switch (err) {
+            if (backend.connection(file.handle) != null) {
+                const count = net_ops.simNetRead(userdata, file.handle, data) catch |err| switch (err) {
                     error.Canceled, error.SystemResources, error.SocketUnconnected, error.ConnectionResetByPeer => |e| return e,
                     else => return error.InputOutput,
                 };
@@ -925,8 +926,8 @@ pub fn Ops(comptime Backend: type) type {
         ) (Io.Operation.FileWriteStreaming.Error || Io.Cancelable)!usize {
             const backend = backendFromUserdata(userdata);
             if (backend.pipeEnd(file.handle) != null) return pipe_ops.write(backend, file.handle, header, data, splat);
-            if (backend.connection(@intCast(file.handle)) != null) {
-                return net_ops.simNetWrite(userdata, @intCast(file.handle), header, data, splat) catch |err| switch (err) {
+            if (backend.connection(file.handle) != null) {
+                return net_ops.simNetWrite(userdata, file.handle, header, data, splat) catch |err| switch (err) {
                     error.Canceled, error.SystemResources => |e| return e,
                     error.SocketUnconnected, error.ConnectionResetByPeer => return error.BrokenPipe,
                     else => return error.InputOutput,

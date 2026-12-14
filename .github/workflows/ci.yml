@@ -144,6 +144,9 @@ jobs:
         with:
           version: 0.17.1
 
+      - name: Compile the library and its tests for Win64
+        run: zig test src/root.zig -target x86_64-windows-gnu -Osafe -fno-emit-bin
+
       - name: Compile disabled Win64 fiber path
         run: zig test src/fiber.zig -target x86_64-windows-gnu -Osafe -fno-emit-bin
 

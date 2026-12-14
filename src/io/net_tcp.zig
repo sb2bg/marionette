@@ -5,6 +5,7 @@
 //! reports readiness, and translates engine outcomes into `std.Io` errors.
 
 const std = @import("std");
+const descriptor = @import("handles.zig");
 const clocks_module = @import("../clocks.zig");
 
 const network_module = @import("../network/root.zig");
@@ -49,7 +50,7 @@ pub fn Ops(comptime Backend: type) type {
             listener.* = .{ .address = address.*, .node = node, .backlog = options.kernel_backlog };
             const handle = backend.createHandle(.{ .listener = listener }) catch return error.SystemResources;
             errdefer _ = backend.resources.handles.pop();
-            const bound = engine.listen(node, address.*, options.kernel_backlog, @intCast(handle)) catch |err| return switch (err) {
+            const bound = engine.listen(node, address.*, options.kernel_backlog, descriptor.id(handle)) catch |err| return switch (err) {
                 error.AddressInUse => error.AddressInUse,
                 error.AddressUnavailable => error.AddressUnavailable,
                 error.NetworkDown => error.NetworkDown,
@@ -78,7 +79,7 @@ pub fn Ops(comptime Backend: type) type {
                             engine.abort(accepted.conn);
                             return error.SystemResources;
                         };
-                        engine.attach(accepted.conn, @intCast(handle), listener_id);
+                        engine.attach(accepted.conn, descriptor.id(handle), listener_id);
                         return .{ .handle = handle, .address = accepted.remote };
                     },
                     .not_listening => return error.SocketNotListening,
@@ -126,7 +127,7 @@ pub fn Ops(comptime Backend: type) type {
                 backend.allocator.destroy(connection);
                 return error.SystemResources;
             };
-            const conn_id = engine.connect(node, address.*, @intCast(handle)) catch |err| {
+            const conn_id = engine.connect(node, address.*, descriptor.id(handle)) catch |err| {
                 backend.retireNetHandle(handle);
                 return switch (err) {
                     error.NetworkUnreachable => error.NetworkUnreachable,
@@ -141,14 +142,14 @@ pub fn Ops(comptime Backend: type) type {
                 // Scheduler waits round up to a tick. A handshake becoming
                 // ready at that tick must not beat its earlier raw deadline.
                 if (deadline) |at| if (at.expired(backend.world.now())) {
-                    backend.world.record("io.net.connect_timeout handle={} conn={}", .{ handle, conn_id }) catch {};
+                    backend.world.record("io.net.connect_timeout handle={} conn={}", .{ descriptor.id(handle), conn_id }) catch {};
                     engine.abort(conn_id);
                     backend.retireNetHandle(handle);
                     return error.Timeout;
                 };
                 switch (engine.connectStatus(conn_id)) {
                     .established => {
-                        backend.world.record("io.net.connect handle={} port={}", .{ handle, address.getPort() }) catch {};
+                        backend.world.record("io.net.connect handle={} port={}", .{ descriptor.id(handle), address.getPort() }) catch {};
                         return .{ .handle = handle, .address = address.* };
                     },
                     .failed => |failure| {
@@ -295,7 +296,7 @@ pub fn Ops(comptime Backend: type) type {
         }
 
         pub fn shutdown(backend: *Backend, engine: *Engine, handle: SocketHandle, connection: *Backend.ConnectionState, how: Io.net.ShutdownHow) Io.net.ShutdownError!void {
-            backend.world.record("io.net.shutdown handle={} how={s}", .{ handle, @tagName(how) }) catch return error.SystemResources;
+            backend.world.record("io.net.shutdown handle={} how={s}", .{ descriptor.id(handle), @tagName(how) }) catch return error.SystemResources;
             const ok = engine.shutdown(connection.tcp.?, switch (how) {
                 .recv => .recv,
                 .send => .send,

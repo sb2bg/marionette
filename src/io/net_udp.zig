@@ -1,6 +1,7 @@
 //! std.Io datagram operations. The handle and its waiters live in Backend.
 //! The network owns the binding and queued packets until final close.
 const std = @import("std");
+const descriptor = @import("handles.zig");
 const Io = std.Io;
 const Ip = Io.net.IpAddress;
 const Socket = Io.net.Socket;
@@ -33,7 +34,7 @@ pub fn Ops(comptime Backend: type) type {
             state.* = .{ .address = address, .node = host, .udp = true };
             const handle = try backend.createHandle(.{ .connection = state });
             errdefer _ = backend.resources.handles.pop();
-            state.address = try backend.udpEngine().?.open(host, @intCast(handle), address, connected);
+            state.address = try backend.udpEngine().?.open(host, descriptor.id(handle), address, connected);
             return .{ .handle = handle, .address = state.address };
         }
 
@@ -93,7 +94,7 @@ pub fn Ops(comptime Backend: type) type {
                     return .{ error.Unexpected, i };
                 }
                 if (unsupportedDestination(backend, message.address.*)) return .{ error.AccessDenied, i };
-                engine.send(@intCast(op.socket_handle), message.address.*, message.data_ptr[0..message.data_len]) catch |err| return .{ err, i };
+                engine.send(descriptor.id(op.socket_handle), message.address.*, message.data_ptr[0..message.data_len]) catch |err| return .{ err, i };
             }
             return .{ null, op.messages.len };
         }
@@ -107,12 +108,12 @@ pub fn Ops(comptime Backend: type) type {
         pub fn receiveReady(backend: *Backend, op: Receive) bool {
             if (op.message_buffer.len == 0 or unsupported(op.flags)) return true;
             const state = backend.connection(op.socket_handle) orelse return true;
-            return !state.udp or state.closed or backend.udpEngine().?.peek(@intCast(op.socket_handle)) != null;
+            return !state.udp or state.closed or backend.udpEngine().?.peek(descriptor.id(op.socket_handle)) != null;
         }
 
         fn wait(backend: *Backend, handle: Socket.Handle, state: *Backend.ConnectionState) (Io.Cancelable || error{ SystemResources, SocketUnconnected })!void {
             const engine = backend.udpEngine().?;
-            while (engine.peek(@intCast(handle)) == null) {
+            while (engine.peek(descriptor.id(handle)) == null) {
                 const set = backend.futex_wait_set orelse return error.SystemResources;
                 state.waiters += 1;
                 const result = set.blockUntilCancelable(backend.connectionWaitKey(handle), null);
@@ -143,7 +144,7 @@ pub fn Ops(comptime Backend: type) type {
                 error.Canceled => return error.Canceled,
                 else => return .{ err, 0 },
             };
-            const handle: u64 = @intCast(op.socket_handle);
+            const handle: u64 = descriptor.id(op.socket_handle);
             var buffer = op.data_buffer;
             var count: usize = 0;
             for (op.message_buffer) |*message| {
@@ -169,7 +170,7 @@ pub fn Ops(comptime Backend: type) type {
         /// Each read consumes one datagram, scattering only its fitting prefix.
         pub fn read(backend: *Backend, handle: Socket.Handle, state: *Backend.ConnectionState, data: []const []u8) Io.net.Stream.Reader.Error!usize {
             const engine = backend.udpEngine().?;
-            const id: u64 = @intCast(handle);
+            const id: u64 = descriptor.id(handle);
             if (engine.peer(id) == null) return error.SocketUnconnected;
             try wait(backend, handle, state);
             var rest = engine.peek(id).?.data;
@@ -187,7 +188,7 @@ pub fn Ops(comptime Backend: type) type {
 
         pub fn write(backend: *Backend, handle: Socket.Handle, header: []const u8, data: []const []const u8, splat: usize) Io.net.Stream.Writer.Error!usize {
             const engine = backend.udpEngine().?;
-            const id: u64 = @intCast(handle);
+            const id: u64 = descriptor.id(handle);
             const remote = engine.peer(id) orelse return error.SocketUnconnected;
             const length = writev.length(header, data, splat);
             if (length > Engine.maxPayload(remote)) return error.SystemResources;

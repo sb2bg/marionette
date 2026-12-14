@@ -10,6 +10,7 @@
 //! fails with `error.Canceled`.
 
 const std = @import("std");
+const descriptor = @import("handles.zig");
 const builtin = @import("builtin");
 const Io = std.Io;
 
@@ -194,7 +195,7 @@ pub fn Ops(comptime Backend: type) type {
             /// Undoes `makeStdio` for a spawn that failed.
             fn discard(self: Stdio, backend: *Backend, pid: Pid) void {
                 if (self.shared) {
-                    _ = backend.releaseHandleHold(@intCast(self.child.handle), false, pid);
+                    _ = backend.releaseHandleHold(descriptor.id(self.child.handle), false, pid);
                     return;
                 }
                 closeFiles(backend, &.{ self.parent, self.child });
@@ -227,7 +228,7 @@ pub fn Ops(comptime Backend: type) type {
                     return childOwned(backend, .{ .child = ends.write.? }, owner.pid);
                 },
                 .file => |file| {
-                    try holdHandle(backend, @intCast(file.handle), false, owner.pid);
+                    try holdHandle(backend, descriptor.id(file.handle), false, owner.pid);
                     return .{ .child = file, .shared = true };
                 },
             }
@@ -296,7 +297,7 @@ pub fn Ops(comptime Backend: type) type {
         /// another process still holds open for that process.
         fn closeFiles(backend: *Backend, files: []const ?Io.File) void {
             for (files) |file| if (file) |pipe_end| {
-                if (!backend.releaseHandleHold(@intCast(pipe_end.handle), false, backend.callerPid())) continue;
+                if (!backend.releaseHandleHold(descriptor.id(pipe_end.handle), false, backend.callerPid())) continue;
                 pipe_ops.closeHandle(backend, pipe_end.handle);
             };
         }
@@ -368,11 +369,11 @@ pub fn Ops(comptime Backend: type) type {
             const inherited_dirs = arena.dupe(Io.Dir, options.inherit_dirs) catch return error.SystemResources;
             // Holds of the child's pid are dropped wholesale on failure.
             errdefer backend.closeProgramHandles(pid);
-            for (inherited_files) |file| try holdHandle(backend, @intCast(file.handle), false, pid);
+            for (inherited_files) |file| try holdHandle(backend, descriptor.id(file.handle), false, pid);
             for (inherited_dirs) |dir| {
                 // The working directory is no handle; every process has one.
                 if (dir.handle == Io.Dir.cwd().handle) continue;
-                try holdHandle(backend, @intCast(dir.handle), true, pid);
+                try holdHandle(backend, descriptor.id(dir.handle), true, pid);
             }
 
             const owner: pipe_module.Owner = .{ .pid = pid, .program = program.name };

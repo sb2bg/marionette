@@ -7,6 +7,7 @@
 //! process, and concurrency operations fail closed.
 
 const std = @import("std");
+const descriptor = @import("handles.zig");
 const writev = @import("writev.zig");
 const clocks_module = @import("../clocks.zig");
 
@@ -615,7 +616,7 @@ pub const Backend = struct {
     /// File metadata, locks, and path leases of a backend that no process
     /// registry places in a storage domain.
     local_domain: DomainStorage,
-    next_handle: SocketHandle = 1000,
+    next_handle: usize = 1000,
     next_ephemeral_port: u16 = ephemeral_port_min,
     next_batch_key: usize = 1,
     /// Bytes that child processes wrote to inherited stdout and stderr.
@@ -1002,7 +1003,9 @@ pub const Backend = struct {
 
     pub const FileMeta = struct {
         path: []u8,
-        inode: Io.File.INode,
+        // Keep disk identities unsigned until the std.Io boundary. Win64
+        // represents the same 64 bits with a signed INode.
+        inode: u64,
         len: u64 = 0,
         mtime: Io.Timestamp = .zero,
         atime: Io.Timestamp = .zero,
@@ -1388,11 +1391,11 @@ pub const Backend = struct {
     }
 
     pub fn listenerWaitKey(_: *Backend, handle: SocketHandle) usize {
-        return futex_module.waitKey(.listener, @intCast(handle));
+        return futex_module.waitKey(.listener, descriptor.id(handle));
     }
 
     pub fn connectionWaitKey(_: *Backend, handle: SocketHandle) usize {
-        return futex_module.waitKey(.connection, @intCast(handle));
+        return futex_module.waitKey(.connection, descriptor.id(handle));
     }
 
     pub fn sleepWaitKey(_: *Backend) usize {
@@ -1528,7 +1531,7 @@ pub const Backend = struct {
     /// Makes the program with `pid` the primary holder of a handle, such
     /// as a child's end of its stdio, which the parent created.
     pub fn tagProgramHandle(self: *Backend, handle: Io.File.Handle, pid: ?i64) void {
-        const entry = self.findEntry(@intCast(handle)) orelse return;
+        const entry = self.findEntry(handle) orelse return;
         entry.program = pid;
     }
 
@@ -1537,11 +1540,11 @@ pub const Backend = struct {
     pub fn handleOpen(self: *Backend, handle: u64, directory: bool) bool {
         if (directory) {
             for (self.resources.directory_handles.items) |entry| {
-                if (entry.handle == handle) return true;
+                if (descriptor.id(entry.handle) == handle) return true;
             }
             return false;
         }
-        return self.findEntry(@intCast(handle)) != null;
+        return self.findEntry(descriptor.fromId(handle)) != null;
     }
 
     /// Adds `holder` as a holder of an open handle.
@@ -1565,11 +1568,11 @@ pub const Backend = struct {
     fn primaryHolder(self: *Backend, handle: u64, directory: bool) ?*?i64 {
         if (directory) {
             for (self.resources.directory_handles.items) |*entry| {
-                if (entry.handle == handle) return &entry.program;
+                if (descriptor.id(entry.handle) == handle) return &entry.program;
             }
             return null;
         }
-        const entry = self.findEntry(@intCast(handle)) orelse return null;
+        const entry = self.findEntry(descriptor.fromId(handle)) orelse return null;
         return &entry.program;
     }
 
@@ -1617,11 +1620,11 @@ pub const Backend = struct {
             for (self.resources.handles.items) |*entry| {
                 if (entry.program != pid) continue;
                 const handle = entry.handle;
-                if (!self.releaseHandleHold(@intCast(handle), false, pid)) continue :outer;
+                if (!self.releaseHandleHold(descriptor.id(handle), false, pid)) continue :outer;
                 entry.program = null;
                 switch (entry.state) {
-                    .file => self.retireFileHandle(@intCast(handle)),
-                    .pipe => pipe_ops.closeHandle(self, @intCast(handle)),
+                    .file => self.retireFileHandle(handle),
+                    .pipe => pipe_ops.closeHandle(self, handle),
                     .listener, .connection => self.retireNetHandle(handle),
                 }
                 continue :outer;
@@ -1635,7 +1638,7 @@ pub const Backend = struct {
                 index += 1;
                 continue;
             }
-            if (!self.releaseHandleHold(@intCast(entry.handle), true, pid)) continue;
+            if (!self.releaseHandleHold(descriptor.id(entry.handle), true, pid)) continue;
             var removed = self.resources.directory_handles.swapRemove(index);
             removed.deinit(self.allocator);
         }
@@ -1645,7 +1648,7 @@ pub const Backend = struct {
         if (self.process_registry) |registry| return registry.allocateHandle();
         const handle = self.next_handle;
         self.next_handle += 1;
-        return handle;
+        return descriptor.fromId(handle);
     }
 
     fn allocateGroupId(self: *Backend) usize {
@@ -1679,7 +1682,7 @@ pub const Backend = struct {
 
     fn retireHandleAt(self: *Backend, index: usize) void {
         const entry = self.resources.handles.swapRemove(index);
-        self.dropHandleHolds(@intCast(entry.handle), false);
+        self.dropHandleHolds(descriptor.id(entry.handle), false);
         self.deinitHandleState(entry.state);
     }
 
@@ -1691,9 +1694,9 @@ pub const Backend = struct {
     ) void {
         connection_state.closed = true;
         if (connection_state.udp) {
-            self.udpEngine().?.close(@intCast(handle));
+            self.udpEngine().?.close(descriptor.id(handle));
             self.wakeConnection(handle, std.math.maxInt(usize));
-            self.wakeBatchWaiters(@intCast(handle));
+            self.wakeBatchWaiters(descriptor.id(handle));
             return;
         }
         if (connection_state.tcp) |id| {
@@ -1701,11 +1704,11 @@ pub const Backend = struct {
             self.wakeConnection(handle, std.math.maxInt(usize));
             // Engine.close detaches the application handle before sending
             // FIN, so its notifier cannot wake batches watching this socket.
-            self.wakeBatchWaiters(@intCast(handle));
+            self.wakeBatchWaiters(descriptor.id(handle));
             return;
         }
         self.wakeConnection(handle, std.math.maxInt(usize));
-        if (connection_state.unix) self.wakeBatchWaiters(@intCast(handle));
+        if (connection_state.unix) self.wakeBatchWaiters(descriptor.id(handle));
         if (connection_state.peer) |peer| {
             // A Unix socket closed with unread data resets its peer, as
             // Linux reports ECONNRESET to the peer's next read.
@@ -1720,7 +1723,7 @@ pub const Backend = struct {
                 }
             }
             peer.backend.wakeConnection(peer.handle, std.math.maxInt(usize));
-            if (connection_state.unix) peer.backend.wakeBatchWaiters(@intCast(peer.handle));
+            if (connection_state.unix) peer.backend.wakeBatchWaiters(descriptor.id(peer.handle));
         }
     }
 
@@ -1745,9 +1748,8 @@ pub const Backend = struct {
 
     /// Removes the file or pipe end with `handle` from the handle table.
     pub fn retireFileHandle(self: *Backend, handle: Io.File.Handle) void {
-        const socket_handle: SocketHandle = @intCast(handle);
         for (self.resources.handles.items, 0..) |entry, index| switch (entry.state) {
-            .file, .pipe => if (entry.handle == socket_handle) {
+            .file, .pipe => if (entry.handle == handle) {
                 self.retireHandleAt(index);
                 return;
             },
@@ -1756,7 +1758,7 @@ pub const Backend = struct {
     }
 
     pub fn pipeEnd(self: *Backend, handle: Io.File.Handle) ?*pipe_module.End {
-        return switch ((self.findEntry(@intCast(handle)) orelse return null).state) {
+        return switch ((self.findEntry(handle) orelse return null).state) {
             .listener, .connection, .file => null,
             .pipe => |end| end,
         };
@@ -2125,7 +2127,7 @@ pub const Backend = struct {
     }
 
     pub fn file(self: *Backend, handle: Io.File.Handle) ?*FileState {
-        return switch ((self.findEntry(@intCast(handle)) orelse return null).state) {
+        return switch ((self.findEntry(handle) orelse return null).state) {
             .listener, .connection, .pipe => null,
             .file => |state| state,
         };
@@ -2266,7 +2268,7 @@ pub const Backend = struct {
         const stat = try self.disk.statDir(.{ .path = path });
         const owned_path = try self.allocator.dupe(u8, path);
         errdefer self.allocator.free(owned_path);
-        const handle: Io.Dir.Handle = @intCast(self.allocateHandle());
+        const handle: Io.Dir.Handle = self.allocateHandle();
         try self.resources.directory_handles.append(self.allocator, .{
             .owner = self.processOwner(),
             .handle = handle,
@@ -2280,10 +2282,10 @@ pub const Backend = struct {
 
     pub fn closeDirectoryHandle(self: *Backend, dir: Io.Dir) void {
         if (dir.handle == Io.Dir.cwd().handle) return;
-        if (!self.releaseHandleHold(@intCast(dir.handle), true, child_ops.callerPid(self))) return;
+        if (!self.releaseHandleHold(descriptor.id(dir.handle), true, child_ops.callerPid(self))) return;
         for (self.resources.directory_handles.items, 0..) |handle, index| {
             if (handle.handle != dir.handle) continue;
-            self.dropHandleHolds(@intCast(dir.handle), true);
+            self.dropHandleHolds(descriptor.id(dir.handle), true);
             var removed = self.resources.directory_handles.swapRemove(index);
             removed.deinit(self.allocator);
             return;
@@ -2352,8 +2354,8 @@ pub const Backend = struct {
         self.discardFileMeta(index);
     }
 
-    fn fileInodeForPath(path: []const u8) Io.File.INode {
-        return @intCast(std.hash.Wyhash.hash(0, path));
+    fn fileInodeForPath(path: []const u8) u64 {
+        return std.hash.Wyhash.hash(0, path);
     }
 
     /// Whether `meta` is a socket file, which stats as a socket and cannot
@@ -2555,7 +2557,7 @@ pub const Backend = struct {
 
         const handle = try self.createHandle(.{ .file = file_state });
         return .{
-            .handle = @intCast(handle),
+            .handle = handle,
             .flags = .{ .nonblocking = false },
         };
     }
@@ -2728,7 +2730,7 @@ pub const Backend = struct {
 
         const handle = try self.createHandle(.{ .file = file_state });
         return .{
-            .handle = @intCast(handle),
+            .handle = handle,
             .flags = .{ .nonblocking = false },
         };
     }
@@ -2771,7 +2773,7 @@ pub const ProcessRegistry = struct {
     listeners: std.ArrayList(ListenerRegistration) = .empty,
     next_futex_key: usize = 1,
     next_group_id: usize = 1,
-    next_handle: SocketHandle = 1000,
+    next_handle: usize = 1000,
     next_ephemeral_port: u16 = Backend.ephemeral_port_min,
 
     const ListenerRegistration = struct {
@@ -2799,7 +2801,7 @@ pub const ProcessRegistry = struct {
     fn allocateHandle(self: *ProcessRegistry) SocketHandle {
         const handle = self.next_handle;
         self.next_handle += 1;
-        return handle;
+        return descriptor.fromId(handle);
     }
 
     fn allocateGroupId(self: *ProcessRegistry) usize {
@@ -2861,20 +2863,20 @@ pub const ProcessRegistry = struct {
 
 /// A leaked handle, naming its node and, with several storage domains, the
 /// node's domain.
-fn recordLeak(world: *World, backend: *const Backend, node: anytype, kind: []const u8, handle: anytype, path: []const u8) !void {
+fn recordLeak(world: *World, backend: *const Backend, node: anytype, kind: []const u8, handle: SocketHandle, path: []const u8) !void {
     if (backend.storage_domain_id) |domain| {
         try world.recordFields("resource.leak", &.{
             traceField("node", .{ .uint = node }),
             traceField("domain", .{ .uint = domain }),
             traceField("kind", .{ .text = kind }),
-            traceField("handle", .{ .uint = @intCast(handle) }),
+            traceField("handle", .{ .uint = descriptor.id(handle) }),
             traceField("path", .{ .text = path }),
         });
     } else {
         try world.recordFields("resource.leak", &.{
             traceField("node", .{ .uint = node }),
             traceField("kind", .{ .text = kind }),
-            traceField("handle", .{ .uint = @intCast(handle) }),
+            traceField("handle", .{ .uint = descriptor.id(handle) }),
             traceField("path", .{ .text = path }),
         });
     }
@@ -3029,8 +3031,8 @@ pub const ProcessRuntime = struct {
         const self: *ProcessRuntime = @ptrCast(@alignCast(ptr));
         const backend = &self.backends[0];
         const key = switch (kind) {
-            .connection => backend.connectionWaitKey(@intCast(handle)),
-            .listener => backend.listenerWaitKey(@intCast(handle)),
+            .connection => backend.connectionWaitKey(descriptor.fromId(handle)),
+            .listener => backend.listenerWaitKey(descriptor.fromId(handle)),
         };
         if (backend.futex_wait_set) |wait_set| _ = wait_set.wake(key, std.math.maxInt(usize));
         for (self.backends) |*candidate| candidate.wakeBatchWaiters(handle);
@@ -3937,7 +3939,7 @@ fn streamReadReady(backend: *Backend, handle: SocketHandle) bool {
     if (connection.closed) return true;
     if (connection.udp) {
         const engine = backend.udpEngine().?;
-        return engine.peer(@intCast(handle)) == null or engine.peek(@intCast(handle)) != null;
+        return engine.peer(descriptor.id(handle)) == null or engine.peek(descriptor.id(handle)) != null;
     }
     if (connection.tcp != null) {
         const engine = backend.tcpEngine() orelse return true;
@@ -3967,22 +3969,22 @@ fn simOperationReady(backend: *Backend, operation: Io.Operation) bool {
         .file_read_streaming => |read| if (backend.pipeEnd(read.file.handle)) |end|
             pipe_module.readReady(end)
         else
-            streamReadReady(backend, @intCast(read.file.handle)),
+            streamReadReady(backend, read.file.handle),
         .file_write_streaming => |write| if (backend.pipeEnd(write.file.handle)) |end|
             writev.length(write.header, write.data, write.splat) == 0 or pipe_module.writeReady(end)
         else
-            streamWriteReady(backend, @intCast(write.file.handle), write),
+            streamWriteReady(backend, write.file.handle, write),
         else => true,
     };
 }
 
 fn batchHandle(operation: Io.Operation) ?u64 {
     return switch (operation) {
-        .net_receive => |op| @intCast(op.socket_handle),
-        .net_read => |read| @intCast(read.socket_handle),
-        .net_write => |write| @intCast(write.socket_handle),
-        .file_read_streaming => |read| @intCast(read.file.handle),
-        .file_write_streaming => |write| @intCast(write.file.handle),
+        .net_receive => |op| descriptor.id(op.socket_handle),
+        .net_read => |read| descriptor.id(read.socket_handle),
+        .net_write => |write| descriptor.id(write.socket_handle),
+        .file_read_streaming => |read| descriptor.id(read.file.handle),
+        .file_write_streaming => |write| descriptor.id(write.file.handle),
         else => null,
     };
 }
@@ -4031,9 +4033,9 @@ fn simBatchAwait(backend: *Backend, batch: *Io.Batch, deadline: ?*const clocks_m
                 watched = storage.submission.node.next;
                 continue;
             };
-            if (backend.connection(@intCast(handle))) |connection| {
+            if (backend.connection(descriptor.fromId(handle))) |connection| {
                 if (connection.tcp == null and !connection.udp and !connection.unix) return error.ConcurrencyUnavailable;
-            } else if (backend.pipeEnd(@intCast(handle)) == null) return error.ConcurrencyUnavailable;
+            } else if (backend.pipeEnd(descriptor.fromId(handle)) == null) return error.ConcurrencyUnavailable;
             watched = storage.submission.node.next;
         }
         const key = futex_module.waitKey(.connection, futex_module.max_wait_key_payload - backend.next_batch_key);

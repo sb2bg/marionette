@@ -160,7 +160,7 @@ pub const RealDisk = struct {
         };
         defer file.close(self.io);
         const file_stat = file.stat(self.io) catch return error.ReadError;
-        return .{ .inode = file_stat.inode, .size = file_stat.size };
+        return .{ .inode = @bitCast(file_stat.inode), .size = file_stat.size };
     }
 
     fn readSome(self: *Self, options: Disk.ReadSome) DiskError!usize {
@@ -320,7 +320,7 @@ pub const RealDisk = struct {
 
         if (std.mem.eql(u8, options.path, ".")) {
             const dir_stat = self.root.stat(self.io) catch return error.ReadError;
-            return .{ .inode = dir_stat.inode, .mtime_ns = 0 };
+            return .{ .inode = @bitCast(dir_stat.inode), .mtime_ns = 0 };
         }
         var parent = try self.openParent(options.path, false);
         defer parent.deinit(self.io);
@@ -333,7 +333,7 @@ pub const RealDisk = struct {
         defer dir.close(self.io);
         const dir_stat = dir.stat(self.io) catch return error.ReadError;
         return .{
-            .inode = dir_stat.inode,
+            .inode = @bitCast(dir_stat.inode),
             .mtime_ns = 0,
         };
     }
@@ -382,7 +382,7 @@ pub const RealDisk = struct {
             try entries.append(options.allocator, .{
                 .name = try options.allocator.dupe(u8, entry.name),
                 .kind = kind,
-                .inode = entry.inode,
+                .inode = @bitCast(entry.inode),
             });
         }
         return .{

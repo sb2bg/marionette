@@ -6,6 +6,7 @@
 //! with `BrokenPipe` once the read end closes.
 
 const std = @import("std");
+const descriptor = @import("handles.zig");
 const writev = @import("writev.zig");
 const Io = std.Io;
 
@@ -72,7 +73,7 @@ pub fn writeReady(end: *const End) bool {
 /// Pipe ends share the handle space with sockets, so handle-keyed waits on
 /// them never collide with socket waits.
 pub fn waitKey(handle: Io.File.Handle) usize {
-    return futex_module.waitKey(.connection, @intCast(handle));
+    return futex_module.waitKey(.connection, descriptor.id(handle));
 }
 
 pub fn Ops(comptime Backend: type) type {
@@ -114,7 +115,7 @@ pub fn Ops(comptime Backend: type) type {
             end.* = .{ .pipe = pipe, .side = side };
             const handle = try backend.createHandle(.{ .pipe = end });
             pipe.ends += 1;
-            return .{ .handle = @intCast(handle), .flags = .{ .nonblocking = false } };
+            return .{ .handle = handle, .flags = .{ .nonblocking = false } };
         }
 
         /// Frees an end that has left the handle table, and its pipe once
@@ -146,7 +147,7 @@ pub fn Ops(comptime Backend: type) type {
                 .write => pipe.write_handle,
             } orelse return;
             _ = wait_set.wake(waitKey(handle), std.math.maxInt(usize));
-            backend.wakeBatchWaiters(@intCast(handle));
+            backend.wakeBatchWaiters(descriptor.id(handle));
         }
 
         /// Closes `end` and wakes everything waiting on either side of its pipe.

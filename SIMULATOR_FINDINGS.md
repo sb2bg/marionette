@@ -15,13 +15,9 @@ boundary cases in the clock, replay, reachability and network tests.
 
 ## Open
 
-No outstanding defects from the 0.12 review.
-
-## Later Or Scope-Dependent
-
-| Severity | Target | Finding | Primary location |
-| --- | --- | --- | --- |
-| Medium | 0.9/1.0 | Windows root compilation fails because real-disk inode and simulated file/network handles assume Unix integer representations. Harden or explicitly narrow supported targets. | `src/disk/real.zig`, `src/io/backend.zig`, `src/io/file.zig`, `src/io/net.zig` |
+No open findings. The Windows check covers compilation of the full
+library and its tests. Windows runtime support remains outside the
+[supported platform matrix](docs/development.md#platforms).
 
 ## Standing Model Decisions
 

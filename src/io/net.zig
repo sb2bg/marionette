@@ -4,6 +4,7 @@
 //! streams are always in-memory pipes within one host.
 
 const std = @import("std");
+const descriptor = @import("handles.zig");
 const writev = @import("writev.zig");
 const clocks_module = @import("../clocks.zig");
 
@@ -278,7 +279,7 @@ pub fn Ops(comptime Backend: type) type {
             errdefer _ = listener.pending.pop();
             backend.world.record(
                 "io.net.connect handle={} port={}",
-                .{ client_handle, address.getPort() },
+                .{ descriptor.id(client_handle), address.getPort() },
             ) catch return error.SystemResources;
             listener_backend.wakeListener(listener_handle, 1);
             return .{
@@ -324,7 +325,7 @@ pub fn Ops(comptime Backend: type) type {
 
             // The listener queue holds the server half until this handoff.
             const handle = state.pending.orderedRemove(0);
-            backend.tagProgramHandle(@intCast(handle), backend.callerPid());
+            backend.tagProgramHandle(handle, backend.callerPid());
             return .{
                 .handle = handle,
                 .address = (backend.connection(handle) orelse return error.SocketNotListening).address,
@@ -394,7 +395,7 @@ pub fn Ops(comptime Backend: type) type {
                     backend.wakeConnection(src, std.math.maxInt(usize));
                 if (connection.peer) |peer| {
                     peer.backend.wakeConnection(peer.handle, std.math.maxInt(usize));
-                    peer.backend.wakeBatchWaiters(@intCast(peer.handle));
+                    peer.backend.wakeBatchWaiters(descriptor.id(peer.handle));
                 }
                 return total_read;
             }
@@ -473,7 +474,7 @@ pub fn Ops(comptime Backend: type) type {
                     writev.appendPrefix(&peer.inbox, peer_ref.backend.allocator, header, data, splat, size) catch return error.SystemResources;
                     // The peer's own writers share its wait key; wake all.
                     peer_ref.backend.wakeConnection(peer_ref.handle, std.math.maxInt(usize));
-                    peer_ref.backend.wakeBatchWaiters(@intCast(peer_ref.handle));
+                    peer_ref.backend.wakeBatchWaiters(descriptor.id(peer_ref.handle));
                     return size;
                 }
                 const wait_set = backend.futex_wait_set orelse return error.ConnectionTimedOut;
@@ -493,7 +494,7 @@ pub fn Ops(comptime Backend: type) type {
         pub fn simNetClose(userdata: ?*anyopaque, sockets: []const Io.net.Socket) void {
             const backend = backendFromUserdata(userdata);
             for (sockets) |socket| {
-                if (!backend.releaseHandleHold(@intCast(socket.handle), false, backend.callerPid())) continue;
+                if (!backend.releaseHandleHold(descriptor.id(socket.handle), false, backend.callerPid())) continue;
                 backend.retireNetHandle(socket.handle);
             }
         }
@@ -513,7 +514,7 @@ pub fn Ops(comptime Backend: type) type {
             if (connection.tcp != null) return tcp_ops.shutdown(backend, backend.tcpEngine().?, handle, connection, how);
             backend.world.record(
                 "io.net.shutdown handle={} how={s}",
-                .{ handle, @tagName(how) },
+                .{ descriptor.id(handle), @tagName(how) },
             ) catch return error.SystemResources;
             switch (how) {
                 .recv => connection.read_shutdown = true,
@@ -525,10 +526,10 @@ pub fn Ops(comptime Backend: type) type {
             }
             if (connection.read_shutdown) connection.inbox.clearRetainingCapacity();
             backend.wakeConnection(handle, std.math.maxInt(usize));
-            if (connection.unix) backend.wakeBatchWaiters(@intCast(handle));
+            if (connection.unix) backend.wakeBatchWaiters(descriptor.id(handle));
             if (connection.peer) |peer| {
                 peer.backend.wakeConnection(peer.handle, std.math.maxInt(usize));
-                if (connection.unix) peer.backend.wakeBatchWaiters(@intCast(peer.handle));
+                if (connection.unix) peer.backend.wakeBatchWaiters(descriptor.id(peer.handle));
             }
         }
 
@@ -628,7 +629,7 @@ pub fn Ops(comptime Backend: type) type {
             // As in `simNetConnectIp`: unpublish on a failed record.
             errdefer _ = listener.pending.pop();
             backend.world.recordFields("io.net.connect_unix", &.{
-                traceField("handle", .{ .uint = @intCast(client_handle) }),
+                traceField("handle", .{ .uint = descriptor.id(client_handle) }),
                 if (address.path[0] == 0)
                     traceField("abstract", .{ .text = address.path[1..] })
                 else
