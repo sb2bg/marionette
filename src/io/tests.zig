@@ -3042,7 +3042,7 @@ test "io: file metadata stays stable across table growth during disk latency" {
         io.futexWait(u32, &scenario.started, 0) catch unreachable;
     }
 
-    _ = try backend.createFileMeta("growth-entry");
+    _ = try backend.fileStore().create(backend.allocator, "growth-entry");
     try std.testing.expect(table_before != backend.fileStore().files.items.ptr);
     try std.testing.expectEqual(target_meta, backend.fileStore().files.items[0]);
 
@@ -3089,7 +3089,7 @@ test "io: delete can retire a handle during a suspended streaming read" {
     // This is the cache-commit portion of delete. It used to destroy the
     // FileState retained by simFileReadStreaming while that call was parked.
     backend.closeFileHandlesForIndex(0);
-    backend.discardFileMeta(0);
+    backend.fileStore().discard(0);
 
     try std.testing.expectEqual(@as(usize, 4), reader.await(io));
     try std.testing.expectEqualStrings("data", &scenario.bytes);
@@ -3132,9 +3132,9 @@ test "io: rename can replace a path during a suspended streaming write" {
     }
 
     // Rename used to free the pathname passed into the suspended disk write.
-    var prepared = try backend.prepareFileMetaRename("old-name", "new-name");
+    var prepared = try @import("file_store.zig").prepareRename(backend, "old-name", "new-name");
     defer prepared.deinit(backend.allocator);
-    backend.commitFileMetaRename("new-name", &prepared);
+    prepared.commit(backend);
 
     writer.await(io);
     try std.testing.expectEqualStrings("new-name", backend.fileStore().files.items[0].path);

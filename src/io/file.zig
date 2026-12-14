@@ -3,6 +3,7 @@
 const std = @import("std");
 const descriptor = @import("handles.zig");
 
+const FileStore = @import("file_store.zig");
 const disk_module = @import("../disk/root.zig");
 const errors = @import("errors.zig");
 const Io = std.Io;
@@ -51,16 +52,17 @@ pub fn Ops(comptime Backend: type) type {
             };
         }
 
-        fn cachedFileMetaForDirEntry(backend: *Backend, base: []const u8, name: []const u8) ?*Backend.FileMeta {
+        fn cachedFileMetaForDirEntry(backend: *Backend, base: []const u8, name: []const u8) ?*FileStore.FileMeta {
             for (backend.fileStore().files.items) |file_meta| {
                 if (file_meta.deleted) continue;
+                const path = file_meta.currentPath(backend.disk);
                 const child_name = if (std.mem.eql(u8, base, ".")) b: {
-                    if (std.mem.indexOfScalar(u8, backend.currentFilePath(file_meta), '/') != null) continue;
-                    break :b backend.currentFilePath(file_meta);
+                    if (std.mem.indexOfScalar(u8, path, '/') != null) continue;
+                    break :b path;
                 } else b: {
-                    if (!std.mem.startsWith(u8, backend.currentFilePath(file_meta), base)) continue;
-                    if (backend.currentFilePath(file_meta).len <= base.len or backend.currentFilePath(file_meta)[base.len] != '/') continue;
-                    const relative = backend.currentFilePath(file_meta)[base.len + 1 ..];
+                    if (!std.mem.startsWith(u8, path, base)) continue;
+                    if (path.len <= base.len or path[base.len] != '/') continue;
+                    const relative = path[base.len + 1 ..];
                     if (std.mem.indexOfScalar(u8, relative, '/') != null) continue;
                     break :b relative;
                 };
@@ -226,12 +228,12 @@ pub fn Ops(comptime Backend: type) type {
             defer if (path_reserved) backend.releaseFileMutationPaths(path, null);
             if (backend.directoryExists(path) catch |err| return backend.faultEffect("open", err, mapDiskOpenError(err))) return error.IsDir;
             try requireParentDirectory(backend, path);
-            const existing_index = findOrDiscoverFileMeta(backend, path) catch |err| {
+            const existing_index = FileStore.discover(backend, path) catch |err| {
                 return backend.faultEffect("open", err, errors.mapDiskOpenError(err));
             };
             const file_index = if (existing_index) |index| {
                 if (options.exclusive) return error.PathAlreadyExists;
-                if (backend.isSocketFile(backend.fileStore().files.items[index])) return error.NoDevice;
+                if (backend.fileStore().isSocketFile(backend.fileStore().files.items[index])) return error.NoDevice;
                 backend.releaseFileMutationPaths(path, null);
                 path_reserved = false;
                 const file = backend.openFileHandle(
@@ -276,14 +278,14 @@ pub fn Ops(comptime Backend: type) type {
                         return backend.faultEffect("open", err, errors.mapDiskOpenError(err));
                     };
                 }
-                const index = backend.createFileMeta(path) catch return error.SystemResources;
+                const index = backend.fileStore().create(backend.allocator, path) catch return error.SystemResources;
                 const stat_result = backend.disk.stat(.{ .path = path }) catch |err| {
-                    backend.discardFileMeta(index);
+                    backend.fileStore().discard(index);
                     return backend.faultEffect("open", err, errors.mapDiskOpenError(err));
                 };
                 backend.fileStore().files.items[index].len = stat_result.size;
                 backend.fileStore().files.items[index].inode = stat_result.inode;
-                backend.clearSocketInode(stat_result.inode);
+                backend.fileStore().clearSocketInode(stat_result.inode);
                 backend.releaseFileMutationPaths(path, null);
                 path_reserved = false;
                 break :b index;
@@ -325,10 +327,10 @@ pub fn Ops(comptime Backend: type) type {
                 if (!options.allow_directory or options.isWrite()) return error.IsDir;
                 return backend.openDirectoryFileHandle(path, stat.inode) catch return error.SystemResources;
             }
-            const file_index = (findOrDiscoverFileMeta(backend, path) catch |err| {
+            const file_index = (FileStore.discover(backend, path) catch |err| {
                 return backend.faultEffect("open", err, errors.mapDiskOpenError(err));
             }) orelse return error.FileNotFound;
-            if (backend.isSocketFile(backend.fileStore().files.items[file_index])) return error.NoDevice;
+            if (backend.fileStore().isSocketFile(backend.fileStore().files.items[file_index])) return error.NoDevice;
             backend.releaseFilePathLease(path);
             path_leased = false;
             const file = backend.openFileHandle(
@@ -406,7 +408,7 @@ pub fn Ops(comptime Backend: type) type {
             // Discovery failures other than not-found collapse to
             // FileNotFound here: StatFileError has no closer member for a
             // crashed or unavailable disk.
-            const file_index = (findOrDiscoverFileMeta(backend, path) catch |err| switch (err) {
+            const file_index = (FileStore.discover(backend, path) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
                 else => return error.FileNotFound,
             }) orelse return error.FileNotFound;
@@ -432,7 +434,7 @@ pub fn Ops(comptime Backend: type) type {
                 error.Canceled => return error.Canceled,
                 else => return error.FileNotFound,
             }) return;
-            _ = (findOrDiscoverFileMeta(backend, path) catch |err| switch (err) {
+            _ = (FileStore.discover(backend, path) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
                 else => return error.FileNotFound,
             }) orelse return error.FileNotFound;
@@ -514,7 +516,7 @@ pub fn Ops(comptime Backend: type) type {
                 error.Canceled => return error.Canceled,
                 else => return error.FileNotFound,
             }) return error.IsDir;
-            const index = (findOrDiscoverFileMeta(backend, path) catch |err| {
+            const index = (FileStore.discover(backend, path) catch |err| {
                 return backend.faultEffect("delete_file", err, errors.mapDiskDeleteError(err));
             }) orelse return error.FileNotFound;
             backend.disk.delete(.{ .path = path }) catch |err| switch (err) {
@@ -608,11 +610,11 @@ pub fn Ops(comptime Backend: type) type {
             {
                 return error.FileNotFound;
             }
-            const old_index = (findOrDiscoverFileMeta(backend, old_path) catch |err| {
+            const old_index = (FileStore.discover(backend, old_path) catch |err| {
                 return backend.faultEffect("rename", err, errors.mapDiskRenameError(err));
             }) orelse return error.FileNotFound;
             if (preserve) {
-                const existing = findOrDiscoverFileMeta(backend, new_path) catch |err| return backend.faultEffect("rename", err, errors.mapDiskRenameError(err));
+                const existing = FileStore.discover(backend, new_path) catch |err| return backend.faultEffect("rename", err, errors.mapDiskRenameError(err));
                 if (existing != null) return error.PathAlreadyExists;
             }
             if (std.mem.eql(u8, old_path, new_path)) return;
@@ -622,7 +624,7 @@ pub fn Ops(comptime Backend: type) type {
                 error.WouldBlock => return error.FileBusy,
             };
             defer backend.releaseFileLockReservation(destination_identity);
-            var prepared_meta = backend.prepareFileMetaRename(old_path, new_path) catch {
+            var prepared_meta = FileStore.prepareRename(backend, old_path, new_path) catch {
                 return error.SystemResources;
             };
             defer prepared_meta.deinit(backend.allocator);
@@ -633,7 +635,7 @@ pub fn Ops(comptime Backend: type) type {
                 else => return backend.faultEffect("rename", err, errors.mapDiskRenameError(err)),
             };
 
-            backend.commitFileMetaRename(new_path, &prepared_meta);
+            prepared_meta.commit(backend);
         }
 
         /// The named-temporary-file form of `std`'s own implementation: a
@@ -731,7 +733,7 @@ pub fn Ops(comptime Backend: type) type {
                 .nlink = 1,
                 .size = meta.len,
                 .permissions = permissionsOf(meta.mode, .default_file),
-                .kind = if (backend.isSocketFile(meta)) .unix_domain_socket else .file,
+                .kind = if (backend.fileStore().isSocketFile(meta)) .unix_domain_socket else .file,
                 .atime = meta.atime,
                 .mtime = meta.mtime,
                 .ctime = .zero,
@@ -853,7 +855,7 @@ pub fn Ops(comptime Backend: type) type {
             return total;
         }
 
-        fn writeParts(backend: *Backend, meta: *Backend.FileMeta, path: []const u8, offset: u64, header: []const u8, data: []const []const u8, splat: usize, total: *usize) disk_module.DiskError!void {
+        fn writeParts(backend: *Backend, meta: *FileStore.FileMeta, path: []const u8, offset: u64, header: []const u8, data: []const []const u8, splat: usize, total: *usize) disk_module.DiskError!void {
             try writePart(backend, meta, path, header, offset, total);
             if (data.len == 0) return;
             for (data[0 .. data.len - 1]) |bytes| try writePart(backend, meta, path, bytes, offset + total.*, total);
@@ -1041,7 +1043,7 @@ pub fn Ops(comptime Backend: type) type {
                 else => return error.FileSystem,
             };
             if (is_directory) return error.NotLink;
-            const index = findOrDiscoverFileMeta(backend, path) catch |err| switch (err) {
+            const index = FileStore.discover(backend, path) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
                 else => return error.FileSystem,
             };
@@ -1157,7 +1159,7 @@ pub fn Ops(comptime Backend: type) type {
                 .file => path: {
                     const meta = backend.fileMeta(state);
                     if (meta.deleted) return error.FileNotFound;
-                    break :path backend.currentFilePath(meta);
+                    break :path meta.currentPath(backend.disk);
                 },
                 .directory => |directory| path: {
                     if (backend.fileDirectoryRemoved(state)) return error.FileNotFound;
@@ -1335,71 +1337,6 @@ pub fn Ops(comptime Backend: type) type {
             if (new_length != old_len) meta.mtime = backend.nowTimestamp();
         }
 
-        /// Find the cached metadata for `path`, refreshing or rediscovering
-        /// it from the disk authority when needed. A disk crash (modeling a
-        /// machine crash that kills the process) marks cached metadata
-        /// stale, so surviving files land here on first touch after restart.
-        /// Length, timestamps, and permissions are then re-derived from the
-        /// disk's record of the inode, which may belong to a different file
-        /// than the cached entry if the crash rolled back a delete and
-        /// re-create.
-        fn findOrDiscoverFileMeta(
-            backend: *Backend,
-            path: []const u8,
-        ) disk_module.DiskError!?usize {
-            if (backend.findFileMetaIndex(path)) |index| {
-                const meta = backend.fileStore().files.items[index];
-                if (!meta.stale) return index;
-
-                const stat_result = backend.disk.stat(.{ .path = path }) catch |err| switch (err) {
-                    error.FileNotFound, error.DiskUnavailable => {
-                        meta.deleted = true;
-                        meta.len = 0;
-                        meta.stale = false;
-                        return null;
-                    },
-                    else => return err,
-                };
-                meta.len = stat_result.size;
-                meta.inode = stat_result.inode;
-                meta.stale = false;
-                backend.refreshFileMeta(meta);
-                return index;
-            }
-
-            // A crash can roll back an unsynced deletion; if the disk still
-            // has the file, revive the tombstone so the resurrected file
-            // keeps its pre-crash timestamps.
-            if (backend.findStaleDeletedFileMetaIndex(path)) |index| {
-                const meta = backend.fileStore().files.items[index];
-                const stat_result = backend.disk.stat(.{ .path = path }) catch |err| switch (err) {
-                    error.FileNotFound, error.DiskUnavailable => {
-                        meta.stale = false;
-                        return null;
-                    },
-                    else => return err,
-                };
-                meta.deleted = false;
-                meta.stale = false;
-                meta.len = stat_result.size;
-                meta.inode = stat_result.inode;
-                backend.refreshFileMeta(meta);
-                return index;
-            }
-
-            const stat_result = backend.disk.stat(.{ .path = path }) catch |err| switch (err) {
-                error.FileNotFound, error.DiskUnavailable => return null,
-                else => return err,
-            };
-            // Stat can suspend; another process may discover this inode first.
-            const index = backend.findFileMetaIndex(path) orelse try backend.createFileMeta(path);
-            const meta = backend.fileStore().files.items[index];
-            meta.len = stat_result.size;
-            meta.inode = stat_result.inode;
-            backend.refreshFileMeta(meta);
-            return index;
-        }
-
         /// Create the file that a bound Unix socket's path names, as `bind`
         /// does, and return its file index. Any existing entry at the path,
         /// a stale socket included, is `AddressInUse`.
@@ -1417,21 +1354,21 @@ pub fn Ops(comptime Backend: type) type {
             defer backend.releaseFileMutationPaths(path, null);
             if (backend.directoryExists(path) catch |err| return mapSocketPathError(err)) return error.AddressInUse;
             try requireSocketParent(backend, path);
-            if (findOrDiscoverFileMeta(backend, path) catch |err| return mapSocketPathError(err)) |_| {
+            if (FileStore.discover(backend, path) catch |err| return mapSocketPathError(err)) |_| {
                 return error.AddressInUse;
             }
             backend.disk.write(.{ .path = path, .offset = 0, .bytes = &.{} }) catch |err| {
                 return backend.faultEffect("bind", err, mapSocketPathError(err));
             };
-            const index = backend.createFileMeta(path) catch return error.SystemResources;
+            const index = backend.fileStore().create(backend.allocator, path) catch return error.SystemResources;
             const stat_result = backend.disk.stat(.{ .path = path }) catch |err| {
-                backend.discardFileMeta(index);
+                backend.fileStore().discard(index);
                 return backend.faultEffect("bind", err, mapSocketPathError(err));
             };
             const meta = backend.fileStore().files.items[index];
             meta.len = stat_result.size;
             meta.inode = stat_result.inode;
-            backend.markSocketInode(stat_result.inode) catch return error.SystemResources;
+            backend.fileStore().markSocketInode(backend.allocator, stat_result.inode) catch return error.SystemResources;
             return index;
         }
 
@@ -1451,7 +1388,7 @@ pub fn Ops(comptime Backend: type) type {
             defer backend.releaseFilePathLease(path);
             if (backend.directoryExists(path) catch |err| return mapSocketPathError(err)) return error.ConnectionRefused;
             try requireSocketParent(backend, path);
-            return (findOrDiscoverFileMeta(backend, path) catch |err| return mapSocketPathError(err)) orelse
+            return (FileStore.discover(backend, path) catch |err| return mapSocketPathError(err)) orelse
                 error.FileNotFound;
         }
 
@@ -1460,7 +1397,7 @@ pub fn Ops(comptime Backend: type) type {
             const parent = std.fs.path.dirname(path) orelse return;
             if (std.mem.eql(u8, parent, ".")) return;
             if (backend.directoryExists(parent) catch |err| return mapSocketPathError(err)) return;
-            const file = findOrDiscoverFileMeta(backend, parent) catch |err| return mapSocketPathError(err);
+            const file = FileStore.discover(backend, parent) catch |err| return mapSocketPathError(err);
             return if (file != null) error.NotDir else error.FileNotFound;
         }
 
@@ -1506,7 +1443,7 @@ pub fn Ops(comptime Backend: type) type {
 
         fn writePart(
             backend: *Backend,
-            meta: *Backend.FileMeta,
+            meta: *FileStore.FileMeta,
             path: []const u8,
             bytes: []const u8,
             cursor: u64,
@@ -1527,10 +1464,11 @@ pub fn Ops(comptime Backend: type) type {
 
         fn snapshotFilePath(
             backend: *Backend,
-            meta: *const Backend.FileMeta,
+            meta: *const FileStore.FileMeta,
         ) std.mem.Allocator.Error![]u8 {
-            const path = try backend.allocOpScratch(backend.currentFilePath(meta).len);
-            @memcpy(path, backend.currentFilePath(meta));
+            const current = meta.currentPath(backend.disk);
+            const path = try backend.allocOpScratch(current.len);
+            @memcpy(path, current);
             return path;
         }
 
@@ -1558,7 +1496,7 @@ pub fn Ops(comptime Backend: type) type {
 
         fn acquireFilePathLease(
             backend: *Backend,
-            meta: *const Backend.FileMeta,
+            meta: *const FileStore.FileMeta,
         ) (std.mem.Allocator.Error || error{ FileDeleted, Canceled })!FilePathLease {
             while (true) {
                 if (!backend.processIsAlive() or meta.deleted) return error.FileDeleted;
@@ -1576,7 +1514,7 @@ pub fn Ops(comptime Backend: type) type {
                     backend.freeOpScratch(path);
                     return error.FileDeleted;
                 }
-                if (std.mem.eql(u8, path, backend.currentFilePath(meta))) return .{
+                if (std.mem.eql(u8, path, meta.currentPath(backend.disk))) return .{
                     .backend = backend,
                     .path = path,
                 };
@@ -1587,7 +1525,7 @@ pub fn Ops(comptime Backend: type) type {
 
         fn acquireFilePathReservation(
             backend: *Backend,
-            meta: *const Backend.FileMeta,
+            meta: *const FileStore.FileMeta,
         ) (std.mem.Allocator.Error || error{ FileDeleted, Canceled })!FilePathReservation {
             while (true) {
                 if (!backend.processIsAlive() or meta.deleted) return error.FileDeleted;
@@ -1605,7 +1543,7 @@ pub fn Ops(comptime Backend: type) type {
                     backend.freeOpScratch(path);
                     return error.FileDeleted;
                 }
-                if (std.mem.eql(u8, path, backend.currentFilePath(meta))) return .{
+                if (std.mem.eql(u8, path, meta.currentPath(backend.disk))) return .{
                     .backend = backend,
                     .path = path,
                 };

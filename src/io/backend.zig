@@ -16,6 +16,7 @@ const futures = @import("futures.zig");
 const clocks_module = @import("../clocks.zig");
 
 const disk_module = @import("../disk/root.zig");
+const FileStore = @import("file_store.zig");
 const file_module = @import("file.zig");
 const futex_module = @import("futex.zig");
 const net_module = @import("net.zig");
@@ -37,23 +38,6 @@ pub const FutexWaitSet = futex_module.FutexWaitSet;
 pub const ProcessId = @import("task.zig").ProcessId;
 pub const ProcessTaskControl = @import("task.zig").ProcessTaskControl;
 pub const TaskRuntime = @import("task.zig").TaskRuntime;
-
-pub const FileStore = struct {
-    files: std.ArrayList(*Backend.FileMeta) = .empty,
-    /// Inodes that a Unix socket bind created. The kind belongs to the
-    /// inode, not to a path's cached entry, so a crash that brings back a
-    /// socket at a path some other file took keeps it a socket.
-    socket_inodes: std.AutoHashMapUnmanaged(u64, void) = .empty,
-
-    fn deinit(self: *FileStore, allocator: std.mem.Allocator) void {
-        for (self.files.items) |meta| {
-            meta.deinit(allocator);
-            allocator.destroy(meta);
-        }
-        self.files.deinit(allocator);
-        self.socket_inodes.deinit(allocator);
-    }
-};
 
 pub const Backend = struct {
     pub fn fromUserdata(userdata: ?*anyopaque) *Backend {
@@ -188,13 +172,13 @@ pub const Backend = struct {
             for (column.items) |entry| {
                 const path: []const u8 = switch (entry.state) {
                     .file => |file_state| switch (file_state.target) {
-                        .file => |index| backend.currentFilePath(backend.fileStore().files.items[index]),
+                        .file => |index| backend.fileStore().files.items[index].currentPath(backend.disk),
                         .directory => |directory| directory.path,
                     },
                     .listener => |listener_state| if (listener_state.closed)
                         continue
                     else if (listener_state.unix) |binding| switch (binding) {
-                        .path => |index| backend.currentFilePath(backend.fileStore().files.items[index]),
+                        .path => |index| backend.fileStore().files.items[index].currentPath(backend.disk),
                         .abstract => "-",
                     } else "-",
                     .pipe => |end| if (end.closed or child_ops.isUnreaped(backend, end.pipe.owner.pid))
@@ -397,26 +381,6 @@ pub const Backend = struct {
         };
     };
 
-    pub const FileMeta = struct {
-        path: []u8,
-        // Keep disk identities unsigned until the std.Io boundary. Win64
-        // represents the same 64 bits with a signed INode.
-        inode: u64,
-        len: u64 = 0,
-        mtime: Io.Timestamp = .zero,
-        atime: Io.Timestamp = .zero,
-        mode: ?u32 = null,
-        deleted: bool = false,
-        /// Set when a disk crash invalidates cached state. Length, timestamps,
-        /// and permissions are re-derived from disk truth on next touch.
-        stale: bool = false,
-
-        fn deinit(self: *FileMeta, allocator: std.mem.Allocator) void {
-            allocator.free(self.path);
-            self.* = undefined;
-        }
-    };
-
     pub const DirectoryHandle = struct {
         owner: ResourceOwner,
         handle: Io.Dir.Handle,
@@ -537,21 +501,6 @@ pub const Backend = struct {
         }
     };
 
-    pub const FileMetaRename = struct {
-        entry: ?Entry = null,
-        replaced: ?usize = null,
-
-        pub const Entry = struct {
-            index: usize,
-            path: []u8,
-        };
-
-        pub fn deinit(self: *FileMetaRename, allocator: std.mem.Allocator) void {
-            if (self.entry) |entry| allocator.free(entry.path);
-            self.* = undefined;
-        }
-    };
-
     /// The storage domain this process's host belongs to.
     pub fn domainStorage(self: *Backend) *DomainStorage {
         return if (self.process_registry) |registry| &registry.domains[self.storage_domain] else &self.local_domain;
@@ -559,28 +508,6 @@ pub const Backend = struct {
 
     pub fn fileStore(self: *Backend) *FileStore {
         return &self.domainStorage().files;
-    }
-
-    pub fn refreshFileMeta(self: *Backend, meta: *FileMeta) void {
-        if (meta.stale) return; // Crash recovery rediscovery retains its existing contract.
-        if (self.disk.vtable.inspect) |inspect| {
-            if (inspect(self.disk.ptr, meta.inode)) |snapshot| {
-                meta.len = snapshot.size;
-                meta.mtime = Io.Timestamp.fromNanoseconds(@intCast(snapshot.mtime_ns));
-                meta.atime = Io.Timestamp.fromNanoseconds(@intCast(snapshot.atime_ns));
-                meta.mode = snapshot.mode;
-            } else {
-                meta.deleted = true;
-                meta.len = 0;
-            }
-        }
-    }
-
-    pub fn currentFilePath(self: *Backend, meta: *const FileMeta) []const u8 {
-        if (self.disk.vtable.inspect) |inspect| {
-            if (inspect(self.disk.ptr, meta.inode)) |snapshot| return snapshot.path;
-        }
-        return meta.path;
     }
 
     /// Correlate a fault-induced disk error with the `std.Io` error the
@@ -1428,9 +1355,9 @@ pub const Backend = struct {
         };
     }
 
-    pub fn fileMeta(self: *Backend, file_state: *const FileState) *FileMeta {
+    pub fn fileMeta(self: *Backend, file_state: *const FileState) *FileStore.FileMeta {
         const meta = self.fileStore().files.items[file_state.target.file];
-        self.refreshFileMeta(meta);
+        meta.refresh(self.disk);
         return meta;
     }
 
@@ -1594,50 +1521,6 @@ pub const Backend = struct {
         return false;
     }
 
-    pub fn findFileMetaIndex(self: *Backend, path: []const u8) ?usize {
-        for (self.fileStore().files.items, 0..) |file_meta, index| {
-            self.refreshFileMeta(file_meta);
-            if (file_meta.deleted) continue;
-            if (std.mem.eql(u8, self.currentFilePath(file_meta), path)) return index;
-        }
-        return null;
-    }
-
-    /// Find a tombstoned entry whose deletion may have been rolled back by
-    /// a disk crash. Only stale tombstones qualify: a live tombstone is an
-    /// authoritative deletion, but after a crash the disk may have
-    /// resurrected the file.
-    pub fn findStaleDeletedFileMetaIndex(self: *Backend, path: []const u8) ?usize {
-        for (self.fileStore().files.items, 0..) |file_meta, index| {
-            if (!file_meta.deleted or !file_meta.stale) continue;
-            if (std.mem.eql(u8, file_meta.path, path)) return index;
-        }
-        return null;
-    }
-
-    pub fn createFileMeta(self: *Backend, path: []const u8) std.mem.Allocator.Error!usize {
-        const owned_path = try self.allocator.dupe(u8, path);
-        errdefer self.allocator.free(owned_path);
-        const inode = fileInodeForPath(path);
-
-        // Keep tombstones allocated: a disk operation that started before a
-        // delete may still hold this identity when it resumes.
-        const file_meta = try self.allocator.create(FileMeta);
-        errdefer self.allocator.destroy(file_meta);
-        file_meta.* = .{
-            .path = owned_path,
-            .inode = inode,
-        };
-        try self.fileStore().files.append(self.allocator, file_meta);
-        return self.fileStore().files.items.len - 1;
-    }
-
-    pub fn discardFileMeta(self: *Backend, index: usize) void {
-        self.fileStore().files.items[index].deleted = true;
-        self.fileStore().files.items[index].stale = false;
-        self.fileStore().files.items[index].len = 0;
-    }
-
     pub fn discardFileIdentity(self: *Backend, index: usize) void {
         if (self.process_registry) |registry| {
             // File indices name entries of one domain's file store; another
@@ -1646,28 +1529,7 @@ pub const Backend = struct {
                 if (backend.domainStorage() == self.domainStorage()) backend.closeFileHandlesForIndex(index);
             }
         } else self.closeFileHandlesForIndex(index);
-        self.discardFileMeta(index);
-    }
-
-    fn fileInodeForPath(path: []const u8) u64 {
-        return std.hash.Wyhash.hash(0, path);
-    }
-
-    /// Whether `meta` is a socket file, which stats as a socket and cannot
-    /// be opened.
-    pub fn isSocketFile(self: *Backend, meta: *const FileMeta) bool {
-        return self.fileStore().socket_inodes.contains(meta.inode);
-    }
-
-    pub fn markSocketInode(self: *Backend, inode: u64) std.mem.Allocator.Error!void {
-        try self.fileStore().socket_inodes.put(self.allocator, inode, {});
-    }
-
-    /// A new regular file holds `inode`; a disk that reuses inode numbers,
-    /// such as one whose crash rolled back a socket's creation, must not
-    /// make it a socket.
-    pub fn clearSocketInode(self: *Backend, inode: u64) void {
-        _ = self.fileStore().socket_inodes.remove(inode);
+        self.fileStore().discard(index);
     }
 
     pub fn nowTimestamp(self: *const Backend) Io.Timestamp {
@@ -1968,31 +1830,13 @@ pub const Backend = struct {
     /// Reserve the current destination identity while the pathname gate prevents
     /// new opens. Return the identity so release cannot resolve a replaced path.
     pub fn reserveFileLockPath(self: *Backend, path: []const u8) (std.mem.Allocator.Error || error{WouldBlock})!?usize {
-        const index = self.findFileMetaIndex(path) orelse return null;
+        const index = self.fileStore().find(self.disk, path) orelse return null;
         try self.fileLockRegistry().reserveIdentity(index);
         return index;
     }
 
     pub fn releaseFileLockReservation(self: *Backend, index: ?usize) void {
         if (index) |value| self.fileLockRegistry().releaseIdentityReservation(self.task_runtime, value);
-    }
-
-    pub fn prepareFileMetaRename(self: *Backend, old_path: []const u8, new_path: []const u8) std.mem.Allocator.Error!FileMetaRename {
-        const index = self.findFileMetaIndex(old_path) orelse return .{};
-        return .{
-            .entry = .{ .index = index, .path = try self.allocator.dupe(u8, new_path) },
-            .replaced = self.findFileMetaIndex(new_path),
-        };
-    }
-
-    pub fn commitFileMetaRename(self: *Backend, _: []const u8, prepared: *FileMetaRename) void {
-        if (prepared.replaced) |index| self.discardFileIdentity(index);
-        if (prepared.entry) |entry| {
-            const meta = self.fileStore().files.items[entry.index];
-            self.allocator.free(meta.path);
-            meta.path = entry.path;
-        }
-        prepared.entry = null;
     }
 
     pub fn openDirectoryFileHandle(self: *Backend, path: []const u8, inode: u64) std.mem.Allocator.Error!Io.File {
