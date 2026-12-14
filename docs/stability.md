@@ -37,7 +37,7 @@ candidate.
 | `SimProfile` | Awaits workload evidence. |
 | `mar.testing.Histories` | New in 0.13. See [Bounded Histories](run.md#bounded-histories). |
 | `mar.testing.Seeds` | Becomes a candidate once Jig has moved to it, which counts toward independent usability. |
-| Unix-domain stream sockets, `SimulateOptions.unix_stream_buffer_bytes` | Jig is the pinned validation. A full backlog refuses; see [Unix-Domain Streams](std-io-net-conformance.md#unix-domain-streams). |
+| Unix-domain stream sockets, `SimulateOptions.unix_stream_buffer_bytes` | The pinned Jig tests still use a TCP shim. A full backlog refuses new connections. See [Unix-Domain Streams](std-io-net-conformance.md#unix-domain-streams). |
 | Simulated child processes: `sim.installPrograms`, `sim.signal`, `sim.inheritedOutput`, `mar.process.{Program,Signal,SignalTarget,supported}` | No `exe = .file` or `start_suspended`, no Windows or WASI hosts; see [Child Processes](api.md#child-processes). |
 | Host clocks: `SimulateOptions.clocks` (`mar.ClockOptions`), `Control.jumpClock`, `suspendClock`, `setClockDrift`, `hostClock` | New in 0.12. See [Host Clocks](clocks.md). |
 | Required states: `Env.reach`, `Control.reach`, the harness's `must_reach`, `CrashSweepOptions.must_reach`, `campaign.Options.must_reach`, `Summary.reached`, `mar.trace.markReached` | New in 0.12. See [Required States](run.md#required-states). |
