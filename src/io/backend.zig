@@ -570,7 +570,6 @@ pub const Backend = struct {
     pub const closeFileHandlesForIndex = descriptors.closeFileHandlesForIndex;
     pub const retireNetHandle = descriptors.retireNetHandle;
     pub const retireClosedNetHandleIfIdle = descriptors.retireClosedNetHandleIfIdle;
-    pub const findEntry = descriptors.findEntry;
 
     /// The process ID of the simulated program whose task is calling, or
     /// null outside any program.
@@ -682,61 +681,35 @@ pub const Backend = struct {
         }
     }
 
-    fn isUnspecifiedAddress(address: *const Io.net.IpAddress) bool {
-        return switch (address.*) {
-            .ip4 => |ip4| @as(u32, @bitCast(ip4.bytes)) == 0,
-            .ip6 => |ip6| unspecified: {
-                for (ip6.bytes) |byte| {
-                    if (byte != 0) break :unspecified false;
-                }
-                break :unspecified true;
-            },
-        };
-    }
+    // In-memory IP listeners share one namespace. A wildcard listener
+    // accepts any destination in its family. A wildcard bind conflicts
+    // with every listener in the same family on this port.
+    const ListenerLookup = enum {
+        connect,
+        bind,
 
-    fn sameAddressFamilyAndPort(
-        a: *const Io.net.IpAddress,
-        b: *const Io.net.IpAddress,
-    ) bool {
-        if (a.getPort() != b.getPort()) return false;
-        return switch (a.*) {
-            .ip4 => switch (b.*) {
-                .ip4 => true,
-                .ip6 => false,
-            },
-            .ip6 => switch (b.*) {
-                .ip4 => false,
-                .ip6 => true,
-            },
-        };
-    }
+        fn matches(mode: ListenerLookup, bound: Io.net.IpAddress, address: Io.net.IpAddress) bool {
+            const ip = network_module.internal;
+            if (bound.getPort() != address.getPort() or !ip.sameFamily(bound, address)) return false;
+            return ip.isUnspecified(bound) or (mode == .bind and ip.isUnspecified(address)) or bound.eql(&address);
+        }
+    };
 
-    fn listenerMatchesConnect(
-        listener_address: *const Io.net.IpAddress,
-        connect_address: *const Io.net.IpAddress,
-    ) bool {
-        if (!sameAddressFamilyAndPort(listener_address, connect_address)) return false;
-        return isUnspecifiedAddress(listener_address) or listener_address.eql(connect_address);
-    }
-
-    fn listenerAddressesConflict(
-        existing: *const Io.net.IpAddress,
-        candidate: *const Io.net.IpAddress,
-    ) bool {
-        if (!sameAddressFamilyAndPort(existing, candidate)) return false;
-        return isUnspecifiedAddress(existing) or
-            isUnspecifiedAddress(candidate) or
-            existing.eql(candidate);
-    }
-
-    pub fn findOpenListener(self: *Backend, address: *const Io.net.IpAddress) ?*descriptors.HandleEntry {
-        for (self.resources.handles.items) |*entry| switch (entry.state) {
-            .listener => |listener_state| {
-                if (!listener_state.closed and
-                    listenerMatchesConnect(&listener_state.address, address)) return entry;
-            },
-            .connection, .file, .pipe => {},
-        };
+    fn findIpListener(self: *Backend, address: Io.net.IpAddress, mode: ListenerLookup) ?ListenerRef {
+        if (self.process_registry) |registry| {
+            for (registry.listeners.items) |entry| {
+                if (!mode.matches(entry.address, address)) continue;
+                const state = entry.backend.listener(entry.handle) orelse continue;
+                if (!state.closed) return .{ .backend = entry.backend, .handle = entry.handle, .state = state };
+            }
+        } else {
+            for (self.resources.handles.items) |entry| {
+                if (entry.state != .listener) continue;
+                const state = entry.state.listener;
+                if (state.unix == null and !state.closed and mode.matches(state.address, address))
+                    return .{ .backend = self, .handle = entry.handle, .state = state };
+            }
+        }
         return null;
     }
 
@@ -757,29 +730,11 @@ pub const Backend = struct {
     }
 
     pub fn findOpenListenerRef(self: *Backend, address: *const Io.net.IpAddress) ?ListenerRef {
-        if (self.process_registry) |registry| return registry.findOpenListener(address);
-        const entry = self.findOpenListener(address) orelse return null;
-        return .{
-            .backend = self,
-            .handle = entry.handle,
-            .state = entry.state.listener,
-        };
+        return self.findIpListener(address.*, .connect);
     }
 
     pub fn findConflictingListenerRef(self: *Backend, address: *const Io.net.IpAddress) ?ListenerRef {
-        if (self.process_registry) |registry| return registry.findConflictingListener(address);
-        for (self.resources.handles.items) |entry| switch (entry.state) {
-            .listener => |listener_state| {
-                if (!listener_state.closed and
-                    listenerAddressesConflict(&listener_state.address, address)) return .{
-                    .backend = self,
-                    .handle = entry.handle,
-                    .state = listener_state,
-                };
-            },
-            .connection, .file, .pipe => {},
-        };
-        return null;
+        return self.findIpListener(address.*, .bind);
     }
 
     pub const ephemeral_port_min: u16 = 49152;
@@ -1322,34 +1277,6 @@ pub const ProcessRegistry = struct {
                 return;
             }
         }
-    }
-
-    fn findOpenListener(self: *ProcessRegistry, address: *const Io.net.IpAddress) ?Backend.ListenerRef {
-        for (self.listeners.items) |entry| {
-            if (!Backend.listenerMatchesConnect(&entry.address, address)) continue;
-            const listener = entry.backend.listener(entry.handle) orelse continue;
-            if (listener.closed) continue;
-            return .{
-                .backend = entry.backend,
-                .handle = entry.handle,
-                .state = listener,
-            };
-        }
-        return null;
-    }
-
-    fn findConflictingListener(self: *ProcessRegistry, address: *const Io.net.IpAddress) ?Backend.ListenerRef {
-        for (self.listeners.items) |entry| {
-            if (!Backend.listenerAddressesConflict(&entry.address, address)) continue;
-            const listener = entry.backend.listener(entry.handle) orelse continue;
-            if (listener.closed) continue;
-            return .{
-                .backend = entry.backend,
-                .handle = entry.handle,
-                .state = listener,
-            };
-        }
-        return null;
     }
 };
 

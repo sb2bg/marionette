@@ -5896,3 +5896,21 @@ test "io: batch registration failure rolls back partial socket watches" {
     try std.testing.expectEqualStrings("a", messages[0].data);
     try std.testing.expectEqualStrings("b", messages[1].data);
 }
+
+test "io: a Unix listener placeholder is never an IP binding" {
+    var world = try World.init(std.testing.allocator, .{ .seed = 21 });
+    defer world.deinit();
+    var backend = testIo(&world);
+    defer backend.deinit();
+    const io = backend.io();
+    const address = try Io.net.UnixAddress.init("\x00local");
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+
+    const placeholder: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    try std.testing.expectError(error.ConnectionRefused, placeholder.connect(io, .{ .mode = .stream }));
+    const client = try address.connect(io);
+    defer client.close(io);
+    const peer = try listener.accept(io);
+    defer peer.close(io);
+}

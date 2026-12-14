@@ -257,21 +257,21 @@ pub fn createHandleFor(self: *Backend, state: HandleEntry.State, program: ?i64) 
 }
 
 pub fn listener(self: *Backend, handle: SocketHandle) ?*ListenerState {
-    return switch ((self.findEntry(handle) orelse return null).state) {
+    return switch ((findEntry(self, handle) orelse return null).state) {
         .listener => |state| state,
         .connection, .file, .pipe => null,
     };
 }
 
 pub fn connection(self: *Backend, handle: SocketHandle) ?*ConnectionState {
-    return switch ((self.findEntry(handle) orelse return null).state) {
+    return switch ((findEntry(self, handle) orelse return null).state) {
         .listener, .file, .pipe => null,
         .connection => |state| state,
     };
 }
 
 pub fn file(self: *Backend, handle: Io.File.Handle) ?*FileState {
-    return switch ((self.findEntry(handle) orelse return null).state) {
+    return switch ((findEntry(self, handle) orelse return null).state) {
         .listener, .connection, .pipe => null,
         .file => |state| state,
     };
@@ -308,7 +308,7 @@ pub fn closeDirectoryHandle(self: *Backend, dir: Io.Dir) void {
 /// Makes the program with `pid` the primary holder of a handle, such
 /// as a child's end of its stdio, which the parent created.
 pub fn tagProgramHandle(self: *Backend, handle: Io.File.Handle, pid: ?i64) void {
-    const entry = self.findEntry(handle) orelse return;
+    const entry = findEntry(self, handle) orelse return;
     entry.program = pid;
 }
 
@@ -343,7 +343,7 @@ fn primaryHolder(self: *Backend, handle: u64, directory: bool) ?*?i64 {
         }
         return null;
     }
-    const entry = self.findEntry(descriptor.fromId(handle)) orelse return null;
+    const entry = findEntry(self, descriptor.fromId(handle)) orelse return null;
     return &entry.program;
 }
 
@@ -486,37 +486,26 @@ fn closeListener(self: *Backend, handle: SocketHandle, listener_state: *Listener
     self.unregisterListener(handle);
     self.wakeListener(handle, std.math.maxInt(usize));
 
-    while (listener_state.pending.items.len > 0) {
-        const pending_handle = listener_state.pending.pop().?;
-        for (self.resources.handles.items, 0..) |entry, index| {
-            if (entry.handle != pending_handle) continue;
-            switch (entry.state) {
-                .connection => |connection_state| {
-                    closeConnectionState(self, pending_handle, connection_state, true);
-                    if (connection_state.waiters == 0) {
-                        retireHandleAt(self, index);
-                    }
-                },
-                .listener, .file, .pipe => {},
-            }
-            break;
-        }
+    while (listener_state.pending.pop()) |pending| {
+        const index = indexOf(self, pending) orelse continue;
+        const state = self.resources.handles.items[index].state;
+        if (state != .connection) continue;
+        closeConnectionState(self, pending, state.connection, true);
+        if (state.connection.waiters == 0) retireHandleAt(self, index);
     }
 }
 
 /// Removes the file or pipe end with `handle` from the handle table.
 pub fn retireFileHandle(self: *Backend, handle: Io.File.Handle) void {
-    for (self.resources.handles.items, 0..) |entry, index| switch (entry.state) {
-        .file, .pipe => if (entry.handle == handle) {
-            retireHandleAt(self, index);
-            return;
-        },
+    const index = indexOf(self, handle) orelse return;
+    switch (self.resources.handles.items[index].state) {
+        .file, .pipe => retireHandleAt(self, index),
         .listener, .connection => {},
-    };
+    }
 }
 
 pub fn pipeEnd(self: *Backend, handle: Io.File.Handle) ?*pipe_module.End {
-    return switch ((self.findEntry(handle) orelse return null).state) {
+    return switch ((findEntry(self, handle) orelse return null).state) {
         .listener, .connection, .file => null,
         .pipe => |end| end,
     };
@@ -542,36 +531,29 @@ pub fn closeFileHandlesForIndex(self: *Backend, file_index: usize) void {
 }
 
 pub fn retireNetHandle(self: *Backend, handle: SocketHandle) void {
-    for (self.resources.handles.items, 0..) |entry, index| {
-        if (entry.handle != handle) continue;
-        switch (entry.state) {
-            .listener => |listener_state| {
-                closeListener(self, handle, listener_state);
-                if (listener_state.waiters != 0) return;
-                self.retireClosedNetHandleIfIdle(handle);
-                return;
-            },
-            .connection => |connection_state| {
-                closeConnectionState(self, handle, connection_state, false);
-                if (connection_state.waiters != 0) return;
-            },
-            .file, .pipe => {},
-        }
-        retireHandleAt(self, index);
-        return;
+    const index = indexOf(self, handle) orelse return;
+    switch (self.resources.handles.items[index].state) {
+        .listener => |state| {
+            closeListener(self, handle, state);
+            // Closing the pending connections may have moved this entry.
+            return self.retireClosedNetHandleIfIdle(handle);
+        },
+        .connection => |state| {
+            closeConnectionState(self, handle, state, false);
+            if (state.waiters != 0) return;
+        },
+        .file, .pipe => {},
     }
+    retireHandleAt(self, index);
 }
 
 pub fn retireClosedNetHandleIfIdle(self: *Backend, handle: SocketHandle) void {
-    for (self.resources.handles.items, 0..) |entry, index| {
-        if (entry.handle != handle) continue;
-        switch (entry.state) {
-            inline .listener, .connection => |socket| if (!socket.closed or socket.waiters != 0) return,
-            .file, .pipe => return,
-        }
-        retireHandleAt(self, index);
-        return;
+    const index = indexOf(self, handle) orelse return;
+    switch (self.resources.handles.items[index].state) {
+        inline .listener, .connection => |socket| if (!socket.closed or socket.waiters != 0) return,
+        .file, .pipe => return,
     }
+    retireHandleAt(self, index);
 }
 
 fn retireClosedNetHandlesAfterTaskKill(self: *Backend) void {
@@ -588,11 +570,16 @@ fn retireClosedNetHandlesAfterTaskKill(self: *Backend) void {
     }
 }
 
-pub fn findEntry(self: *Backend, handle: SocketHandle) ?*HandleEntry {
-    for (self.resources.handles.items) |*entry| {
-        if (entry.handle == handle) return entry;
+fn indexOf(self: *Backend, handle: SocketHandle) ?usize {
+    for (self.resources.handles.items, 0..) |entry, index| {
+        if (entry.handle == handle) return index;
     }
     return null;
+}
+
+fn findEntry(self: *Backend, handle: SocketHandle) ?*HandleEntry {
+    const index = indexOf(self, handle) orelse return null;
+    return &self.resources.handles.items[index];
 }
 
 fn exitHandles(self: *Backend) void {
