@@ -46,8 +46,13 @@ The simulated backend implements the subsets the current validations need:
 - clocks, sleeps, randomness, async and concurrent tasks, groups,
   cancellation, futures, futexes, mutexes, and conditions;
 - file and directory operations over the disk model;
-- TCP-shaped streams, listeners, connects, reads, writes, deadlines, and
-  process-scoped handles over the network model.
+- TCP streams, Unix streams, pipes and opt-in UDP datagrams.
+
+`src/io/backend.zig` wires the `std.Io` dispatch table to the process
+runtime. `descriptors.zig` owns handle lifetimes and sharing between
+programs. `batch.zig` checks readiness and parks one waiter across pending
+operations. `futures.zig` handles task and group cancellation and collection.
+The backend registers these resources in one ordered process table.
 
 Unsupported operations fail closed. Marionette does not intercept host
 syscalls and cannot make ambient nondeterminism reproducible.
@@ -55,8 +60,12 @@ syscalls and cannot make ambient nondeterminism reproducible.
 ## Scheduling And Time
 
 Tasks run cooperatively on guarded fibers and switch only at modeled I/O,
-wait, or explicit scheduler boundaries. Virtual time moves through `tick` or
-`runFor`. Simulated application code never consults host wall time.
+wait, or explicit scheduler boundaries. When no task can run, the scheduler
+delivers due packets and checks for newly runnable work. It then considers
+the main caller's deadline, blocked tasks' deadlines and the next observable
+network event together. An unread packet already in a socket queue cannot
+keep the scheduler running. Simulated application code never consults host
+wall time.
 
 The scheduler is deterministic for a seed. It does not model OS preemption or
 the CPU memory model, so thread, sanitizer, integration, and platform testing
@@ -68,8 +77,9 @@ Disk, network, allocation, and process models share the world's random stream
 and trace.
 
 - Disabled probabilistic faults consume no draws.
-- `runFor` stops at scheduled fault boundaries, so automatic changes happen at
-  their exact virtual times.
+- `sim.control.runFor` stops at scheduled fault boundaries, so automatic
+  changes happen at their exact virtual times. Raw `World.runFor` and
+  `World.tick` move the clock directly.
 - Disk recovery follows the named `portable_v2` contract, which keeps data and
   namespace durability separate.
 - Network streams share bounded queues and byte-pool capacity. Typed endpoints
@@ -78,8 +88,9 @@ and trace.
 
 ### Shared Filesystem Metadata
 
-Each storage domain owns one file metadata store, lock table, and set of path
-leases, which the hosts in the domain share.
+Each storage domain owns one metadata store (`src/io/file_store.zig`) and
+one set of locks and path leases (`src/io/file_locks.zig`). All hosts in
+the domain share them.
 
 - Descriptor access mode, cursor, lock ownership, and process lifetime are
   local to the descriptor.

@@ -151,11 +151,18 @@ world tick.
 
 ## Push-Based Fabric
 
-Each directed link applies latency and loss when a segment is sent and fault
-fate when it arrives. Arrivals and protocol timers sit in one network event
-queue. The scheduler advances virtual time to the next event even when every
-task is blocked without a deadline, so delivery never waits for a reader and
-one stalled connection cannot starve another. Timers that cannot change what
+TCP and UDP share host addresses, name resolution, link controls and
+socket wakeups. Each transport keeps its own port bindings and pending
+events. The scheduler considers both queues even when every task is
+blocked without a deadline.
+
+Use `sim.control.runFor` to advance through scheduled fault boundaries.
+After a raw `World.runFor` or `World.tick`, the scheduler delivers packets
+already due before it chooses the next deadline. A `netstat` snapshot
+also processes those arrivals. Reading the packet can wait until the
+application is ready.
+
+Timers that cannot change what
 an application sees (`TIME_WAIT` and orphaned `FIN_WAIT2` expiry, and window
 probes that would be answered with a zero window again) do not keep the
 scheduler awake.

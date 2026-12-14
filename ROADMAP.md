@@ -95,26 +95,17 @@ Work for the stabilization candidates, in order:
 
 ### Target Architecture
 
-Internally, the simulated `std.Io` should settle into three layers under the
-unchanged `std.Io` dispatch:
+Keep the simulated `std.Io` dispatch thin. New operations belong in the
+subsystem that implements them. Add shared handle behavior in
+`src/io/descriptors.zig` and cross-handle readiness in `src/io/batch.zig`.
+Keep port ownership and packet handling specific to each transport.
+`src/network/fabric.zig` provides common addressing, timing and wakeups.
 
-1. Resource subsystems: filesystem, TCP/IP, local IPC (pipes, then Unix
-   sockets), processes, synchronization, and allocation.
-2. One resource ownership and lifecycle layer that every subsystem registers
-   its resource kinds with.
-3. The deterministic core: scheduler, time, decisions, and tracing.
-
-The subsystems exist as `Ops(Backend)` files (`file.zig`, `net.zig`,
-`net_tcp.zig`, `pipe.zig`, `child.zig`, `futex.zig`), and the core is
-separate. The middle layer landed in 0.11 (`src/io/resources.zig`): each
-process keeps one owner-keyed table, and kill, power loss, leak checks, and
-deinit run over its kinds. A new resource kind is a column plus one kind
-declaring its exit, reap, and leak behavior. Unix sockets, the first
-subsystem added on it, needed neither: their listeners and connections are
-handles, so kill, power loss, and leak checks covered them unchanged. The
-subsystems stay coupled where real systems couple them: they share one handle
-space, `Batch` waits across them, and a process owns resources in all of
-them.
+Register each new resource kind once in the backend's `resource_kinds`
+table with its exit, reap and leak behavior. Preserve the trace-visible cleanup
+order. Route new blocking operations through the scheduler's existing idle
+path and exercise them with both a parked task and a main-context waiter.
+See the [architecture](https://sb2bg.github.io/marionette/architecture/) for the module boundaries.
 
 ## Stabilization And 1.0 Acceptance
 

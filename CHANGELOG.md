@@ -8,6 +8,14 @@
   duplicated or reordered. `FaultCoverage.network_duplicates` counts
   extra deliveries to the same socket. The DNS regression reduces and
   replays a stale answer using Zig's standard decoder.
+- **Scheduler progress.** After a raw `World.tick` or `World.runFor`,
+  an unread datagram could freeze virtual time and a TCP reader could
+  sleep past delivery. The scheduler now delivers due packets before
+  selecting the next deadline. Socket snapshots include those arrivals.
+- **I/O cleanup.** Batch waits now register pending handles in one pass
+  and roll back on failure. IP connects can no longer reach a Unix listener
+  through its placeholder address. TCP and UDP share address selection,
+  link timing and wakeups while retaining separate port spaces.
 - **Bounded histories.** `mar.testing.Histories` enumerates short action
   sequences with stable case indices, reruns and disjoint shards.
   New model and native comparisons cover rename chains, crash recovery,
