@@ -981,3 +981,24 @@ test "tcp_v1: closing before reading truncates a greeting, draining the peer com
         try std.testing.expectEqual(@as(usize, @intFromBool(!drain)), std.mem.count(u8, world.traceBytes(), "reason=data_after_close"));
     }
 }
+
+test "tcp_v1: an already due segment wakes a parked reader before its timer" {
+    if (!fibers) return error.SkipZigTest;
+    var world = try newWorld(92);
+    defer world.deinit();
+    var pair = try Pair.init(&world, .{ .nodes = 2 });
+    defer pair.listener.deinit(pair.server_io);
+    defer pair.server.close(pair.server_io);
+    defer pair.client.close(pair.client_io);
+    var reader: ClosingRead = .{ .io = pair.client_io, .stream = pair.client };
+    var future = try std.Io.concurrent(pair.client_io, ClosingRead.run, .{&reader});
+    defer future.cancel(pair.client_io);
+    try std.Io.sleep(pair.harness_io, .fromNanoseconds(ms), .awake);
+    try writeAll(pair.server_io, pair.server, "x");
+    try world.tick();
+    const arrived = world.now();
+    future.await(pair.client_io);
+    try std.testing.expectEqual(@as(?anyerror, null), reader.err);
+    try std.testing.expectEqual(@as(?usize, 1), reader.count);
+    try std.testing.expectEqual(arrived, world.now());
+}

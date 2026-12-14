@@ -665,3 +665,57 @@ test "UDP: delivery order survives three polling schedules across 4096 link hist
     }
     try testing.expectEqual(4096, checked);
 }
+
+test "UDP: raw time cannot strand a datagram ahead of an unrelated sleep" {
+    if (!fibers) return error.SkipZigTest;
+    const Task = struct {
+        fn nap(io: Io) !void {
+            try Io.sleep(io, .fromNanoseconds(ms), .awake);
+        }
+    };
+    for ([_]bool{ false, true }) |in_task| {
+        var world = try mar.World.init(testing.allocator, .{ .seed = 1, .tick_ns = ms });
+        defer world.deinit();
+        const pair = try Pair.init(&world, .{});
+        defer pair.close();
+        try pair.send("unread");
+        if (in_task) try world.runFor(3 * ms) else try world.tick();
+        const start = world.now();
+        if (in_task) {
+            var task = try pair.a.concurrent(Task.nap, .{pair.a});
+            try task.await(pair.a);
+        } else try Task.nap(pair.a);
+        try testing.expectEqual(start + ms, world.now());
+        try pair.expect("unread", 0);
+    }
+}
+
+test "UDP: a parked reader wakes on a raw clock advance without another timer" {
+    if (!fibers) return error.SkipZigTest;
+    var world = try mar.World.init(testing.allocator, .{ .seed = 2, .tick_ns = ms });
+    defer world.deinit();
+    const pair = try Pair.init(&world, .{});
+    defer pair.close();
+    var task = try pair.b.concurrent(blocked, .{ pair.b, pair.receiver, false });
+    try Io.sleep(pair.a, .fromNanoseconds(ms), .awake);
+    try pair.send("x");
+    try world.tick();
+    try task.await(pair.b);
+    try testing.expectEqual(2 * ms, world.now());
+    try pair.expect(null, 0);
+}
+
+test "UDP: netstat includes due arrivals without a receiver poll" {
+    var world = try mar.World.init(testing.allocator, .{ .seed = 3, .tick_ns = ms });
+    defer world.deinit();
+    const pair = try Pair.init(&world, .{});
+    defer pair.close();
+    try pair.send("hello");
+    try world.runFor(3 * ms);
+    try pair.sim.control.network.recordNetstat("queued");
+    const trace = world.traceBytes();
+    const rows = trace[std.mem.indexOf(u8, trace, "netstat.begin").?..];
+    try testing.expect(std.mem.indexOf(u8, rows, "netstat.udp_summary sockets=2 in_flight=0") != null);
+    try testing.expect(std.mem.indexOf(u8, rows, "packets=1 recv_q=5") != null);
+    try pair.expect("hello", 0);
+}

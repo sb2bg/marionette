@@ -576,30 +576,15 @@ pub const TaskScheduler = struct {
             }
             if (self.main_wait.?.woken) return .woken;
 
-            // Nothing is runnable: advance time to the nearest deadline,
-            // capped by the caller's own.
-            const task_deadline = self.nextDeadline();
-            const target = if (task_deadline) |task_ns|
-                if (effective_deadline_ns) |main_ns| @min(task_ns, main_ns) else task_ns
-            else
-                effective_deadline_ns orelse {
-                    self.recordDeadlock() catch |err| self.latchSchedulerError(err);
-                    if (self.failure == null) self.failure = .deadlock;
-                    return .failed;
-                };
-
-            const now = self.world.now();
-            if (target > now) {
-                _ = self.advanceClockToward(target) catch |err| {
-                    self.latchSchedulerError(err);
-                    return .failed;
-                };
-            }
-            self.wakeDueTasks() catch |err| {
+            const progressed = self.advanceWhenIdle(effective_deadline_ns) catch |err| {
                 self.latchSchedulerError(err);
                 return .failed;
             };
-
+            if (!progressed) {
+                self.recordDeadlock() catch |err| self.latchSchedulerError(err);
+                if (self.failure == null) self.failure = .deadlock;
+                return .failed;
+            }
             if (effective_deadline_ns) |main_ns| {
                 if (self.world.now() >= main_ns) return .timed_out;
             }
@@ -914,7 +899,7 @@ pub const TaskScheduler = struct {
             switch (try self.stepOnce()) {
                 .ran => {},
                 .idle => {
-                    if (try self.advanceToNextTimer()) continue;
+                    if (try self.advanceWhenIdle(null)) continue;
                     break;
                 },
             }
@@ -942,7 +927,7 @@ pub const TaskScheduler = struct {
             }) {
                 .ran => {},
                 .idle => {
-                    if (self.advanceToNextTimer() catch |err| {
+                    if (self.advanceWhenIdle(null) catch |err| {
                         self.latchSchedulerError(err);
                         return err;
                     }) continue;
@@ -990,62 +975,44 @@ pub const TaskScheduler = struct {
         }
     }
 
-    fn advanceToNextTimer(self: *Self) !bool {
-        const deadline = self.nextDeadline() orelse return false;
-        const network_event = if (self.fault_evolution) |control|
-            control.nextNetworkEventAt() == deadline
-        else
-            false;
+    /// One idle step for both task and main-context waits. A raw World
+    /// clock advance can leave packets due without a future wakeup. Deliver
+    /// them first, then recheck readiness before moving time again.
+    fn advanceWhenIdle(self: *Self, main_deadline: ?u64) !bool {
+        if (self.fault_evolution) |control| {
+            network_module.internal.settleDuePackets(control.network);
+            if (self.ready.items.len != 0 or (self.main_wait != null and self.main_wait.?.woken)) return true;
+        }
+
         const now = self.world.now();
-        var reached_deadline = true;
-        if (deadline > now) {
-            reached_deadline = try self.advanceClockToward(deadline);
-        }
-        const wake_at = self.world.now();
-
-        const due = &self.scratch_ids;
-        due.clearRetainingCapacity();
-
-        for (self.tasks.items) |task| {
-            if (task.state == .blocked and task.blocked_deadline_ns != null and task.blocked_deadline_ns.? <= wake_at) {
-                try due.append(self.allocator, task.id);
-            }
-        }
-        sortTaskIds(due.items);
-
-        for (due.items) |task_id| {
-            const task = self.findTask(task_id).?;
-            if (task.state != .blocked) return error.TaskNotBlocked;
-            const task_deadline = task.blocked_deadline_ns.?;
-            task.clearBlock(.ready, .timed_out);
-            try self.ready.append(self.allocator, task.id);
-            try self.recordTimeout(task.id, task_deadline);
-        }
-
-        return !reached_deadline or due.items.len > 0 or network_event or self.ready.items.len > 0;
+        const target = self.nextDeadline(main_deadline) orelse return false;
+        if (target > now) try self.advanceClockToward(target);
+        try self.wakeDueTasks();
+        // Selecting an event alone is not progress. A stale deadline must
+        // never keep an idle scheduler spinning outside its step budget.
+        return self.world.now() > now or self.ready.items.len != 0 or
+            (main_deadline != null and main_deadline.? <= now);
     }
 
-    fn advanceClockToward(self: *Self, target_ns: u64) !bool {
+    fn advanceClockToward(self: *Self, target_ns: u64) !void {
         const now = self.world.now();
         std.debug.assert(target_ns > now);
         // Sleeping loops advance time without dispatching any task.
         try self.consumeStep();
         const duration_ns = target_ns - now;
         if (self.fault_evolution) |control| {
-            const reached_end = try control.advanceOneBoundaryToward(
+            _ = try control.advanceOneBoundaryToward(
                 target_ns,
                 self.fault_evolution_boundary_ns == now,
             );
             self.fault_evolution_boundary_ns = self.world.now();
-            return reached_end;
         } else {
             try self.world.runFor(duration_ns);
-            return true;
         }
     }
 
-    fn nextDeadline(self: *const Self) ?u64 {
-        var best: ?u64 = null;
+    fn nextDeadline(self: *const Self, main_deadline: ?u64) ?u64 {
+        var best = main_deadline;
         for (self.tasks.items) |task| {
             if (task.state != .blocked) continue;
             const deadline = task.blocked_deadline_ns orelse continue;

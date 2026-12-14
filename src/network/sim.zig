@@ -734,11 +734,20 @@ const SharedRuntime = struct {
         self.last_fault_evolution_ns = self.world.now();
     }
 
+    // Raw clock advances bypass fault evolution. Settle both transports in
+    // the same order before choosing an idle deadline or recording sockets.
+    fn pumpPackets(self: *SharedRuntime) void {
+        if (self.udp) |*udp| udp.pump();
+        self.tcp.pump();
+    }
+
     /// Earliest network event the scheduler should advance time for.
     fn nextEssentialEventAt(self: *SharedRuntime) ?clock_module.Timestamp {
         const next = self.tcp.nextEssentialEventAt();
         if (self.udp) |*udp| {
-            if (udp.nextEventAt()) |at| return minOptionalTimestamp(next, at);
+            if (udp.nextEventAt()) |at| {
+                if (at > self.world.now()) return minOptionalTimestamp(next, at);
+            }
         }
         return next;
     }
@@ -1119,8 +1128,13 @@ fn sharedControlAddHostName(ptr: *anyopaque, name: []const u8, node: NodeId) Con
     try shared.world.record("network.host_name name={s} node={}", .{ name, node });
 }
 
+pub fn settleDuePackets(control: AnyNetworkControl) void {
+    if (sharedFromControl(control)) |shared| shared.pumpPackets();
+}
+
 fn sharedControlRecordNetstat(ptr: *anyopaque, reason: []const u8) ControlError!void {
     const shared = sharedControl(ptr);
+    shared.pumpPackets();
     try shared.tcp.beginNetstat(reason);
     if (shared.udp) |*udp| try udp.recordNetstat();
     try shared.world.record("netstat.end reason={s}", .{reason});

@@ -46,6 +46,7 @@ pub const internal = struct {
     pub const processCountFromControl = sim.processCountFromControl;
     pub const tcpEngineFromControl = sim.tcpEngineFromControl;
     pub const attachTcpNotifierFromControl = sim.attachTcpNotifierFromControl;
+    pub const settleDuePackets = sim.settleDuePackets;
     pub const nextEssentialEventAtFromControl = control.internal.nextEssentialEventAt;
     pub const TcpEngine = tcp.Engine;
     pub const UdpEngine = @import("udp.zig").Engine;
