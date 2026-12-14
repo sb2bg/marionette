@@ -841,7 +841,5 @@ pub fn simSwapCancelProtection(userdata: ?*anyopaque, new: Io.CancelProtection) 
 }
 
 pub fn simCheckCancel(userdata: ?*anyopaque) Io.Cancelable!void {
-    const backend = Backend.fromUserdata(userdata);
-    const runtime = backend.task_runtime orelse return;
-    if (runtime.takeCancelRequest()) return error.Canceled;
+    return Backend.fromUserdata(userdata).takeCancel();
 }

@@ -15,25 +15,8 @@ const Engine = network_module.internal.TcpEngine;
 
 pub fn Ops(comptime Backend: type) type {
     return struct {
-        fn takeCancel(backend: *Backend) Io.Cancelable!void {
-            const runtime = backend.task_runtime orelse return;
-            if (runtime.takeCancelRequest()) return error.Canceled;
-        }
-
         fn host(backend: *Backend) error{NetworkDown}!network_module.NodeId {
             return (try backend.allocateNetworkNode()) orelse error.NetworkDown;
-        }
-
-        fn timeoutClockSupported(timeout: Io.Timeout) bool {
-            const clock = switch (timeout) {
-                .none => return true,
-                .duration => |duration| duration.clock,
-                .deadline => |deadline| deadline.clock,
-            };
-            return switch (clock) {
-                .real, .awake, .boot => true,
-                .cpu_process, .cpu_thread => false,
-            };
         }
 
         pub fn listen(
@@ -42,7 +25,7 @@ pub fn Ops(comptime Backend: type) type {
             address: *const Io.net.IpAddress,
             options: Io.net.IpAddress.ListenOptions,
         ) Io.net.IpAddress.ListenError!Io.net.Socket {
-            try takeCancel(backend);
+            try backend.takeCancel();
             if (!backend.processIsAlive()) return error.NetworkDown;
             const node = try host(backend);
             const listener = backend.allocator.create(Backend.ListenerState) catch return error.SystemResources;
@@ -62,7 +45,7 @@ pub fn Ops(comptime Backend: type) type {
         }
 
         pub fn accept(backend: *Backend, engine: *Engine, server: SocketHandle) Io.net.Server.AcceptError!Io.net.Socket {
-            try takeCancel(backend);
+            try backend.takeCancel();
             const state = backend.listener(server) orelse return error.SocketNotListening;
             if (state.closed) return error.SocketNotListening;
             const listener_id = state.tcp.?;
@@ -109,9 +92,9 @@ pub fn Ops(comptime Backend: type) type {
             address: *const Io.net.IpAddress,
             options: Io.net.IpAddress.ConnectOptions,
         ) Io.net.IpAddress.ConnectError!Io.net.Socket {
-            try takeCancel(backend);
+            try backend.takeCancel();
             if (!backend.processIsAlive()) return error.NetworkDown;
-            if (!timeoutClockSupported(options.timeout)) return error.OptionUnsupported;
+            if (!Backend.supportsClock(clocks_module.baseClock(options.timeout))) return error.OptionUnsupported;
             var armed: clocks_module.Deadline = undefined;
             const deadline: ?*clocks_module.Deadline = if (options.timeout != .none) blk: {
                 backend.armDeadline(&armed, options.timeout);

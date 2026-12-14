@@ -142,9 +142,7 @@ pub fn Ops(comptime Backend: type) type {
             if (!backend.processIsAlive()) return error.Canceled;
             // A cancellation point delivers an armed request even when the
             // wait would otherwise complete without parking.
-            if (backend.task_runtime) |runtime| {
-                if (runtime.takeCancelRequest()) return error.Canceled;
-            }
+            try backend.takeCancel();
             if (@atomicLoad(u32, ptr, .monotonic) != expected) return;
             var armed: clocks_module.Deadline = undefined;
             const deadline: ?*clocks_module.Deadline = if (timeout != .none and Backend.supportsClock(clocks_module.baseClock(timeout))) blk: {

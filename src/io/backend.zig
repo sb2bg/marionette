@@ -45,6 +45,12 @@ pub const Backend = struct {
         return @ptrCast(@alignCast(userdata.?));
     }
 
+    /// Deliver an armed cancellation even if the operation will not park.
+    pub fn takeCancel(self: *Backend) Io.Cancelable!void {
+        const runtime = self.task_runtime orelse return;
+        if (runtime.takeCancelRequest()) return error.Canceled;
+    }
+
     pub fn supportsClock(clock: Io.Clock) bool {
         return switch (clock) {
             .real, .awake, .boot => true,
@@ -1705,9 +1711,7 @@ fn simSleep(userdata: ?*anyopaque, timeout: Io.Timeout) Io.Cancelable!void {
     if (!backend.processIsAlive()) return error.Canceled;
     // A cancellation point delivers an armed request even for zero-length
     // sleeps that would return without parking.
-    if (backend.task_runtime) |runtime| {
-        if (runtime.takeCancelRequest()) return error.Canceled;
-    }
+    try backend.takeCancel();
     const world = backend.world;
     if (timeout == .none or !Backend.supportsClock(clocks_module.baseClock(timeout))) return;
     var deadline: clocks_module.Deadline = undefined;

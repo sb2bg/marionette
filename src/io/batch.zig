@@ -142,9 +142,7 @@ fn waitForChange(backend: *Backend, batch: *Io.Batch, deadline: ?*const clocks_m
 
 fn simBatchAwait(backend: *Backend, batch: *Io.Batch, deadline: ?*const clocks_module.Deadline, concurrent: bool) (Io.Cancelable || Io.Timeout.Error || Io.ConcurrentError)!void {
     while (true) {
-        if (backend.task_runtime) |runtime| {
-            if (runtime.takeCancelRequest()) return error.Canceled;
-        }
+        try backend.takeCancel();
         try completeReady(backend, batch, concurrent);
         if (batch.completed.head != .none or batch.submitted.head == .none) return;
         if (deadline) |at| if (at.expired(backend.world.now())) return error.Timeout;

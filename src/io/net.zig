@@ -25,19 +25,6 @@ pub fn Ops(comptime Backend: type) type {
         /// `std.Io.Threaded` gives any non-IP peer.
         const unix_placeholder_address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
 
-        /// Deliver an armed cancellation request at a net cancellation point.
-        fn takeCancel(backend: *Backend) Io.Cancelable!void {
-            const runtime = backend.task_runtime orelse return;
-            if (runtime.takeCancelRequest()) return error.Canceled;
-        }
-
-        fn simulatedClockSupported(clock: Io.Clock) bool {
-            return switch (clock) {
-                .real, .awake, .boot => true,
-                .cpu_process, .cpu_thread => false,
-            };
-        }
-
         pub fn simNetListenIp(
             userdata: ?*anyopaque,
             address: *const Io.net.IpAddress,
@@ -48,7 +35,7 @@ pub fn Ops(comptime Backend: type) type {
 
             const backend = Backend.fromUserdata(userdata);
             if (backend.tcpEngine()) |engine| return tcp_ops.listen(backend, engine, address, options);
-            try takeCancel(backend);
+            try backend.takeCancel();
             if (!backend.processIsAlive()) return error.NetworkDown;
             // Port 0 asks for an ephemeral port, per POSIX bind semantics;
             // the assigned port is surfaced through the returned socket's
@@ -226,10 +213,10 @@ pub fn Ops(comptime Backend: type) type {
 
             const backend = Backend.fromUserdata(userdata);
             if (backend.tcpEngine()) |engine| return tcp_ops.connect(backend, engine, address, options);
-            try takeCancel(backend);
+            try backend.takeCancel();
             if (!backend.processIsAlive()) return error.NetworkDown;
             if (options.timeout != .none) {
-                if (!simulatedClockSupported(clocks_module.baseClock(options.timeout))) return error.OptionUnsupported;
+                if (!Backend.supportsClock(clocks_module.baseClock(options.timeout))) return error.OptionUnsupported;
                 var deadline: clocks_module.Deadline = undefined;
                 backend.armDeadline(&deadline, options.timeout);
                 defer backend.disarmDeadline(&deadline);
@@ -237,49 +224,64 @@ pub fn Ops(comptime Backend: type) type {
             }
 
             const listener_ref = backend.findOpenListenerRef(address) orelse return error.ConnectionRefused;
-            const listener_backend = listener_ref.backend;
-            const listener_handle = listener_ref.handle;
-            const listener = listener_ref.state;
-            if (listener.pending.items.len >= listener.backlog) return error.ConnectionRefused;
+            return .{
+                .handle = try connectLocal(backend, listener_ref, .{ .ip = address.* }),
+                .address = address.*,
+            };
+        }
 
+        const LocalAddress = union(enum) { ip: Io.net.IpAddress, unix: []const u8 };
+
+        /// Queue one endpoint for accept. Until the trace record succeeds,
+        /// neither endpoint can escape, so failed connects roll back both
+        /// handle tables and the pending queue without waking the listener.
+        fn connectLocal(
+            backend: *Backend,
+            target: Backend.ListenerRef,
+            address: LocalAddress,
+        ) error{ ConnectionRefused, SystemResources, AddressUnavailable }!SocketHandle {
+            const listener = target.state;
+            if (listener.pending.items.len >= listener.backlog) return error.ConnectionRefused;
+            const remote = target.backend;
             const client = backend.allocator.create(Backend.ConnectionState) catch return error.SystemResources;
             errdefer backend.allocator.destroy(client);
-            var client_address = address.*;
-            client_address.setPort(
-                backend.allocateEphemeralPort(&client_address) catch return error.AddressUnavailable,
-            );
-            client.* = .{ .address = address.* };
-            errdefer client.inbox.deinit(backend.allocator);
+            client.* = switch (address) {
+                .ip => |ip| .{ .address = ip },
+                .unix => .{ .address = unix_placeholder_address, .transport = .unix },
+            };
+            var source = client.address;
+            if (address == .ip) {
+                source.setPort(backend.allocateEphemeralPort(&source) catch return error.AddressUnavailable);
+            }
 
-            const server = listener_backend.allocator.create(Backend.ConnectionState) catch return error.SystemResources;
-            errdefer listener_backend.allocator.destroy(server);
-            server.* = .{ .address = client_address };
-            errdefer server.inbox.deinit(listener_backend.allocator);
+            const server = remote.allocator.create(Backend.ConnectionState) catch return error.SystemResources;
+            errdefer remote.allocator.destroy(server);
+            server.* = .{ .address = source, .transport = client.transport };
 
             const client_handle = backend.createHandle(.{ .connection = client }) catch return error.SystemResources;
             errdefer _ = backend.resources.handles.pop();
-            const server_handle = listener_backend.createHandleFor(.{ .connection = server }, null) catch return error.SystemResources;
-            errdefer _ = listener_backend.resources.handles.pop();
-
-            client.peer = .{ .backend = listener_backend, .handle = server_handle };
+            const server_handle = remote.createHandleFor(.{ .connection = server }, null) catch return error.SystemResources;
+            errdefer _ = remote.resources.handles.pop();
+            client.peer = .{ .backend = remote, .handle = server_handle };
             server.peer = .{ .backend = backend, .handle = client_handle };
 
-            listener.pending.append(listener_backend.allocator, server_handle) catch return error.SystemResources;
-            // A failed record must unpublish the handle, or accept would
-            // hand out a socket whose state the errdefers destroyed. The
-            // pop is safe because no suspension point sits between the
-            // append and the record, so the entry is still last; recording
-            // after the append keeps a failed connect out of the trace.
+            listener.pending.append(remote.allocator, server_handle) catch return error.SystemResources;
             errdefer _ = listener.pending.pop();
-            backend.world.record(
-                "io.net.connect handle={} port={}",
-                .{ descriptor.id(client_handle), address.getPort() },
-            ) catch return error.SystemResources;
-            listener_backend.wakeListener(listener_handle, 1);
-            return .{
-                .handle = client_handle,
-                .address = address.*,
-            };
+            switch (address) {
+                .ip => |ip| backend.world.record(
+                    "io.net.connect handle={} port={}",
+                    .{ descriptor.id(client_handle), ip.getPort() },
+                ) catch return error.SystemResources,
+                .unix => |path| backend.world.recordFields("io.net.connect_unix", &.{
+                    traceField("handle", .{ .uint = descriptor.id(client_handle) }),
+                    if (path[0] == 0)
+                        traceField("abstract", .{ .text = path[1..] })
+                    else
+                        traceField("path", .{ .text = path }),
+                }) catch return error.SystemResources,
+            }
+            remote.wakeListener(target.handle, 1);
+            return client_handle;
         }
 
         pub fn simNetAccept(
@@ -292,7 +294,7 @@ pub fn Ops(comptime Backend: type) type {
             const backend = Backend.fromUserdata(userdata);
             const unix = if (backend.listener(server)) |state| state.unix != null else false;
             if (!unix) if (backend.tcpEngine()) |engine| return tcp_ops.accept(backend, engine, server);
-            try takeCancel(backend);
+            try backend.takeCancel();
             const state = backend.listener(server) orelse return error.SocketNotListening;
             if (state.closed) return error.SocketNotListening;
             while (state.pending.items.len == 0) {
@@ -328,7 +330,7 @@ pub fn Ops(comptime Backend: type) type {
 
         pub fn simNetRead(userdata: ?*anyopaque, src: SocketHandle, data: []const []u8) Io.net.Stream.Reader.Error!usize {
             const backend = Backend.fromUserdata(userdata);
-            try takeCancel(backend);
+            try backend.takeCancel();
             const connection = backend.connection(src) orelse return error.SocketUnconnected;
             if (connection.closed) {
                 backend.retireClosedNetHandleIfIdle(src);
@@ -406,7 +408,7 @@ pub fn Ops(comptime Backend: type) type {
             splat: usize,
         ) Io.net.Stream.Writer.Error!usize {
             const backend = Backend.fromUserdata(userdata);
-            try takeCancel(backend);
+            try backend.takeCancel();
             const connection = backend.connection(dest) orelse return error.SocketUnconnected;
             if (connection.transport == .udp) return udp_ops.write(backend, dest, header, data, splat);
             if (connection.transport == .tcp) {
@@ -497,7 +499,7 @@ pub fn Ops(comptime Backend: type) type {
         /// immediately, without a FIN traversing the network model.
         pub fn simNetShutdown(userdata: ?*anyopaque, handle: SocketHandle, how: Io.net.ShutdownHow) Io.net.ShutdownError!void {
             const backend = Backend.fromUserdata(userdata);
-            try takeCancel(backend);
+            try backend.takeCancel();
             if (!backend.processIsAlive()) return error.NetworkDown;
             const connection = backend.connection(handle) orelse return error.SocketUnconnected;
             if (connection.closed) return error.SocketUnconnected;
@@ -546,7 +548,7 @@ pub fn Ops(comptime Backend: type) type {
             options: Io.net.UnixAddress.ListenOptions,
         ) Io.net.UnixAddress.ListenError!SocketHandle {
             const backend = Backend.fromUserdata(userdata);
-            try takeCancel(backend);
+            try backend.takeCancel();
             if (!backend.processIsAlive()) return error.NetworkDown;
             if (address.path.len == 0) {
                 // An empty address asks Linux to autobind an abstract name.
@@ -585,7 +587,7 @@ pub fn Ops(comptime Backend: type) type {
             address: *const Io.net.UnixAddress,
         ) Io.net.UnixAddress.ConnectError!SocketHandle {
             const backend = Backend.fromUserdata(userdata);
-            try takeCancel(backend);
+            try backend.takeCancel();
             if (!backend.processIsAlive()) return error.NetworkDown;
             if (address.path.len == 0) {
                 backend.unmodeled("net_connect_unix_autobind");
@@ -597,40 +599,10 @@ pub fn Ops(comptime Backend: type) type {
                 .{ .path = try file_ops.socketPathTarget(backend, address.path) };
             if (!backend.processIsAlive()) return error.NetworkDown;
             const listener_ref = backend.findUnixListener(target) orelse return error.ConnectionRefused;
-            const listener_handle = listener_ref.handle;
-            const listener = listener_ref.state;
-            if (listener.pending.items.len >= listener.backlog) return error.ConnectionRefused;
-
-            const client = backend.allocator.create(Backend.ConnectionState) catch return error.SystemResources;
-            errdefer backend.allocator.destroy(client);
-            client.* = .{ .address = unix_placeholder_address, .transport = .unix };
-            errdefer client.inbox.deinit(backend.allocator);
-
-            const server = backend.allocator.create(Backend.ConnectionState) catch return error.SystemResources;
-            errdefer backend.allocator.destroy(server);
-            server.* = .{ .address = unix_placeholder_address, .transport = .unix };
-            errdefer server.inbox.deinit(backend.allocator);
-
-            const client_handle = backend.createHandle(.{ .connection = client }) catch return error.SystemResources;
-            errdefer _ = backend.resources.handles.pop();
-            const server_handle = backend.createHandleFor(.{ .connection = server }, null) catch return error.SystemResources;
-            errdefer _ = backend.resources.handles.pop();
-
-            client.peer = .{ .backend = backend, .handle = server_handle };
-            server.peer = .{ .backend = backend, .handle = client_handle };
-
-            listener.pending.append(backend.allocator, server_handle) catch return error.SystemResources;
-            // As in `simNetConnectIp`: unpublish on a failed record.
-            errdefer _ = listener.pending.pop();
-            backend.world.recordFields("io.net.connect_unix", &.{
-                traceField("handle", .{ .uint = descriptor.id(client_handle) }),
-                if (address.path[0] == 0)
-                    traceField("abstract", .{ .text = address.path[1..] })
-                else
-                    traceField("path", .{ .text = address.path }),
-            }) catch return error.SystemResources;
-            backend.wakeListener(listener_handle, 1);
-            return client_handle;
+            return connectLocal(backend, listener_ref, .{ .unix = address.path }) catch |err| switch (err) {
+                error.AddressUnavailable => unreachable, // Only IP allocates a source port.
+                else => |other| other,
+            };
         }
     };
 }

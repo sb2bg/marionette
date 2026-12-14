@@ -12,11 +12,6 @@ const writev = @import("writev.zig");
 
 pub fn Ops(comptime Backend: type) type {
     return struct {
-        fn takeCancel(backend: *Backend) Io.Cancelable!void {
-            const runtime = backend.task_runtime orelse return;
-            if (runtime.takeCancelRequest()) return error.Canceled;
-        }
-
         fn unsupportedDestination(backend: *Backend, address: Ip) bool {
             const unicast = switch (address) {
                 .ip4 => |ip| ip.bytes[0] & 0xf0 != 0xe0 and !std.mem.allEqual(u8, &ip.bytes, 255),
@@ -27,7 +22,7 @@ pub fn Ops(comptime Backend: type) type {
         }
 
         fn open(backend: *Backend, address: Ip, connected: bool) !Socket {
-            try takeCancel(backend);
+            try backend.takeCancel();
             const host = (try backend.allocateNetworkNode()) orelse return error.NetworkDown;
             const state = try backend.allocator.create(Backend.ConnectionState);
             errdefer backend.allocator.destroy(state);
@@ -81,7 +76,7 @@ pub fn Ops(comptime Backend: type) type {
                 backend.unmodeled("net_send_datagram");
                 return .{ error.NetworkDown, 0 };
             };
-            try takeCancel(backend);
+            try backend.takeCancel();
             const state = backend.connection(op.socket_handle) orelse return .{ error.SocketUnconnected, 0 };
             if (state.transport != .udp or state.closed) return .{ error.SocketUnconnected, 0 };
             if (@as(u8, @bitCast(op.flags)) != 0) {
@@ -132,7 +127,7 @@ pub fn Ops(comptime Backend: type) type {
                 backend.unmodeled("net_receive_datagram");
                 return .{ error.NetworkDown, 0 };
             };
-            try takeCancel(backend);
+            try backend.takeCancel();
             const state = backend.connection(op.socket_handle) orelse return .{ error.SocketUnconnected, 0 };
             if (state.transport != .udp or state.closed) return .{ error.SocketUnconnected, 0 };
             if (unsupported(op.flags)) {
