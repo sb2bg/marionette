@@ -933,3 +933,51 @@ test "tcp_v1: late data after teardown depends on open halves even with a blocke
         }
     }
 }
+
+// Both peers send a greeting before reading. A server that closes as soon
+// as write returns can lose the tail of its own greeting. A send shutdown
+// lets it drain the other greeting while the window reopens.
+fn exchangeGreetings(world: *mar.World, drain_peer: bool) !void {
+    var pair = try Pair.init(world, .{
+        .nodes = 2,
+        .tcp = .{ .mss = 1, .send_buffer_bytes = 2, .receive_buffer_bytes = 1 },
+    });
+    defer pair.listener.deinit(pair.server_io);
+    defer pair.client.close(pair.client_io);
+    var open = true;
+    defer if (open) pair.server.close(pair.server_io);
+    try writeAll(pair.server_io, pair.server, "hi");
+    if (drain_peer) {
+        try pair.server.shutdown(pair.server_io, .send);
+    } else {
+        pair.server.close(pair.server_io);
+        open = false;
+    }
+    try writeAll(pair.client_io, pair.client, "c");
+    try pair.client.shutdown(pair.client_io, .send);
+    var byte: [1]u8 = undefined;
+    if (drain_peer) {
+        try std.testing.expectEqual(1, try read(pair.server_io, pair.server, &byte));
+        try std.testing.expectEqualStrings("c", &byte);
+        try std.testing.expectEqual(0, try read(pair.server_io, pair.server, &byte));
+    }
+    // Let both greetings and any reset arrive before reading. The first
+    // byte fits in the window even if the second is lost.
+    try pair.sim.control.runFor(10 * ms);
+    try std.testing.expectEqual(1, try read(pair.client_io, pair.client, &byte));
+    try std.testing.expectEqualStrings("h", &byte);
+    try std.testing.expectEqual(1, try read(pair.client_io, pair.client, &byte));
+    try std.testing.expectEqualStrings("i", &byte);
+    try std.testing.expectEqual(0, try read(pair.client_io, pair.client, &byte));
+}
+
+test "tcp_v1: closing before reading truncates a greeting, draining the peer completes it" {
+    if (!fibers) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |drain| {
+        var world = try newWorld(13);
+        defer world.deinit();
+        const result = exchangeGreetings(&world, drain);
+        if (drain) try result else try std.testing.expectError(error.ConnectionResetByPeer, result);
+        try std.testing.expectEqual(@as(usize, @intFromBool(!drain)), std.mem.count(u8, world.traceBytes(), "reason=data_after_close"));
+    }
+}
