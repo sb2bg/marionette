@@ -11,7 +11,8 @@
 - **Scheduler progress.** After a raw `World.tick` or `World.runFor`,
   an unread datagram could freeze virtual time and a TCP reader could
   sleep past delivery. The scheduler now delivers due packets before
-  selecting the next deadline. Socket snapshots include those arrivals.
+  selecting the next deadline. Socket snapshots and zero-timeout TCP
+  polls now account for data and acknowledgments due on the current tick.
 - **I/O cleanup.** Batch waits now register pending handles in one pass
   and roll back on failure. IP connects can no longer reach a Unix listener
   through its placeholder address. TCP and UDP share address selection,

@@ -191,12 +191,15 @@ pub fn Ops(comptime Backend: type) type {
 
         /// Readiness for a batch: whether a read would not block.
         pub fn readReady(engine: *Engine, connection: *Backend.ConnectionState) bool {
+            // A zero-timeout batch can finish before the idle scheduler pumps due packets.
+            engine.pump();
             const conn = engine.connection(connection.transport.tcp) orelse return true;
             return conn.recv_buf.items.len > 0 or conn.err != null or conn.fin_received or
                 conn.read_shutdown or conn.state == .closed;
         }
 
         pub fn writeReady(engine: *Engine, connection: *Backend.ConnectionState) bool {
+            engine.pump();
             const conn = engine.connection(connection.transport.tcp) orelse return true;
             return switch (conn.state) {
                 .established, .close_wait => conn.err != null or conn.terminal != null or conn.fin_queued or

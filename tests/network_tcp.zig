@@ -1002,3 +1002,45 @@ test "tcp_v1: an already due segment wakes a parked reader before its timer" {
     try std.testing.expectEqual(@as(?usize, 1), reader.count);
     try std.testing.expectEqual(arrived, world.now());
 }
+
+test "tcp_v1: a zero-timeout read sees data due on a raw tick" {
+    var world = try newWorld(92);
+    defer world.deinit();
+    var pair = try Pair.init(&world, .{ .nodes = 2 });
+    defer pair.listener.deinit(pair.server_io);
+    defer pair.server.close(pair.server_io);
+    defer pair.client.close(pair.client_io);
+    try writeAll(pair.server_io, pair.server, "x");
+    try world.tick();
+    const arrived = world.now();
+    var byte: [1]u8 = undefined;
+    var data: [1][]u8 = .{&byte};
+    const result = try pair.client_io.operateTimeout(
+        .{ .net_read = .{ .socket_handle = pair.client.socket.handle, .data = &data } },
+        .{ .duration = .{ .raw = .fromMilliseconds(0), .clock = .awake } },
+    );
+    try std.testing.expectEqual(1, (try result.net_read).data_len);
+    try std.testing.expectEqualStrings("x", &byte);
+    try std.testing.expectEqual(arrived, world.now());
+}
+
+test "tcp_v1: a zero-timeout write sees an ACK due on a raw tick" {
+    var world = try newWorld(92);
+    defer world.deinit();
+    var pair = try Pair.init(&world, .{ .nodes = 2, .tcp = .{ .mss = 1, .send_buffer_bytes = 2 } });
+    defer pair.listener.deinit(pair.server_io);
+    defer pair.server.close(pair.server_io);
+    defer pair.client.close(pair.client_io);
+    // Fill the send buffer. The second segment triggers an immediate ACK.
+    try writeAll(pair.server_io, pair.server, "xy");
+    try pair.sim.control.runFor(ms);
+    try world.tick();
+    const arrived = world.now();
+    const data: [1][]const u8 = .{"z"};
+    const result = try pair.server_io.operateTimeout(
+        .{ .net_write = .{ .socket_handle = pair.server.socket.handle, .header = "", .data = &data, .splat = 1 } },
+        .{ .duration = .{ .raw = .fromMilliseconds(0), .clock = .awake } },
+    );
+    try std.testing.expectEqual(1, try result.net_write);
+    try std.testing.expectEqual(arrived, world.now());
+}
