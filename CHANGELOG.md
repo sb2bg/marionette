@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.13.0 - Unreleased
+## v0.13.0 - 2026-12-17
 
 - **Experimental UDP.** Set `.network.udp = .{}` on a simulated network
   for unicast datagrams, bounded receive queues, connected peer filtering,
