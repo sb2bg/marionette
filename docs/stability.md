@@ -59,6 +59,8 @@ candidate.
 - A behavior change that alters replay of the same decisions bumps the
   relevant semantic version (`disk_semantic_version`,
   `network_semantic_version`, or the trace format), so stale capsules are
-  rejected instead of misreplayed.
+  rejected instead of misreplayed. Before 1.0, a patch release may advance
+  a simulator model revision to fix incorrect behavior. The changelog must
+  identify the affected revision and explain how to replay older capsules.
 - Two consecutive stabilization candidates must ship without breaking any
   candidate surface before 1.0.

@@ -159,10 +159,10 @@ Ochi supports Zig 0.17.
 
 ## Install
 
-Marionette v0.13.0 requires Zig 0.17 and is tested with Zig 0.17.1:
+Marionette v0.13.1 requires Zig 0.17 and is tested with Zig 0.17.1:
 
 ```sh
-zig fetch --save https://github.com/sb2bg/marionette/archive/refs/tags/v0.13.0.tar.gz
+zig fetch --save https://github.com/sb2bg/marionette/archive/refs/tags/v0.13.1.tar.gz
 ```
 
 For Zig 0.16.x, use v0.7.2 instead.

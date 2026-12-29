@@ -88,8 +88,9 @@ capsules on their original pinned builds.
 | Delete, recreate, file sync | the new identity is gone and the old one returns | the new identity with its synced data |
 | `setLength` | — | the new length lands with the identity's other surviving data, or is lost, leaving the earlier durable length and bytes |
 
-A delete or replacement made durable by a parent sync discards the removed
-identity's pending data at that sync.
+Once a delete or replacement is durable, a crash cannot restore the removed
+file. Until then, a sync through an open handle can still affect the data
+recovered if the directory change is lost.
 
 ### `portable_v1`
 
@@ -223,8 +224,12 @@ or renames a replacement over it. The old handle reports zero links and
 `realPath` returns `FileNotFound`. Reads, writes, truncation, metadata
 changes and file sync still act on the old inode. If a crash rolls back the
 removal, data synced through that handle survives with the restored file.
-An unlinked inode counts toward disk capacity until its last handle closes,
-even after a directory sync makes the removal durable.
+
+An open that waits for a file lock keeps the inode it looked up. Reusing
+the name while the opener waits cannot redirect it to a different file.
+The inode continues to count toward disk capacity even after a directory
+sync makes the removal durable. Closing the last handle frees that space
+once all pending opens have completed or been canceled.
 
 Simulated `std.Io` directory readers resume after the last name returned,
 in bytewise order. Deleting entries already returned leaves the remaining

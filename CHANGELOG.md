@@ -10,9 +10,10 @@
   Thanks to Joshua Li and [Big Pile of Zig](https://github.com/joshuarli/big-pile-of-zig/pull/147)
   for the initial fix, reproductions and the two filesystem reports below.
 - **Open files.** Deleting or replacing a name leaves existing handles
-  attached to the original inode. They share its contents and can sync
-  them even after the name is reused. The old file occupies disk space
-  until its last close.
+  attached to the original inode. An open waiting for a file lock also
+  keeps that inode, even if the directory is synced and the name reused.
+  Existing handles can still read, write and sync the file. Its space is
+  freed when the last handle closes and no open is waiting for a lock.
 - **Directory iteration.** Readers resume in bytewise name order. Removing
   entries already returned no longer skips their neighbors. A failed
   allocation while building a listing releases every copied name.
