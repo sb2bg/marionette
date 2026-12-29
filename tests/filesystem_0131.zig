@@ -177,6 +177,83 @@ test "unlink and replacement preserve open descriptions across path reuse and di
     }
 }
 
+test "a locked open retains the original inode across durable unlink and name reuse" {
+    if (!mar.process.supported) return error.SkipZigTest;
+    const Waiter = struct {
+        fn open(io: Io, inode: Io.File.INode) !void {
+            const file = try cwd.openFile(io, "a", .{ .lock = .exclusive });
+            defer file.close(io);
+            const stat = try file.stat(io);
+            try t.expectEqual(inode, stat.inode);
+            try t.expectEqual(0, stat.nlink);
+            try expectBytes(io, file, "data");
+        }
+    };
+
+    var world = try mar.World.init(t.allocator, .{ .seed = 9 });
+    defer world.deinit();
+    const sim = try world.simulate(.{ .disk = .{ .sector_size = 4 } });
+    const io = sim.env.io();
+    const holder = try cwd.createFile(io, "a", .{ .lock = .exclusive });
+    try holder.writePositionalAll(io, "data", 0);
+    try holder.sync(io);
+    try sim.env.disk.syncDir(.{ .path = "." });
+    var waiter = try io.concurrent(Waiter.open, .{ io, (try holder.stat(io)).inode });
+    try t.expectError(error.Deadlock, sim.control.runTasksUntilIdle());
+    try t.expectEqual(1, sim.control.blockedTaskCount());
+
+    try cwd.deleteFile(io, "a");
+    try sim.env.disk.syncDir(.{ .path = "." });
+    const fresh = try cwd.createFile(io, "a", .{ .exclusive = true, .lock = .exclusive, .lock_nonblocking = true });
+    defer fresh.close(io);
+    holder.close(io);
+    try waiter.await(io);
+}
+
+test "canceling or killing a blocked opener releases the unlinked inode" {
+    if (!mar.process.supported) return error.SkipZigTest;
+    const Waiter = struct {
+        fn open(io: Io, canceled: *bool) void {
+            const file = cwd.openFile(io, "a", .{ .lock = .exclusive }) catch |err| {
+                canceled.* = err == error.Canceled;
+                return;
+            };
+            file.close(io);
+        }
+    };
+
+    for ([_]bool{ false, true }) |kill| {
+        var world = try mar.World.init(t.allocator, .{ .seed = 9 });
+        defer world.deinit();
+        const sim = try world.simulate(.{
+            .disk = .{ .sector_size = 4 },
+            .network = .{ .storage = .shared, .nodes = 2 },
+        });
+        try sim.control.disk.setFaults(.{ .capacity_bytes = 4 });
+        const io = (try sim.envForNode(0)).io();
+        const other = (try sim.envForNode(1)).io();
+        const holder = try cwd.createFile(io, "a", .{ .lock = .exclusive });
+        try holder.writePositionalAll(io, "data", 0);
+        var canceled = false;
+        var waiter = try other.concurrent(Waiter.open, .{ other, &canceled });
+        try t.expectError(error.Deadlock, sim.control.runTasksUntilIdle());
+
+        try cwd.deleteFile(io, "a");
+        try sim.env.disk.syncDir(.{ .path = "." });
+        if (kill) {
+            try sim.control.process.kill(1);
+            waiter.await(io);
+        } else {
+            waiter.cancel(other);
+            try t.expect(canceled);
+        }
+        holder.close(io);
+        const fresh = try cwd.createFile(io, "a", .{});
+        defer fresh.close(io);
+        try fresh.writePositionalAll(io, "fits", 0);
+    }
+}
+
 test "raw disk unlink charges capacity until the last open description closes" {
     for ([_]bool{ false, true }) |durable| {
         var world = try mar.World.init(t.allocator, .{ .seed = 9 });

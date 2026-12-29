@@ -2,6 +2,7 @@
 //! shared positions. Waiting tasks can outlive the backend that owned a lock.
 const std = @import("std");
 const Io = std.Io;
+const FileIo = @import("../disk/root.zig").SimDisk.FileIo;
 const futex_module = @import("futex.zig");
 const TaskRuntime = @import("task.zig").TaskRuntime;
 const ProcessTaskControl = @import("task.zig").ProcessTaskControl;
@@ -20,7 +21,7 @@ pub const FileLockRegistry = struct {
         waiters: std.ArrayList(*Waiter) = .empty,
 
         fn deinit(self: *LockState, allocator: std.mem.Allocator) void {
-            for (self.waiters.items) |waiter| allocator.destroy(waiter);
+            for (self.waiters.items) |waiter| waiter.abandon(allocator);
             self.waiters.deinit(allocator);
             self.* = undefined;
         }
@@ -30,6 +31,17 @@ pub const FileLockRegistry = struct {
         owner: *anyopaque,
         task_owned: bool,
         ready: bool = false,
+        aborted: bool = false,
+        /// An open in progress owns a reference before it has a handle.
+        /// A lock change on an existing handle needs no extra reference.
+        opening: ?FileIo,
+
+        // Only for discarded stacks. Normally openFileHandle transfers the
+        // reference to the handle or releases it on error (including cancel).
+        fn abandon(self: *Waiter, allocator: std.mem.Allocator) void {
+            if (self.opening) |file| file.release();
+            allocator.destroy(self);
+        }
     };
 
     pub fn init(allocator: std.mem.Allocator) FileLockRegistry {
@@ -74,6 +86,7 @@ pub const FileLockRegistry = struct {
         file_index: usize,
         lock_mode: Io.File.Lock,
         nonblocking: bool,
+        opening: ?FileIo,
     ) (std.mem.Allocator.Error || error{ WouldBlock, Canceled })!void {
         if (lock_mode == .none) return;
 
@@ -102,6 +115,7 @@ pub const FileLockRegistry = struct {
             waiter.* = .{
                 .owner = owner,
                 .task_owned = in_task,
+                .opening = opening,
             };
             try lock.waiters.append(self.allocator, waiter);
             waiter_owned = false;
@@ -119,7 +133,9 @@ pub const FileLockRegistry = struct {
                     return error.Canceled;
                 };
             }
+            const aborted = waiter.aborted;
             self.removeWaiter(waiter);
+            if (aborted) return error.Canceled;
         }
     }
 
@@ -226,7 +242,10 @@ pub const FileLockRegistry = struct {
     }
 
     pub fn retireWaiters(self: *FileLockRegistry, owner: *anyopaque) void {
-        for (self.locks.items) |*lock| {
+        var lock_index = self.locks.items.len;
+        while (lock_index > 0) {
+            lock_index -= 1;
+            const lock = &self.locks.items[lock_index];
             var index: usize = 0;
             while (index < lock.waiters.items.len) {
                 const waiter = lock.waiters.items[index];
@@ -235,13 +254,15 @@ pub const FileLockRegistry = struct {
                     continue;
                 }
                 if (!waiter.task_owned) {
+                    waiter.aborted = true;
                     waiter.ready = true;
                     index += 1;
                     continue;
                 }
                 _ = lock.waiters.swapRemove(index);
-                self.allocator.destroy(waiter);
+                waiter.abandon(self.allocator);
             }
+            self.removeLockIfEmpty(lock_index);
         }
     }
 };

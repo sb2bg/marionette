@@ -1002,11 +1002,13 @@ pub const Backend = struct {
         lock: Io.File.Lock,
         lock_nonblocking: bool,
     ) (std.mem.Allocator.Error || error{ WouldBlock, Canceled })!Io.File {
-        try self.fileLockRegistry().acquire(self, self.task_runtime, file_index, lock, lock_nonblocking);
-        errdefer self.fileLockRegistry().release(self.task_runtime, file_index, lock);
+        // Lookup has selected the inode. Keep it alive while waiting for the
+        // lock, even if unlink, directory sync and the last close all run.
         const file_io = self.fileStore().files.items[file_index].fileIo(self.disk);
         try file_io.retain();
         errdefer file_io.release();
+        try self.fileLockRegistry().acquire(self, self.task_runtime, file_index, lock, lock_nonblocking, file_io);
+        errdefer self.fileLockRegistry().release(self.task_runtime, file_index, lock);
         const file_state = try self.allocator.create(FileState);
         errdefer self.allocator.destroy(file_state);
         file_state.* = .{
@@ -1043,7 +1045,7 @@ pub const Backend = struct {
             self.fileLockRegistry().release(self.task_runtime, index, state.lock);
             state.lock = .none;
         }
-        try self.fileLockRegistry().acquire(self, self.task_runtime, index, lock, nonblocking);
+        try self.fileLockRegistry().acquire(self, self.task_runtime, index, lock, nonblocking, null);
         // Acquisition may block while another task closes this handle and frees
         // its state. Handles are never reused, so a fresh lookup is authoritative.
         const current = live: {
