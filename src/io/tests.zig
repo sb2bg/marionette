@@ -213,8 +213,7 @@ test "io: failed post-create stat does not publish file metadata" {
         error.FileNotFound,
         Io.Dir.cwd().createFile(io, "ghost", .{}),
     );
-    try std.testing.expectEqual(@as(usize, 1), backend.fileStore().files.items.len);
-    try std.testing.expect(backend.fileStore().files.items[0].deleted);
+    try std.testing.expectEqual(@as(usize, 0), backend.fileStore().files.items.len);
 
     try std.testing.expectError(
         error.FileNotFound,
@@ -3050,7 +3049,7 @@ test "io: file metadata stays stable across table growth during disk latency" {
         io.futexWait(u32, &scenario.started, 0) catch unreachable;
     }
 
-    _ = try backend.fileStore().create(backend.allocator, "growth-entry");
+    _ = try backend.fileStore().create(backend.allocator, "growth-entry", .{ .inode = 99, .size = 0 });
     try std.testing.expect(table_before != backend.fileStore().files.items.ptr);
     try std.testing.expectEqual(target_meta, backend.fileStore().files.items[0]);
 
@@ -3059,7 +3058,7 @@ test "io: file metadata stays stable across table growth during disk latency" {
     try std.testing.expectEqual(@as(u64, 4), try file.length(io));
 }
 
-test "io: delete can retire a handle during a suspended streaming read" {
+test "io: close can retire a handle during a suspended streaming read" {
     if (!fiber_supported) return error.SkipZigTest;
 
     const Scenario = struct {
@@ -3094,10 +3093,8 @@ test "io: delete can retire a handle during a suspended streaming read" {
         io.futexWait(u32, &scenario.started, 0) catch unreachable;
     }
 
-    // This is the cache-commit portion of delete. It used to destroy the
-    // FileState retained by simFileReadStreaming while that call was parked.
-    backend.closeFileHandlesForIndex(0);
-    backend.fileStore().discard(0);
+    // Closing destroys FileState while simFileReadStreaming is parked.
+    file.close(io);
 
     try std.testing.expectEqual(@as(usize, 4), reader.await(io));
     try std.testing.expectEqualStrings("data", &scenario.bytes);
@@ -3215,7 +3212,7 @@ test "io: rename waits for streaming writes and redirects queued handle IO" {
     try std.testing.expectEqualStrings("aABCDEFGHIJZ", &bytes);
 }
 
-test "io: delete waits for streaming writes and rejects queued handle IO" {
+test "io: delete waits for streaming writes and preserves queued handle IO" {
     if (!fiber_supported) return error.SkipZigTest;
 
     const Scenario = struct {
@@ -3270,7 +3267,10 @@ test "io: delete waits for streaming writes and rejects queued handle IO" {
 
     first.await(io);
     deletion.await(io);
-    try std.testing.expect(!late.await(io));
+    try std.testing.expect(late.await(io));
+    var contents: [12]u8 = undefined;
+    try std.testing.expectEqual(contents.len, try file.readPositionalAll(io, &contents, 0));
+    try std.testing.expectEqualStrings("aABCDEFGHIJZ", &contents);
     try std.testing.expectError(error.FileNotFound, cwd.statFile(io, "victim", .{}));
 }
 
@@ -3751,7 +3751,7 @@ test "io: simulation files delete and rename through disk authority" {
     try overwritten.sync(io);
 
     try cwd.rename("archive/wal.log", cwd, "replace.log", io);
-    try std.testing.expectError(error.AccessDenied, overwritten.length(io));
+    try std.testing.expectEqual(4, try overwritten.length(io));
     try std.testing.expectError(error.FileNotFound, cwd.openFile(io, "archive/wal.log", .{}));
 
     var replaced = try cwd.openFile(io, "replace.log", .{ .mode = .read_only });
@@ -4199,9 +4199,9 @@ test "io: rename updates file metadata caches across processes" {
     try cwd.rename("source", cwd, "dest", node_zero_io);
 
     try std.testing.expectError(error.FileNotFound, cwd.access(node_one_io, "source", .{}));
-    try std.testing.expectError(error.AccessDenied, dest.length(node_one_io));
-
     var buffer: [4]u8 = undefined;
+    try std.testing.expectEqual(4, try dest.readPositionalAll(node_one_io, &buffer, 0));
+    try std.testing.expectEqualStrings("old?", &buffer);
     try std.testing.expectEqual(@as(usize, 4), try source_reader.readPositionalAll(node_one_io, &buffer, 0));
     try std.testing.expectEqualStrings("new!", &buffer);
 
@@ -4231,7 +4231,29 @@ test "io: delete invalidates file metadata caches across processes" {
     try cwd.deleteFile(node_zero_io, "victim");
 
     try std.testing.expectError(error.FileNotFound, cwd.access(node_one_io, "victim", .{}));
-    try std.testing.expectError(error.AccessDenied, reader.length(node_one_io));
+    try std.testing.expectEqual(4, try reader.length(node_one_io));
+    try std.testing.expectEqual(0, (try reader.stat(node_one_io)).nlink);
+}
+
+test "io: a stale destination cannot shadow the renamed inode's exclusive lock" {
+    var world = try World.init(std.testing.allocator, .{ .seed = 17 });
+    defer world.deinit();
+    const sim = try world.simulate(.{});
+    try registerNoopProcess(sim, 0);
+    const io = sim.env.io();
+    const cwd = Io.Dir.cwd();
+
+    // The destination precedes the source in the cache and remains
+    // untouched after restart until the rename replaces it.
+    (try cwd.createFile(io, "dest", .{})).close(io);
+    (try cwd.createFile(io, "source", .{})).close(io);
+    try sim.control.disk.crashWith(.clean);
+    try sim.control.disk.restart();
+    try sim.control.process.restart(0);
+    const source = try cwd.openFile(io, "source", .{ .lock = .exclusive });
+    defer source.close(io);
+    try cwd.rename("source", cwd, "dest", io);
+    try std.testing.expectError(error.WouldBlock, cwd.openFile(io, "dest", .{ .lock = .exclusive, .lock_nonblocking = true }));
 }
 
 test "io: rename preserves source and destination lock waiters" {

@@ -47,8 +47,7 @@ test "regression: a stale directory handle does not report its replacement" {
     defer as_file.close(io);
     try std.testing.expectEqual(opened, (try as_file.stat(io)).inode);
 
-    // The path now names a different directory. Like a deleted file's
-    // handle, the removed directory's handles report AccessDenied.
+    // The path now names a different directory. The old handles cannot stat it.
     try cwd.deleteDir(io, "d");
     try cwd.createDir(io, "d", .default_dir);
     try std.testing.expect((try cwd.statFile(io, "d", .{})).inode != opened);

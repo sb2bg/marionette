@@ -52,25 +52,6 @@ pub fn Ops(comptime Backend: type) type {
             };
         }
 
-        fn cachedFileMetaForDirEntry(backend: *Backend, base: []const u8, name: []const u8) ?*FileStore.FileMeta {
-            for (backend.fileStore().files.items) |file_meta| {
-                if (file_meta.deleted) continue;
-                const path = file_meta.currentPath(backend.disk);
-                const child_name = if (std.mem.eql(u8, base, ".")) b: {
-                    if (std.mem.indexOfScalar(u8, path, '/') != null) continue;
-                    break :b path;
-                } else b: {
-                    if (!std.mem.startsWith(u8, path, base)) continue;
-                    if (path.len <= base.len or path[base.len] != '/') continue;
-                    const relative = path[base.len + 1 ..];
-                    if (std.mem.indexOfScalar(u8, relative, '/') != null) continue;
-                    break :b relative;
-                };
-                if (std.mem.eql(u8, child_name, name)) return file_meta;
-            }
-            return null;
-        }
-
         pub fn simDirCreateDir(
             userdata: ?*anyopaque,
             dir: Io.Dir,
@@ -141,7 +122,7 @@ pub fn Ops(comptime Backend: type) type {
                 error.Canceled => return error.Canceled,
             };
             defer lease.deinit();
-            backend.disk.setMode(.{ .path = lease.path, .mode = modeOf(permissions) }) catch |err| return backend.faultEffect("set_permissions", err, errors.mapDiskSetPermissionsError(err));
+            lease.file_io.setMode(.{ .path = lease.path, .mode = modeOf(permissions) }) catch |err| return backend.faultEffect("set_permissions", err, errors.mapDiskSetPermissionsError(err));
         }
 
         pub fn simDirSetPermissions(userdata: ?*anyopaque, dir: Io.Dir, permissions: Io.Dir.Permissions) Io.Dir.SetPermissionsError!void {
@@ -258,7 +239,7 @@ pub fn Ops(comptime Backend: type) type {
                     };
                     defer reservation.deinit();
                     const old_len = meta.len;
-                    backend.disk.setLength(.{
+                    meta.fileIo(backend.disk).setLength(.{
                         .path = reservation.path,
                         .len = 0,
                     }) catch |err| switch (err) {
@@ -278,13 +259,10 @@ pub fn Ops(comptime Backend: type) type {
                         return backend.faultEffect("open", err, errors.mapDiskOpenError(err));
                     };
                 }
-                const index = backend.fileStore().create(backend.allocator, path) catch return error.SystemResources;
                 const stat_result = backend.disk.stat(.{ .path = path }) catch |err| {
-                    backend.fileStore().discard(index);
                     return backend.faultEffect("open", err, errors.mapDiskOpenError(err));
                 };
-                backend.fileStore().files.items[index].len = stat_result.size;
-                backend.fileStore().files.items[index].inode = stat_result.inode;
+                const index = backend.fileStore().create(backend.allocator, path, stat_result) catch return error.SystemResources;
                 backend.fileStore().clearSocketInode(stat_result.inode);
                 backend.releaseFileMutationPaths(path, null);
                 path_reserved = false;
@@ -365,9 +343,7 @@ pub fn Ops(comptime Backend: type) type {
 
         /// Stat the directory a handle opened. Its stored path names it
         /// only until the directory is removed; after that the path may
-        /// name a replacement, whose inode the handle must not report. Like
-        /// a deleted file's handle, a removed directory's reports
-        /// AccessDenied.
+        /// name a replacement, whose inode the handle must not report.
         fn statOpenedDirectory(
             backend: *Backend,
             path: []const u8,
@@ -450,6 +426,7 @@ pub fn Ops(comptime Backend: type) type {
             const base = backend.directoryPath(reader.dir) orelse return error.AccessDenied;
             if (reader.state == .reset) {
                 reader.index = 0;
+                reader.end = 0;
                 reader.state = .reading;
             }
             // A removed directory lists no entries, as on a host.
@@ -469,33 +446,42 @@ pub fn Ops(comptime Backend: type) type {
             };
             defer listing.deinit();
 
-            const candidate_count = listing.entries.len;
+            // Each read obtains a fresh listing. Remember the last returned
+            // name in the reader's own buffer so removing earlier entries
+            // cannot shift the next one past a numeric cursor.
+            std.mem.sort(disk_module.Disk.DirEntry, listing.entries, {}, struct {
+                fn before(_: void, a: disk_module.Disk.DirEntry, b: disk_module.Disk.DirEntry) bool {
+                    return std.mem.lessThan(u8, a.name, b.name);
+                }
+            }.before);
+            const last = reader.buffer[reader.index..reader.end];
+            var next: usize = 0;
+            while (next < listing.entries.len and !std.mem.lessThan(u8, last, listing.entries[next].name)) next += 1;
+
             var output_count: usize = 0;
             var name_offset: usize = 0;
-            while (reader.index < candidate_count and output_count < entries.len) {
-                const candidate = listing.entries[reader.index];
-                reader.index += 1;
+            while (next < listing.entries.len and output_count < entries.len) : (next += 1) {
+                const candidate = listing.entries[next];
                 const name = candidate.name;
-                if (name.len > reader.buffer.len) return error.SystemResources;
-                if (name_offset + name.len > reader.buffer.len) {
-                    reader.index -= 1;
+                if (name.len > reader.buffer.len - name_offset) {
+                    if (output_count == 0) return error.SystemResources;
                     break;
                 }
                 @memcpy(reader.buffer[name_offset..][0..name.len], name);
-                const cached = if (candidate.kind == .file) cachedFileMetaForDirEntry(backend, base, name) else null;
                 entries[output_count] = .{
                     .name = reader.buffer[name_offset..][0..name.len],
                     .kind = switch (candidate.kind) {
-                        .file => if (backend.fileStore().socket_inodes.contains(if (cached) |meta| meta.inode else candidate.inode)) .unix_domain_socket else .file,
+                        .file => if (backend.fileStore().socket_inodes.contains(candidate.inode)) .unix_domain_socket else .file,
                         .directory => .directory,
                     },
-                    .inode = @bitCast(if (cached) |meta| meta.inode else candidate.inode),
+                    .inode = @bitCast(candidate.inode),
                 };
+                reader.index = name_offset;
                 name_offset += name.len;
                 output_count += 1;
             }
             reader.end = name_offset;
-            if (reader.index >= candidate_count) reader.state = .finished;
+            if (next == listing.entries.len) reader.state = .finished;
             return output_count;
         }
 
@@ -524,7 +510,7 @@ pub fn Ops(comptime Backend: type) type {
                 else => return backend.faultEffect("delete_file", err, errors.mapDiskDeleteError(err)),
             };
 
-            backend.discardFileIdentity(index);
+            backend.fileStore().unlink(backend.disk, index);
         }
 
         pub fn simDirDeleteDir(
@@ -730,7 +716,7 @@ pub fn Ops(comptime Backend: type) type {
             const meta = backend.fileStore().files.items[file_index];
             return .{
                 .inode = @bitCast(meta.inode),
-                .nlink = 1,
+                .nlink = @intFromBool(!meta.unlinked),
                 .size = meta.len,
                 .permissions = permissionsOf(meta.mode, .default_file),
                 .kind = if (backend.fileStore().isSocketFile(meta)) .unix_domain_socket else .file,
@@ -795,7 +781,7 @@ pub fn Ops(comptime Backend: type) type {
                 if (cursor >= meta.len) break;
                 const available = @min(@as(u64, @intCast(buffer.len)), meta.len - cursor);
                 const read_len: usize = @intCast(available);
-                readDiskBytes(backend, lease.path, buffer[0..read_len], cursor) catch |err| return backend.faultEffect("read", err, errors.mapDiskReadError(err));
+                readDiskBytes(backend, &lease, buffer[0..read_len], cursor) catch |err| return backend.faultEffect("read", err, errors.mapDiskReadError(err));
                 cursor += read_len;
                 total += read_len;
                 if (read_len < buffer.len) break;
@@ -836,7 +822,7 @@ pub fn Ops(comptime Backend: type) type {
             defer backend.unlockFileWriter(lease.path);
             if (meta.deleted) return error.NotOpenForWriting;
             var total: usize = 0;
-            writeParts(backend, meta, lease.path, offset, header, data, splat, &total) catch |err| {
+            writeParts(backend, meta, &lease, offset, header, data, splat, &total) catch |err| {
                 // A later sector or vector can fail after a prefix became
                 // visible. Report those bytes so streaming retries advance.
                 if (total == 0) return backend.faultEffect("write", err, errors.mapDiskWriteError(err));
@@ -855,13 +841,13 @@ pub fn Ops(comptime Backend: type) type {
             return total;
         }
 
-        fn writeParts(backend: *Backend, meta: *FileStore.FileMeta, path: []const u8, offset: u64, header: []const u8, data: []const []const u8, splat: usize, total: *usize) disk_module.DiskError!void {
-            try writePart(backend, meta, path, header, offset, total);
+        fn writeParts(backend: *Backend, meta: *FileStore.FileMeta, lease: *const FilePathLease, offset: u64, header: []const u8, data: []const []const u8, splat: usize, total: *usize) disk_module.DiskError!void {
+            try writePart(backend, meta, lease, header, offset, total);
             if (data.len == 0) return;
-            for (data[0 .. data.len - 1]) |bytes| try writePart(backend, meta, path, bytes, offset + total.*, total);
+            for (data[0 .. data.len - 1]) |bytes| try writePart(backend, meta, lease, bytes, offset + total.*, total);
             const pattern = data[data.len - 1];
             if (pattern.len == 0) return;
-            for (0..splat) |_| try writePart(backend, meta, path, pattern, offset + total.*, total);
+            for (0..splat) |_| try writePart(backend, meta, lease, pattern, offset + total.*, total);
         }
 
         pub fn simFileReadStreaming(
@@ -1043,11 +1029,11 @@ pub fn Ops(comptime Backend: type) type {
                 else => return error.FileSystem,
             };
             if (is_directory) return error.NotLink;
-            const index = FileStore.discover(backend, path) catch |err| switch (err) {
+            const exists = fileExists(backend, path) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
                 else => return error.FileSystem,
             };
-            return if (index != null) error.NotLink else error.FileNotFound;
+            return if (exists) error.NotLink else error.FileNotFound;
         }
 
         pub fn simDirSymLink(userdata: ?*anyopaque, _: Io.Dir, _: []const u8, _: []const u8, _: Io.Dir.SymLinkFlags) Io.Dir.SymLinkError!void {
@@ -1152,13 +1138,12 @@ pub fn Ops(comptime Backend: type) type {
         pub fn simFileRealPath(userdata: ?*anyopaque, file: Io.File, buffer: []u8) Io.File.RealPathError!usize {
             const backend = Backend.fromUserdata(userdata);
             if (!backend.processIsAlive()) return error.AccessDenied;
-            // Unlink and rename-over retire the handle along with the old name.
             const state = backend.file(file.handle) orelse return error.FileNotFound;
             if (state.closed) return error.AccessDenied;
             const path = switch (state.target) {
                 .file => path: {
                     const meta = backend.fileMeta(state);
-                    if (meta.deleted) return error.FileNotFound;
+                    if (meta.deleted or meta.unlinked) return error.FileNotFound;
                     break :path meta.currentPath(backend.disk);
                 },
                 .directory => |directory| path: {
@@ -1241,7 +1226,7 @@ pub fn Ops(comptime Backend: type) type {
                 error.Canceled => return error.Canceled,
             };
             defer lease.deinit();
-            backend.disk.setTimes(.{ .path = lease.path, .access_ns = times.access_ns, .modify_ns = times.modify_ns }) catch |err| return backend.faultEffect("set_timestamps", err, errors.mapDiskSetTimesError(err));
+            lease.file_io.setTimes(.{ .path = lease.path, .access_ns = times.access_ns, .modify_ns = times.modify_ns }) catch |err| return backend.faultEffect("set_timestamps", err, errors.mapDiskSetTimesError(err));
         }
 
         pub fn simDirSetTimestamps(
@@ -1303,7 +1288,7 @@ pub fn Ops(comptime Backend: type) type {
                 error.Canceled => return error.Canceled,
             };
             defer lease.deinit();
-            backend.disk.sync(.{ .path = lease.path }) catch |err| return backend.faultEffect("sync", err, errors.mapDiskSyncError(err));
+            lease.file_io.sync(.{ .path = lease.path }) catch |err| return backend.faultEffect("sync", err, errors.mapDiskSyncError(err));
         }
 
         pub fn simFileSetLength(userdata: ?*anyopaque, file: Io.File, new_length: u64) Io.File.SetLengthError!void {
@@ -1327,7 +1312,7 @@ pub fn Ops(comptime Backend: type) type {
             defer backend.unlockFileWriter(lease.path);
             if (meta.deleted) return error.AccessDenied;
             const old_len = meta.len;
-            backend.disk.setLength(.{ .path = lease.path, .len = new_length }) catch |err| switch (err) {
+            lease.file_io.setLength(.{ .path = lease.path, .len = new_length }) catch |err| switch (err) {
                 error.FileNotFound => {
                     if (new_length != 0) return error.InputOutput;
                 },
@@ -1357,19 +1342,11 @@ pub fn Ops(comptime Backend: type) type {
             if (FileStore.discover(backend, path) catch |err| return mapSocketPathError(err)) |_| {
                 return error.AddressInUse;
             }
-            backend.disk.write(.{ .path = path, .offset = 0, .bytes = &.{} }) catch |err| {
+            const stat = disk_module.SimDisk.createSocketFile(backend.disk, path) catch |err| {
                 return backend.faultEffect("bind", err, mapSocketPathError(err));
             };
-            const index = backend.fileStore().create(backend.allocator, path) catch return error.SystemResources;
-            const stat_result = backend.disk.stat(.{ .path = path }) catch |err| {
-                backend.fileStore().discard(index);
-                return backend.faultEffect("bind", err, mapSocketPathError(err));
-            };
-            const meta = backend.fileStore().files.items[index];
-            meta.len = stat_result.size;
-            meta.inode = stat_result.inode;
-            backend.fileStore().markSocketInode(backend.allocator, stat_result.inode) catch return error.SystemResources;
-            return index;
+            backend.fileStore().markSocketInode(backend.allocator, stat.inode) catch return error.SystemResources;
+            return backend.fileStore().create(backend.allocator, path, stat) catch error.SystemResources;
         }
 
         /// The file index that a Unix socket path names, for `connect`. A
@@ -1397,8 +1374,19 @@ pub fn Ops(comptime Backend: type) type {
             const parent = std.fs.path.dirname(path) orelse return;
             if (std.mem.eql(u8, parent, ".")) return;
             if (backend.directoryExists(parent) catch |err| return mapSocketPathError(err)) return;
-            const file = FileStore.discover(backend, parent) catch |err| return mapSocketPathError(err);
-            return if (file != null) error.NotDir else error.FileNotFound;
+            const exists = fileExists(backend, parent) catch |err| return mapSocketPathError(err);
+            return if (exists) error.NotDir else error.FileNotFound;
+        }
+
+        /// readLink and socket parent checks hold no lease on this name.
+        /// Publishing a cache entry here could give a concurrent creator
+        /// a second lock identity for the very same inode.
+        fn fileExists(backend: *Backend, path: []const u8) disk_module.DiskError!bool {
+            _ = backend.disk.stat(.{ .path = path }) catch |err| switch (err) {
+                error.FileNotFound, error.DiskUnavailable => return false,
+                else => return err,
+            };
+            return true;
         }
 
         fn mapSocketPathError(err: disk_module.DiskError) error{ FileNotFound, NotDir, Canceled, SystemResources, Unexpected } {
@@ -1444,7 +1432,7 @@ pub fn Ops(comptime Backend: type) type {
         fn writePart(
             backend: *Backend,
             meta: *FileStore.FileMeta,
-            path: []const u8,
+            lease: *const FilePathLease,
             bytes: []const u8,
             cursor: u64,
             total: *usize,
@@ -1455,10 +1443,10 @@ pub fn Ops(comptime Backend: type) type {
             if (cursor > meta.len) {
                 // The gap fill checks room for the payload too, so a write
                 // that cannot fit leaves no zeros behind.
-                try zeroDiskBytes(backend, path, meta.len, cursor - meta.len, cursor + len_u64);
+                try zeroDiskBytes(backend, lease, meta.len, cursor - meta.len, cursor + len_u64);
             }
             const logical_len = @max(meta.len, cursor + len_u64);
-            try writeDiskBytes(backend, path, bytes, cursor, logical_len, null, total);
+            try writeDiskBytes(backend, lease, bytes, cursor, logical_len, null, total);
             meta.len = logical_len;
         }
 
@@ -1475,6 +1463,7 @@ pub fn Ops(comptime Backend: type) type {
         const FilePathLease = struct {
             backend: *Backend,
             path: []u8,
+            file_io: disk_module.SimDisk.FileIo,
 
             fn deinit(lease: *FilePathLease) void {
                 lease.backend.releaseFilePathLease(lease.path);
@@ -1517,6 +1506,7 @@ pub fn Ops(comptime Backend: type) type {
                 if (std.mem.eql(u8, path, meta.currentPath(backend.disk))) return .{
                     .backend = backend,
                     .path = path,
+                    .file_io = meta.fileIo(backend.disk),
                 };
                 backend.releaseFilePathLease(path);
                 backend.freeOpScratch(path);
@@ -1554,7 +1544,7 @@ pub fn Ops(comptime Backend: type) type {
 
         fn readDiskBytes(
             backend: *Backend,
-            path: []const u8,
+            lease: *const FilePathLease,
             dest: []u8,
             offset: u64,
         ) disk_module.DiskError!void {
@@ -1571,8 +1561,8 @@ pub fn Ops(comptime Backend: type) type {
                 const sector_start = cursor - sector_offset_u64;
                 const copy_len = @min(remaining.len, sector_size - sector_offset);
 
-                try backend.disk.read(.{
-                    .path = path,
+                try lease.file_io.read(.{
+                    .path = lease.path,
                     .offset = sector_start,
                     .buffer = sector,
                 });
@@ -1585,7 +1575,7 @@ pub fn Ops(comptime Backend: type) type {
 
         fn writeDiskBytes(
             backend: *Backend,
-            path: []const u8,
+            lease: *const FilePathLease,
             src: []const u8,
             offset: u64,
             logical_len: u64,
@@ -1595,8 +1585,8 @@ pub fn Ops(comptime Backend: type) type {
             if (src.len == 0) return;
             const sector_size = try sectorSizeUsize(backend);
             if (offset % backend.sector_size == 0 and src.len % sector_size == 0) {
-                try backend.disk.write(.{
-                    .path = path,
+                try lease.file_io.write(.{
+                    .path = lease.path,
                     .offset = offset,
                     .bytes = src,
                     .logical_len = logical_len,
@@ -1619,8 +1609,8 @@ pub fn Ops(comptime Backend: type) type {
                 if (sector_offset == 0 and copy_len == sector_size) {
                     @memcpy(sector, remaining[0..copy_len]);
                 } else {
-                    try backend.disk.read(.{
-                        .path = path,
+                    try lease.file_io.read(.{
+                        .path = lease.path,
                         .offset = sector_start,
                         .buffer = sector,
                         .internal = true,
@@ -1631,8 +1621,8 @@ pub fn Ops(comptime Backend: type) type {
                     logical_len,
                     cursor + @as(u64, @intCast(copy_len)),
                 );
-                try backend.disk.write(.{
-                    .path = path,
+                try lease.file_io.write(.{
+                    .path = lease.path,
                     .offset = sector_start,
                     .bytes = sector,
                     .logical_len = sector_logical_len,
@@ -1647,7 +1637,7 @@ pub fn Ops(comptime Backend: type) type {
 
         fn zeroDiskBytes(
             backend: *Backend,
-            path: []const u8,
+            lease: *const FilePathLease,
             offset: u64,
             len: u64,
             reserve_len: u64,
@@ -1666,7 +1656,7 @@ pub fn Ops(comptime Backend: type) type {
                 const write_len: usize = @intCast(@min(remaining, @as(u64, @intCast(zeros.len))));
                 try writeDiskBytes(
                     backend,
-                    path,
+                    lease,
                     zeros[0..write_len],
                     cursor,
                     logical_len,

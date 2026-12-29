@@ -70,6 +70,7 @@ test {
     _ = @import("testing_seeds.zig");
     _ = @import("histories.zig");
     _ = @import("disk_histories.zig");
+    _ = @import("filesystem_0131.zig");
 }
 
 test {

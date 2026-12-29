@@ -32,14 +32,21 @@ pub const FileMeta = struct {
     atime: Io.Timestamp = .zero,
     mode: ?u32 = null,
     deleted: bool = false,
+    /// Still accessible through open descriptions, but no longer by name.
+    unlinked: bool = false,
     /// Set when a disk crash invalidates cached state. Length, timestamps,
     /// and permissions are re-derived from disk truth on next touch.
     stale: bool = false,
+
+    pub fn fileIo(meta: *const FileMeta, disk: Disk) disk_module.SimDisk.FileIo {
+        return .{ .disk = disk, .inode = meta.inode };
+    }
 
     pub fn refresh(meta: *FileMeta, disk: Disk) void {
         if (meta.stale) return; // Crash recovery rediscovery retains its existing contract.
         if (disk.vtable.inspect) |inspect| {
             if (inspect(disk.ptr, meta.inode)) |snapshot| {
+                meta.unlinked = !snapshot.linked;
                 meta.len = snapshot.size;
                 meta.mtime = Io.Timestamp.fromNanoseconds(@intCast(snapshot.mtime_ns));
                 meta.atime = Io.Timestamp.fromNanoseconds(@intCast(snapshot.atime_ns));
@@ -74,7 +81,7 @@ pub const FileMetaRename = struct {
     };
 
     pub fn commit(prepared: *FileMetaRename, backend: *Backend) void {
-        if (prepared.replaced) |index| backend.discardFileIdentity(index);
+        if (prepared.replaced) |index| backend.fileStore().unlink(backend.disk, index);
         if (prepared.entry) |entry| {
             const meta = backend.fileStore().files.items[entry.index];
             backend.allocator.free(meta.path);
@@ -91,29 +98,30 @@ pub const FileMetaRename = struct {
 
 pub fn find(self: *FileStore, disk: Disk, path: []const u8) ?usize {
     for (self.files.items, 0..) |file_meta, index| {
+        // A pre-crash name must never shadow a live identity, particularly
+        // when a rename has since replaced the file at that name.
+        if (file_meta.stale) continue;
         file_meta.refresh(disk);
-        if (file_meta.deleted) continue;
+        if (file_meta.deleted or file_meta.unlinked) continue;
         if (std.mem.eql(u8, file_meta.currentPath(disk), path)) return index;
     }
     return null;
 }
 
-/// Find a tombstoned entry whose deletion may have been rolled back by
-/// a disk crash. Only stale tombstones qualify: a live tombstone is an
-/// authoritative deletion, but after a crash the disk may have
-/// resurrected the file.
-fn staleTombstone(self: *FileStore, path: []const u8) ?usize {
+/// Reuse pre-crash storage only after a fresh stat and a second check
+/// for an entry published by another opener during disk latency.
+fn staleEntry(self: *FileStore, path: []const u8) ?usize {
     for (self.files.items, 0..) |file_meta, index| {
-        if (!file_meta.deleted or !file_meta.stale) continue;
-        if (std.mem.eql(u8, file_meta.path, path)) return index;
+        if (file_meta.stale and std.mem.eql(u8, file_meta.path, path)) return index;
     }
     return null;
 }
 
-pub fn create(self: *FileStore, allocator: std.mem.Allocator, path: []const u8) std.mem.Allocator.Error!usize {
+/// Publish only complete identities. The stat that supplies this inode can
+/// suspend while other tasks refresh the entire cache.
+pub fn create(self: *FileStore, allocator: std.mem.Allocator, path: []const u8, stat: Disk.StatResult) std.mem.Allocator.Error!usize {
     const owned_path = try allocator.dupe(u8, path);
     errdefer allocator.free(owned_path);
-    const inode = std.hash.Wyhash.hash(0, path);
 
     // Keep tombstones allocated: a disk operation that started before a
     // delete may still hold this identity when it resumes.
@@ -121,40 +129,35 @@ pub fn create(self: *FileStore, allocator: std.mem.Allocator, path: []const u8) 
     errdefer allocator.destroy(file_meta);
     file_meta.* = .{
         .path = owned_path,
-        .inode = inode,
+        .inode = stat.inode,
+        .len = stat.size,
     };
     try self.files.append(allocator, file_meta);
     return self.files.items.len - 1;
 }
 
-pub fn discard(self: *FileStore, index: usize) void {
+pub fn unlink(self: *FileStore, disk: Disk, index: usize) void {
     const meta = self.files.items[index];
+    if (disk.vtable.inspect != null) return meta.refresh(disk);
     meta.deleted = true;
-    meta.stale = false;
     meta.len = 0;
 }
 
-/// Resolve an existing file or rediscover it after a crash. A rolled-back
-/// deletion revives the tombstone so the original timestamps survive.
-/// Disk.stat can suspend. A second opener may have cached the same path
-/// by the time we return, so look again before allocating a new identity.
+/// The caller holds a lease or reservation on this path. After a crash
+/// the disk determines which identity and attributes survived.
 pub fn discover(backend: *Backend, path: []const u8) disk_module.DiskError!?usize {
     const store = backend.fileStore();
-    const cached = store.find(backend.disk, path) orelse store.staleTombstone(path);
-    if (cached) |index| {
-        if (!store.files.items[index].stale) return index;
-    }
+    if (store.find(backend.disk, path)) |index| return index;
     const stat = backend.disk.stat(.{ .path = path }) catch |err| switch (err) {
-        error.FileNotFound, error.DiskUnavailable => {
-            if (cached) |index| store.discard(index);
-            return null;
-        },
+        error.FileNotFound, error.DiskUnavailable => return null,
         else => return err,
     };
-    const index = cached orelse store.find(backend.disk, path) orelse try store.create(backend.allocator, path);
+    if (store.find(backend.disk, path)) |index| return index;
+    const index = store.staleEntry(path) orelse try store.create(backend.allocator, path, stat);
     const meta = store.files.items[index];
     meta.stale = false;
     meta.deleted = false;
+    meta.unlinked = false;
     meta.len = stat.size;
     meta.inode = stat.inode;
     meta.refresh(backend.disk);

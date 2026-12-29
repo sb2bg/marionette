@@ -31,7 +31,9 @@ pub const disk_semantic_contract: DiskSemanticContract = .portable_v2;
 /// a seeded sector boundary.
 /// Revision 7 commits namespace prerequisites with a synced rename and
 /// timestamps files using the storage domain's real clock.
-pub const disk_semantic_version: u32 = 7;
+/// Revision 8 publishes complete file and socket identities, keeps open
+/// inodes across unlink and replacement, and resumes listings by name.
+pub const disk_semantic_version: u32 = 8;
 
 /// Errors shared by every disk implementation and control operation.
 pub const DiskError = error{
@@ -107,10 +109,10 @@ pub const DiskFaultOptions = struct {
     crash_reordered_write_rate: env_module.BuggifyRate = .never(),
     /// Per-pending-metadata chance a directory operation rolls back at a crash.
     crash_lost_metadata_rate: env_module.BuggifyRate = .never(),
-    /// Space for file data, or null for unlimited. Usage is every visible
-    /// file's logical size rounded up to whole sectors, unsynced data
-    /// included, so a sparse `setLength` extension counts as used. A write
-    /// that would grow usage past this fails with `error.NoSpaceLeft`.
+    /// Space for file data, or null for unlimited. Each named or still-open
+    /// file uses its logical size rounded up to whole sectors, including
+    /// unsynced data and sparse extensions. A write that would grow usage
+    /// past this fails with `error.NoSpaceLeft`.
     capacity_bytes: ?u64 = null,
 
     /// These options with every crash-time rate replaced by `profile`'s.
@@ -198,7 +200,17 @@ pub const Disk = struct {
     /// Non-suspending simulator metadata view of a file or directory by inode.
     /// Host adapters leave it absent. Paths are borrowed only until the next
     /// disk mutation.
-    pub const Snapshot = struct { path: []const u8, inode: u64, size: u64, mtime_ns: u64, atime_ns: u64 = 0, mode: ?u32 = null };
+    pub const Snapshot = struct {
+        path: []const u8,
+        inode: u64,
+        size: u64,
+        mtime_ns: u64,
+        atime_ns: u64 = 0,
+        mode: ?u32 = null,
+        /// An open file can outlive its last name. Its path is then only
+        /// the label used for disk events.
+        linked: bool = true,
+    };
     pub const VTable = struct {
         inspect: ?*const fn (*anyopaque, u64) ?Snapshot = null,
         read: *const fn (*anyopaque, Read) DiskError!void,
@@ -508,6 +520,19 @@ pub const DiskDirEntry = struct {
     kind: DiskDirEntryKind,
     inode: u64,
 };
+
+/// Reserve the list slot before copying the name. The caller's cleanup
+/// can only free names that already belong to the list.
+pub fn appendDirEntry(
+    entries: *std.ArrayList(DiskDirEntry),
+    allocator: std.mem.Allocator,
+    name: []const u8,
+    kind: DiskDirEntryKind,
+    inode: u64,
+) std.mem.Allocator.Error!void {
+    try entries.ensureUnusedCapacity(allocator, 1);
+    entries.appendAssumeCapacity(.{ .name = try allocator.dupe(u8, name), .kind = kind, .inode = inode });
+}
 
 pub const DiskDirList = struct {
     allocator: std.mem.Allocator,

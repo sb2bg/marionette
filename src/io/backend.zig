@@ -573,7 +573,6 @@ pub const Backend = struct {
     pub const closeProgramHandles = descriptors.closeProgramHandles;
     pub const retireFileHandle = descriptors.retireFileHandle;
     pub const pipeEnd = descriptors.pipeEnd;
-    pub const closeFileHandlesForIndex = descriptors.closeFileHandlesForIndex;
     pub const retireNetHandle = descriptors.retireNetHandle;
     pub const retireClosedNetHandleIfIdle = descriptors.retireClosedNetHandleIfIdle;
 
@@ -920,17 +919,6 @@ pub const Backend = struct {
         return false;
     }
 
-    pub fn discardFileIdentity(self: *Backend, index: usize) void {
-        if (self.process_registry) |registry| {
-            // File indices name entries of one domain's file store; another
-            // domain's same index is an unrelated file.
-            for (registry.backends) |*backend| {
-                if (backend.domainStorage() == self.domainStorage()) backend.closeFileHandlesForIndex(index);
-            }
-        } else self.closeFileHandlesForIndex(index);
-        self.fileStore().discard(index);
-    }
-
     pub fn nowTimestamp(self: *const Backend) Io.Timestamp {
         return Io.Timestamp.fromNanoseconds(self.world.storageTimestamp(self.storage_domain_id));
     }
@@ -1016,6 +1004,9 @@ pub const Backend = struct {
     ) (std.mem.Allocator.Error || error{ WouldBlock, Canceled })!Io.File {
         try self.fileLockRegistry().acquire(self, self.task_runtime, file_index, lock, lock_nonblocking);
         errdefer self.fileLockRegistry().release(self.task_runtime, file_index, lock);
+        const file_io = self.fileStore().files.items[file_index].fileIo(self.disk);
+        try file_io.retain();
+        errdefer file_io.release();
         const file_state = try self.allocator.create(FileState);
         errdefer self.allocator.destroy(file_state);
         file_state.* = .{

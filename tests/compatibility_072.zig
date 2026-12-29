@@ -53,7 +53,18 @@ const App = struct {
 };
 
 fn fixture(comptime name: []const u8, actual: []const u8) !void {
-    try std.testing.expectEqualStrings(@embedFile("fixtures/0.13.0/" ++ name), actual);
+    // These workloads exercise none of the revision 8 fixes. Compare the
+    // complete artifacts with the pinned release after changing only its
+    // disk revision, including both compact and pretty JSON.
+    const allocator = std.testing.allocator;
+    const previous = @embedFile("fixtures/0.13.0/" ++ name);
+    const trace = try std.mem.replaceOwned(u8, allocator, previous, "contract=portable_v2 version=7", "contract=portable_v2 version=8");
+    defer allocator.free(trace);
+    const compact = try std.mem.replaceOwned(u8, allocator, trace, "\"disk_version\":7", "\"disk_version\":8");
+    defer allocator.free(compact);
+    const current = try std.mem.replaceOwned(u8, allocator, compact, "\"disk_version\": 7", "\"disk_version\": 8");
+    defer allocator.free(current);
+    try std.testing.expectEqualStrings(current, actual);
 }
 
 fn compareArtifacts(comptime name: []const u8, report: *const mar.RunReport) !void {

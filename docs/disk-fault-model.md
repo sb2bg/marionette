@@ -7,7 +7,7 @@ capability underneath that backend.
 
 ## Portable v2
 
-The current contract is `portable_v2`, model revision `7`. Its constants are
+The current contract is `portable_v2`, model revision `8`. Its constants are
 `mar.disk_semantic_contract` and `mar.disk_semantic_version`. Each simulated
 disk records a `disk.model` event containing the contract, version, sector
 size, tear model, reorder model, and lifecycle policy
@@ -73,8 +73,10 @@ stat the directory they opened rather than whatever their path now names.
 Revision 6 damages every byte of a corrupt sector and tears a torn write at a
 seeded sector boundary. Revision 7 preserves the earlier moves needed
 by a synced rename, reports accepted prefixes on partial writes, and
-timestamps files on the storage domain's real clock. Earlier capsules
-replay on their original pinned builds.
+timestamps files on the storage domain's real clock. Revision 8 fixes
+concurrent file and Unix socket creation, preserves open files across unlink
+and replacement, and orders directory iteration by name. Replay earlier
+capsules on their original pinned builds.
 
 ### Crash outcomes
 
@@ -216,6 +218,19 @@ restores a file into a directory it keeps removed, or moves one back into it.
 Changes made after the removal, in a directory recreated at the same path, still
 need that directory's own sync.
 
+An open file handle keeps its inode when another process deletes its name
+or renames a replacement over it. The old handle reports zero links and
+`realPath` returns `FileNotFound`. Reads, writes, truncation, metadata
+changes and file sync still act on the old inode. If a crash rolls back the
+removal, data synced through that handle survives with the restored file.
+An unlinked inode counts toward disk capacity until its last handle closes,
+even after a directory sync makes the removal durable.
+
+Simulated `std.Io` directory readers resume after the last name returned,
+in bytewise order. Deleting entries already returned leaves the remaining
+entries reachable. A name added before the cursor appears on the next
+iteration after reset.
+
 A handle names the directory it opened, not its path. Once that directory is
 removed, nothing resolves by name through the handle (`FileNotFound`), it lists
 no entries, and setting its permissions or times, or syncing it, succeeds
@@ -246,8 +261,7 @@ that prefix and advances the streaming cursor. A subsequent write with no
 room for progress returns `NoSpaceLeft`.
 
 A directory handle stats the directory it opened. If that directory is
-removed and its path reused, the handle reports `AccessDenied`, as a deleted
-file's handle does, rather than the replacement.
+removed and its path reused, the old handle reports `AccessDenied`.
 
 ## Faults
 

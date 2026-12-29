@@ -431,6 +431,9 @@ fn deinitHandleState(self: *Backend, state: HandleEntry.State) void {
         },
         .file => |file_state| {
             self.releaseFileLock(file_state);
+            if (file_state.target == .file) {
+                self.fileStore().files.items[file_state.target.file].fileIo(self.disk).release();
+            }
             file_state.deinit(self.allocator);
         },
         .pipe => |end| pipe_ops.destroyEnd(self.allocator, end),
@@ -509,25 +512,6 @@ pub fn pipeEnd(self: *Backend, handle: Io.File.Handle) ?*pipe_module.End {
         .listener, .connection, .file => null,
         .pipe => |end| end,
     };
-}
-
-pub fn closeFileHandlesForIndex(self: *Backend, file_index: usize) void {
-    var index: usize = 0;
-    while (index < self.resources.handles.items.len) {
-        switch (self.resources.handles.items[index].state) {
-            .file => |file_state| {
-                switch (file_state.target) {
-                    .file => |target_index| if (target_index == file_index) {
-                        retireHandleAt(self, index);
-                        continue;
-                    },
-                    .directory => {},
-                }
-            },
-            .listener, .connection, .pipe => {},
-        }
-        index += 1;
-    }
 }
 
 pub fn retireNetHandle(self: *Backend, handle: SocketHandle) void {

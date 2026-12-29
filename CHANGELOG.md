@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.13.1 - Unreleased
+
+- **Concurrent creation.** Unrelated lookups could make a file creation
+  fail or a Unix socket refuse connections. Listings now report the real
+  inode and kind throughout creation. A concurrent `readLink` or socket
+  parent lookup can no longer create a second lock identity for one file.
+  Locks also follow a rename over a destination cached before a crash.
+  Thanks to Joshua Li and [Big Pile of Zig](https://github.com/joshuarli/big-pile-of-zig/pull/147)
+  for the initial fix, reproductions and the two filesystem reports below.
+- **Open files.** Deleting or replacing a name leaves existing handles
+  attached to the original inode. They share its contents and can sync
+  them even after the name is reused. The old file occupies disk space
+  until its last close.
+- **Directory iteration.** Readers resume in bytewise name order. Removing
+  entries already returned no longer skips their neighbors. A failed
+  allocation while building a listing releases every copied name.
+- **Breaking change to disk replay.** Disk revision 8 covers the corrected
+  file operations and iteration order. Use the original pinned build for
+  revision 7 capsules. New runs use revision 8 by default.
+
 ## v0.13.0 - 2026-12-17
 
 - **Experimental UDP.** Set `.network.udp = .{}` on a simulated network

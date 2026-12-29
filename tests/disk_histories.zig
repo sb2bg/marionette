@@ -192,7 +192,7 @@ test "cross-directory rename chains retain exactly the last fully synced destina
     }
 }
 
-const FileOp = enum { left, right, positional, shrink, grow, rename };
+const FileOp = enum { left, right, positional, shrink, grow, rename, unlink, replace };
 const Contents = struct {
     bytes: [8]u8 = @splat(0),
     len: usize = 0,
@@ -205,11 +205,12 @@ const Contents = struct {
     }
 };
 
-// Independent open descriptions must retain separate offsets across a
-// truncate or rename. Close either one at the boundary, then probe the
-// surviving offset and verify the bytes via a fresh lookup.
+// Probe the surviving offset after closing either description. A fresh
+// lookup must see the same bytes until an unlink or replacement separates
+// the name from the original inode.
 fn checkOpenFiles(io: std.Io, dir: std.Io.Dir, steps: []const FileOp, close_left: bool) !Contents {
     var name: usize = 0;
+    var linked = true;
     const left = try dir.createFile(io, paths[name], .{ .read = true });
     defer dir.deleteFile(io, paths[name]) catch unreachable;
     var left_open = true;
@@ -227,6 +228,15 @@ fn checkOpenFiles(io: std.Io, dir: std.Io.Dir, steps: []const FileOp, close_left
             try dir.rename(paths[name], dir, paths[1 - name], io);
             name = 1 - name;
         },
+        .unlink, .replace => {
+            if (step == .unlink) try dir.deleteFile(io, paths[name]);
+            const fresh = if (step == .unlink) name else 1 - name;
+            const replacement = try dir.createFile(io, paths[fresh], .{ .exclusive = true });
+            defer replacement.close(io);
+            try replacement.writeStreamingAll(io, "new");
+            if (step == .replace) try dir.rename(paths[fresh], dir, paths[name], io);
+            linked = false;
+        },
     };
     if (close_left) {
         left.close(io);
@@ -240,18 +250,24 @@ fn checkOpenFiles(io: std.Io, dir: std.Io.Dir, steps: []const FileOp, close_left
     const result = try Contents.read(io, survivor);
     const reopened = try dir.openFile(io, paths[name], .{});
     defer reopened.close(io);
-    try t.expectEqualDeep(result, try Contents.read(io, reopened));
+    const current = try Contents.read(io, reopened);
+    if (linked) {
+        try t.expectEqualDeep(result, current);
+    } else {
+        try t.expectEqual(0, (try survivor.stat(io)).nlink);
+        try t.expectEqualStrings("new", current.bytes[0..current.len]);
+    }
     return result;
 }
 
-test "open file offsets and bytes match native std.Io across renames, truncations and closes" {
+test "open file offsets and bytes match native std.Io across renames, replacements and unlinks" {
     switch (@import("builtin").os.tag) {
         .linux, .macos => {},
         else => return error.SkipZigTest,
     }
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var cases = try mar.testing.Histories(FileOp, 3).init(&.{ .left, .right, .positional, .shrink, .grow, .rename }, .{});
+    var cases = try mar.testing.Histories(FileOp, 3).init(std.enums.values(FileOp), .{});
     while (cases.next()) |case| {
         for ([_]bool{ false, true }) |close_left| {
             errdefer {

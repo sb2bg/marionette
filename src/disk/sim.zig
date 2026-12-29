@@ -66,6 +66,13 @@ pub const SimDisk = struct {
         }
     };
 
+    /// While unlink or replacement can still roll back, its undo record
+    /// owns the file. Once durable, only open descriptions need its media.
+    const OpenInode = struct {
+        count: usize = 0,
+        detached: ?File = null,
+    };
+
     const Sector = struct {
         index: u64,
         bytes: []u8,
@@ -161,6 +168,14 @@ pub const SimDisk = struct {
                 self.* = undefined;
             }
         };
+
+        fn removedFile(self: *PendingMetadata) ?*?File {
+            return switch (self.kind) {
+                .delete => &self.kind.delete,
+                .rename => &self.kind.rename.replaced,
+                else => null,
+            };
+        }
 
         fn deinit(self: *PendingMetadata, allocator: std.mem.Allocator) void {
             allocator.free(self.dir);
@@ -688,6 +703,7 @@ pub const SimDisk = struct {
     options: ResolvedOptions,
     faults: DiskFaultOptions = .{},
     files: std.ArrayList(File) = .empty,
+    open_inodes: std.AutoHashMapUnmanaged(u64, OpenInode) = .empty,
     directories: std.ArrayList(Directory) = .empty,
     pending_writes: std.ArrayList(PendingWrite) = .empty,
     pending_metadata: std.ArrayList(PendingMetadata) = .empty,
@@ -779,6 +795,75 @@ pub const SimDisk = struct {
         return .{ .ptr = self, .vtable = &disk_vtable };
     }
 
+    /// The std.Io adapter keeps pathname operations on Disk and addresses
+    /// open files by inode. A copy can cross a suspension point safely.
+    pub const FileIo = struct {
+        disk: Disk,
+        inode: u64,
+
+        pub fn retain(io: FileIo) std.mem.Allocator.Error!void {
+            const sim = fromDisk(io.disk) orelse return;
+            const result = try sim.open_inodes.getOrPut(sim.world.allocator, io.inode);
+            if (!result.found_existing) result.value_ptr.* = .{};
+            result.value_ptr.count += 1;
+        }
+
+        pub fn release(io: FileIo) void {
+            const sim = fromDisk(io.disk) orelse return;
+            const entry = sim.open_inodes.getPtr(io.inode).?;
+            entry.count -= 1;
+            if (entry.count != 0) return;
+            if (entry.detached) |*file| {
+                sim.dropPendingWritesFor(file.id);
+                file.deinit(sim.world.allocator);
+            }
+            _ = sim.open_inodes.remove(io.inode);
+        }
+
+        pub fn read(io: FileIo, options: Disk.Read) DiskError!void {
+            if (fromDisk(io.disk)) |sim| return sim.read(options, io.inode);
+            return io.disk.read(options);
+        }
+
+        pub fn write(io: FileIo, options: Disk.Write) DiskError!void {
+            if (fromDisk(io.disk)) |sim| return sim.write(options, io.inode);
+            return io.disk.write(options);
+        }
+
+        pub fn sync(io: FileIo, options: Disk.Sync) DiskError!void {
+            if (fromDisk(io.disk)) |sim| return sim.sync(options, io.inode);
+            return io.disk.sync(options);
+        }
+
+        pub fn setLength(io: FileIo, options: Disk.SetLength) DiskError!void {
+            if (fromDisk(io.disk)) |sim| return sim.setLength(options, io.inode);
+            return io.disk.setLength(options);
+        }
+
+        pub fn setTimes(io: FileIo, options: Disk.SetTimes) DiskError!void {
+            if (fromDisk(io.disk)) |sim| return sim.setTimes(options, io.inode);
+            return io.disk.setTimes(options);
+        }
+
+        pub fn setMode(io: FileIo, options: Disk.SetMode) DiskError!void {
+            if (fromDisk(io.disk)) |sim| return sim.setMode(options, io.inode);
+            return io.disk.setMode(options);
+        }
+    };
+
+    /// A pathname socket must acquire its kind on the same tick as its
+    /// directory entry. No task can run between creation and this lookup.
+    pub fn createSocketFile(handle: Disk, path: []const u8) DiskError!Disk.StatResult {
+        try handle.write(.{ .path = path, .offset = 0, .bytes = &.{} });
+        const sim = fromDisk(handle) orelse return handle.stat(.{ .path = path });
+        const file = sim.findFile(path) orelse return error.FileNotFound;
+        return .{ .inode = file.inode, .size = sim.visibleLengthOf(file) };
+    }
+
+    fn fromDisk(handle: Disk) ?*Self {
+        return if (handle.vtable == &disk_vtable) fromOpaque(handle.ptr) else null;
+    }
+
     /// Return the harness-facing fault and crash control handle.
     pub fn control(self: *Self) DiskControl {
         return .{ .ptr = self, .vtable = &control_vtable };
@@ -804,6 +889,11 @@ pub const SimDisk = struct {
     pub fn deinit(self: *Self) void {
         for (self.files.items) |*file| file.deinit(self.world.allocator);
         self.files.deinit(self.world.allocator);
+        var opened = self.open_inodes.valueIterator();
+        while (opened.next()) |entry| {
+            if (entry.detached) |*file| file.deinit(self.world.allocator);
+        }
+        self.open_inodes.deinit(self.world.allocator);
         for (self.directories.items) |*directory| directory.deinit(self.world.allocator);
         self.directories.deinit(self.world.allocator);
         for (self.pending_writes.items) |*pending| pending.deinit(self.world.allocator);
@@ -857,7 +947,7 @@ pub const SimDisk = struct {
         });
     }
 
-    fn read(self: *Self, options: Read) DiskError!void {
+    fn read(self: *Self, options: Read, inode: ?u64) DiskError!void {
         try self.validatePath(options.path);
         try self.validateRange(options.offset, options.buffer.len);
         try self.beginOp();
@@ -884,7 +974,7 @@ pub const SimDisk = struct {
         @memset(options.buffer, 0);
 
         var damaged = false;
-        if (self.findFile(options.path)) |file| {
+        if (try self.resolveFile(options.path, inode)) |file| {
             try self.readSectors(file, options.offset, options.buffer);
             self.overlayPendingWrites(file.id, options.offset, options.buffer);
             damaged = self.damageCorruptSectors(file, options.offset, options.buffer);
@@ -910,14 +1000,14 @@ pub const SimDisk = struct {
         );
     }
 
-    fn write(self: *Self, options: Write) DiskError!void {
+    fn write(self: *Self, options: Write, inode: ?u64) DiskError!void {
         try self.validatePath(options.path);
         try self.validateRange(options.offset, options.bytes.len);
         try self.beginOp();
 
         const op_id = self.consumeOpId();
         const latency_ns = try self.advanceLatency();
-        if (self.findDirectory(options.path) != null) {
+        if (inode == null and self.findDirectory(options.path) != null) {
             try self.recordRangeOp(
                 "disk.write",
                 op_id,
@@ -931,7 +1021,8 @@ pub const SimDisk = struct {
         }
         // Before the error roll, so a full disk consumes no decision.
         const written_end = options.logical_len orelse (endOffset(options.offset, options.bytes.len) catch std.math.maxInt(u64));
-        if (!self.hasSpaceFor(options.path, @max(written_end, options.reserve_len orelse 0))) {
+        const file = try self.resolveFile(options.path, inode);
+        if (!self.hasSpaceFor(file, @max(written_end, options.reserve_len orelse 0))) {
             try self.recordRangeOp(
                 "disk.write",
                 op_id,
@@ -956,7 +1047,7 @@ pub const SimDisk = struct {
             return error.WriteError;
         }
 
-        try self.appendWrite(op_id, options);
+        try self.appendWrite(op_id, options, file);
 
         try self.recordRangeOp(
             "disk.write",
@@ -969,14 +1060,14 @@ pub const SimDisk = struct {
         );
     }
 
-    fn sync(self: *Self, options: Sync) DiskError!void {
+    fn sync(self: *Self, options: Sync, inode: ?u64) DiskError!void {
         try self.validatePath(options.path);
         try self.beginOp();
 
         const op_id = self.consumeOpId();
         const latency_ns = try self.advanceLatency();
-        const committed = if (self.findFile(options.path)) |file|
-            try self.commitPendingWrites(file.id)
+        const committed = if (try self.resolveFile(options.path, inode)) |file|
+            try self.commitPendingWrites(file)
         else
             0;
 
@@ -1069,7 +1160,7 @@ pub const SimDisk = struct {
         try self.recordPathOp("disk.create_dir", op_id, options.path, "ok", latency_ns);
     }
 
-    fn setTimes(self: *Self, options: Disk.SetTimes) DiskError!void {
+    fn setTimes(self: *Self, options: Disk.SetTimes, inode: ?u64) DiskError!void {
         try validateLogicalPath(options.path, .directory);
         try self.beginOp();
 
@@ -1078,10 +1169,10 @@ pub const SimDisk = struct {
         if (std.mem.eql(u8, options.path, ".")) {
             if (options.access_ns) |time| self.root_atime_ns = time;
             if (options.modify_ns) |time| self.root_mtime_ns = time;
-        } else if (self.findDirectory(options.path)) |directory| {
+        } else if (if (inode == null) self.findDirectory(options.path) else null) |directory| {
             if (options.access_ns) |time| directory.atime_ns = time;
             if (options.modify_ns) |time| directory.mtime_ns = time;
-        } else if (self.findFile(options.path)) |file| {
+        } else if (try self.resolveFile(options.path, inode)) |file| {
             // Times are observable attributes of the identity, retained
             // across a crash; they are not pending data.
             if (options.access_ns) |time| file.atime_ns = time;
@@ -1101,7 +1192,7 @@ pub const SimDisk = struct {
         });
     }
 
-    fn setMode(self: *Self, options: Disk.SetMode) DiskError!void {
+    fn setMode(self: *Self, options: Disk.SetMode, inode: ?u64) DiskError!void {
         try validateLogicalPath(options.path, .directory);
         try self.beginOp();
 
@@ -1109,9 +1200,9 @@ pub const SimDisk = struct {
         const latency_ns = try self.advanceLatency();
         if (std.mem.eql(u8, options.path, ".")) {
             self.root_mode = options.mode;
-        } else if (self.findDirectory(options.path)) |directory| {
+        } else if (if (inode == null) self.findDirectory(options.path) else null) |directory| {
             directory.mode = options.mode;
-        } else if (self.findFile(options.path)) |file| {
+        } else if (try self.resolveFile(options.path, inode)) |file| {
             file.mode = options.mode;
         } else {
             try self.recordPathOp("disk.set_mode", op_id, options.path, "not_found", latency_ns);
@@ -1214,19 +1305,11 @@ pub const SimDisk = struct {
         }
         for (self.directories.items) |directory| {
             const name = directChildName(options.path, directory.path) orelse continue;
-            try entries.append(options.allocator, .{
-                .name = try options.allocator.dupe(u8, name),
-                .kind = .directory,
-                .inode = directoryInode(directory.id),
-            });
+            try model.appendDirEntry(&entries, options.allocator, name, .directory, directoryInode(directory.id));
         }
         for (self.files.items) |file| {
             const name = directChildName(options.path, file.path) orelse continue;
-            try entries.append(options.allocator, .{
-                .name = try options.allocator.dupe(u8, name),
-                .kind = .file,
-                .inode = file.inode,
-            });
+            try model.appendDirEntry(&entries, options.allocator, name, .file, file.inode);
         }
         try self.recordPathOp("disk.read_dir", op_id, options.path, "ok", latency_ns);
         return .{
@@ -1303,18 +1386,18 @@ pub const SimDisk = struct {
 
     /// A length change is pending data on the file's identity, like a
     /// write: it becomes durable with a file sync, and a crash can lose it.
-    fn setLength(self: *Self, options: Disk.SetLength) DiskError!void {
+    fn setLength(self: *Self, options: Disk.SetLength, inode: ?u64) DiskError!void {
         try self.validatePath(options.path);
         try self.beginOp();
 
         const op_id = self.consumeOpId();
         const latency_ns = try self.advanceLatency();
-        const visible_len = self.visibleLength(options.path) orelse {
+        const file = try self.resolveFile(options.path, inode) orelse {
             try self.recordMetadataOp("disk.set_length", op_id, options.path, options.len, "not_found", latency_ns);
             return error.FileNotFound;
         };
         // Extension allocates like a write does, so it obeys the same limit.
-        if (!self.hasSpaceFor(options.path, options.len)) {
+        if (!self.hasSpaceFor(file, options.len)) {
             try self.recordMetadataOp("disk.set_length", op_id, options.path, options.len, "no_space", latency_ns);
             return error.NoSpaceLeft;
         }
@@ -1325,8 +1408,7 @@ pub const SimDisk = struct {
         try self.pending_writes.ensureUnusedCapacity(self.world.allocator, 1);
         try self.recordMetadataOp("disk.set_length", op_id, options.path, options.len, "ok", latency_ns);
 
-        const file = self.findFile(options.path).?;
-        if (visible_len != options.len) file.mtime_ns = self.timestamp();
+        if (self.visibleLengthOf(file) != options.len) file.mtime_ns = self.timestamp();
         self.pending_writes.appendAssumeCapacity(.{
             .op_id = op_id,
             .file_id = file.id,
@@ -1781,6 +1863,33 @@ pub const SimDisk = struct {
         return fired;
     }
 
+    /// Resolve after disk latency, when the file may have changed names
+    /// or moved into or out of the namespace undo log. A missing inode
+    /// must never fall back to a replacement at the same path.
+    fn resolveFile(self: *Self, path: []const u8, inode: ?u64) DiskError!?*File {
+        const id = inode orelse return self.findFile(path);
+        return self.findLinked(id) orelse self.findUnlinked(id) orelse error.FileNotFound;
+    }
+
+    fn findLinked(self: *Self, inode: u64) ?*File {
+        for (self.files.items) |*file| {
+            if (file.inode == inode) return file;
+        }
+        return null;
+    }
+
+    fn findUnlinked(self: *Self, inode: u64) ?*File {
+        const open = self.open_inodes.getPtr(inode) orelse return null;
+        if (open.detached) |*file| return file;
+        for (self.pending_metadata.items) |*pending| {
+            const removed = pending.removedFile() orelse continue;
+            if (removed.*) |*file| {
+                if (file.inode == inode) return file;
+            }
+        }
+        return null;
+    }
+
     fn findFile(self: *Self, path: []const u8) ?*File {
         for (self.files.items) |*file| {
             if (std.mem.eql(u8, file.path, path)) return file;
@@ -1860,7 +1969,7 @@ pub const SimDisk = struct {
     /// Record a write against the identity at `path`, creating the identity
     /// first when the path has none. An empty write only creates. Every
     /// allocation precedes the first state change.
-    fn appendWrite(self: *Self, op_id: u64, options: Write) DiskError!void {
+    fn appendWrite(self: *Self, op_id: u64, options: Write, existing: ?*File) DiskError!void {
         var pending: ?PendingWrite = null;
         errdefer if (pending) |*owned| owned.deinit(self.world.allocator);
         if (options.bytes.len != 0 or options.logical_len != null) {
@@ -1880,7 +1989,7 @@ pub const SimDisk = struct {
             };
         }
 
-        const file = self.findFile(options.path) orelse try self.createFileIdentity(op_id, options.path);
+        const file = existing orelse try self.createFileIdentity(op_id, options.path);
         if (options.bytes.len != 0) file.mtime_ns = self.timestamp();
         if (pending) |*owned| {
             owned.file_id = file.id;
@@ -1904,8 +2013,8 @@ pub const SimDisk = struct {
     }
 
     /// File sync: make the identity's pending data durable, in order.
-    fn commitPendingWrites(self: *Self, file_id: FileId) DiskError!u64 {
-        const file = self.findFileById(file_id) orelse return 0;
+    fn commitPendingWrites(self: *Self, file: *File) DiskError!u64 {
+        const file_id = file.id;
         var committed: u64 = 0;
         var index: usize = 0;
         while (index < self.pending_writes.items.len) {
@@ -1961,7 +2070,7 @@ pub const SimDisk = struct {
     /// identity to its source. Retire those undo records with it, including
     /// any overwritten target. Leave later operations and file data pending.
     /// `next` is the slot just vacated by `record` in the ordered log.
-    fn commitMetadataRecord(self: *Self, record: *const PendingMetadata, next: *usize) u64 {
+    fn commitMetadataRecord(self: *Self, record: *PendingMetadata, next: *usize) u64 {
         self.markMetadataDurable(record);
         const id = switch (record.kind) {
             .rename => |move| move.file_id,
@@ -2038,7 +2147,16 @@ pub const SimDisk = struct {
         self.pending_metadata.clearRetainingCapacity();
     }
 
-    fn markMetadataDurable(self: *Self, pending: *const PendingMetadata) void {
+    fn markMetadataDurable(self: *Self, pending: *PendingMetadata) void {
+        if (pending.removedFile()) |removed| {
+            if (removed.*) |file| {
+                if (self.open_inodes.getPtr(file.inode)) |open| {
+                    // Transfer ownership without allocating during sync.
+                    open.detached = file;
+                    removed.* = null;
+                } else self.dropPendingWritesFor(file.id);
+            }
+        }
         switch (pending.kind) {
             .create => |id| {
                 if (self.findFileById(id)) |file| file.metadata_durable = true;
@@ -2048,13 +2166,9 @@ pub const SimDisk = struct {
                     self.directories.items[index].metadata_durable = true;
                 }
             },
-            // A durable unlink means the identity can never return, so its
-            // pending data has nowhere to land.
-            .delete => |deleted| if (deleted) |file| self.dropPendingWritesFor(file.id),
-            .delete_dir => {},
+            .delete, .delete_dir => {},
             .rename => |rename_undo| {
                 if (self.findFileById(rename_undo.file_id)) |file| file.metadata_durable = true;
-                if (rename_undo.replaced) |file| self.dropPendingWritesFor(file.id);
             },
         }
     }
@@ -2270,10 +2384,10 @@ pub const SimDisk = struct {
         return false;
     }
 
-    /// Whether growing `path` to `new_len` fits the capacity limit.
-    fn hasSpaceFor(self: *Self, path: []const u8, new_len: u64) bool {
+    /// Whether growing an existing or new file fits the capacity limit.
+    fn hasSpaceFor(self: *Self, existing: ?*File, new_len: u64) bool {
         const capacity = self.faults.capacity_bytes orelse return true;
-        const old_len = self.visibleLength(path) orelse 0;
+        const old_len = if (existing) |file| self.visibleLengthOf(file) else 0;
         if (new_len <= old_len) return true;
         const growth = self.allocatedSize(new_len) - self.allocatedSize(old_len);
         return self.usedBytes() +| growth <= capacity;
@@ -2283,6 +2397,17 @@ pub const SimDisk = struct {
         var used: u64 = 0;
         for (self.files.items) |*file| {
             used +|= self.allocatedSize(self.visibleLengthOf(file));
+        }
+        // Removed files still occupy space until their last close.
+        for (self.pending_metadata.items) |*pending| {
+            const removed = pending.removedFile() orelse continue;
+            if (removed.*) |*file| {
+                if (self.open_inodes.contains(file.inode)) used +|= self.allocatedSize(self.visibleLengthOf(file));
+            }
+        }
+        var opened = self.open_inodes.valueIterator();
+        while (opened.next()) |entry| {
+            if (entry.detached) |*file| used +|= self.allocatedSize(self.visibleLengthOf(file));
         }
         return used;
     }
@@ -2559,30 +2684,29 @@ pub const SimDisk = struct {
     }
 
     fn inspectFile(self: *Self, inode: u64) ?Disk.Snapshot {
-        for (self.files.items) |*file| {
-            if (file.inode != inode) continue;
-            return .{
-                .path = file.path,
-                .inode = inode,
-                .size = self.visibleLengthOf(file),
-                .mtime_ns = file.mtime_ns,
-                .atime_ns = file.atime_ns,
-                .mode = file.mode,
-            };
-        }
-        return null;
+        const linked = self.findLinked(inode);
+        const file = linked orelse self.findUnlinked(inode) orelse return null;
+        return .{
+            .path = file.path,
+            .inode = inode,
+            .size = self.visibleLengthOf(file),
+            .mtime_ns = file.mtime_ns,
+            .atime_ns = file.atime_ns,
+            .mode = file.mode,
+            .linked = linked != null,
+        };
     }
 
     fn diskRead(ptr: *anyopaque, options: Disk.Read) DiskError!void {
-        try fromOpaque(ptr).read(options);
+        try fromOpaque(ptr).read(options, null);
     }
 
     fn diskWrite(ptr: *anyopaque, options: Disk.Write) DiskError!void {
-        try fromOpaque(ptr).write(options);
+        try fromOpaque(ptr).write(options, null);
     }
 
     fn diskSync(ptr: *anyopaque, options: Disk.Sync) DiskError!void {
-        try fromOpaque(ptr).sync(options);
+        try fromOpaque(ptr).sync(options, null);
     }
 
     fn diskSyncDir(ptr: *anyopaque, options: Disk.SyncDir) DiskError!void {
@@ -2590,7 +2714,7 @@ pub const SimDisk = struct {
     }
 
     fn diskSetTimes(ptr: *anyopaque, options: Disk.SetTimes) DiskError!void {
-        try fromOpaque(ptr).setTimes(options);
+        try fromOpaque(ptr).setTimes(options, null);
     }
 
     fn diskDeleteDir(ptr: *anyopaque, options: Disk.DeleteDir) DiskError!void {
@@ -2598,7 +2722,7 @@ pub const SimDisk = struct {
     }
 
     fn diskSetMode(ptr: *anyopaque, options: Disk.SetMode) DiskError!void {
-        try fromOpaque(ptr).setMode(options);
+        try fromOpaque(ptr).setMode(options, null);
     }
 
     fn diskStat(ptr: *anyopaque, options: Disk.Stat) DiskError!Disk.StatResult {
@@ -2610,7 +2734,7 @@ pub const SimDisk = struct {
     }
 
     fn diskSetLength(ptr: *anyopaque, options: Disk.SetLength) DiskError!void {
-        try fromOpaque(ptr).setLength(options);
+        try fromOpaque(ptr).setLength(options, null);
     }
 
     fn diskDelete(ptr: *anyopaque, options: Disk.Delete) DiskError!void {

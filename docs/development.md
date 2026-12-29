@@ -59,9 +59,9 @@ until Ochi builds again. The previous pin was
 ## Compatibility Fixtures
 
 `tests/compatibility_072.zig` compares lifecycle and reduction traces, tapes,
-capsules and manifests with the current versioned fixtures. It also checks
-the documented differences from older releases. See
-`tests/fixtures/0.13.0/README.md` for the revision 7 transition.
+capsules and manifests against the pinned 0.13.0 fixtures. Those scenarios
+change only in the disk revision field for 0.13.1. The test also checks the
+documented differences between older releases.
 
 ## Campaign Validation
 

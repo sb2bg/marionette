@@ -40,7 +40,7 @@ test "disk: trace names the portable v2 semantic contract" {
         disk_model.DiskSemanticContract.portable_v2,
         disk_model.disk_semantic_contract,
     );
-    try std.testing.expectEqual(@as(u32, 7), disk_model.disk_semantic_version);
+    try std.testing.expectEqual(@as(u32, 8), disk_model.disk_semantic_version);
 
     var world = try World.init(std.testing.allocator, .{ .seed = 1234 });
     defer world.deinit();
@@ -50,7 +50,7 @@ test "disk: trace names the portable v2 semantic contract" {
     try std.testing.expect(std.mem.indexOf(
         u8,
         world.traceBytes(),
-        "disk.model contract=portable_v2 version=7 sector_size=4 torn_write=sector_prefix reorder=crash_global_reverse lifecycle=identity_pending",
+        "disk.model contract=portable_v2 version=8 sector_size=4 torn_write=sector_prefix reorder=crash_global_reverse lifecycle=identity_pending",
     ) != null);
 }
 
@@ -184,6 +184,25 @@ test "disk: write rejects an existing directory in every build mode" {
         world.traceBytes(),
         "disk.write op=2 path=victim offset=0 len=4 status=is_dir latency_ns=1",
     ) != null);
+}
+
+test "disk: allocation failure while growing a directory listing releases every name" {
+    var world = try World.init(std.testing.allocator, .{ .seed = 17 });
+    defer world.deinit();
+    var disk = try SimDisk.init(&world, .{});
+    defer disk.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var real = try @import("real.zig").RealDisk.init(tmp.dir, std.testing.io, .{});
+    defer real.deinit();
+    for ([_]disk_model.Disk{ disk.disk(), real.disk() }) |adapter| {
+        try adapter.createDir(.{ .path = "dir" });
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
+        try std.testing.expectError(error.OutOfMemory, adapter.readDir(.{
+            .allocator = failing.allocator(),
+            .path = ".",
+        }));
+    }
 }
 
 test "disk: rename onto a directory fails before committing source writes" {

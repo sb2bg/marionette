@@ -379,11 +379,7 @@ pub const RealDisk = struct {
                 .directory => .directory,
                 else => continue,
             };
-            try entries.append(options.allocator, .{
-                .name = try options.allocator.dupe(u8, entry.name),
-                .kind = kind,
-                .inode = @bitCast(entry.inode),
-            });
+            try model.appendDirEntry(&entries, options.allocator, entry.name, kind, @bitCast(entry.inode));
         }
         return .{
             .allocator = options.allocator,
