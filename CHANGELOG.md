@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.13.1 - Unreleased
+## v0.13.1 - 2027-01-01
 
 - **Concurrent creation.** Unrelated lookups could make a file creation
   fail or a Unix socket refuse connections. Listings now report the real
